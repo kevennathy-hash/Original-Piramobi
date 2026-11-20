@@ -1,0 +1,54 @@
+{
+  "expo": {
+    "name": "PiraMobi Beta",
+    "slug": "piramobi-beta",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "scheme": "piramobi",
+    "userInterfaceStyle": "light",
+    "newArchEnabled": true,
+    "splash": {
+      "resizeMode": "contain",
+      "backgroundColor": "#0A0D14"
+    },
+    "android": {
+      "package": "com.piramobi.beta",
+      "versionCode": 1,
+      "googleServicesFile": "./google-services.json",
+      "adaptiveIcon": {
+        "backgroundColor": "#0A0D14"
+      },
+      "permissions": [
+        "ACCESS_COARSE_LOCATION",
+        "ACCESS_FINE_LOCATION",
+        "POST_NOTIFICATIONS",
+        "VIBRATE",
+        "RECEIVE_BOOT_COMPLETED"
+      ]
+    },
+    "plugins": [
+      "expo-router",
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "O PiraMobi Beta usa sua localização para identificar o ponto de embarque em Pirapemas - MA e acompanhar sua corrida."
+        }
+      ],
+      [
+        "expo-notifications",
+        {
+          "color": "#2563EB",
+          "defaultChannel": "piramobi-corridas"
+        }
+      ]
+    ],
+    "experiments": {
+      "typedRoutes": true
+    },
+    "extra": {
+      "eas": {
+        "projectId": "CONFIGURE_SEU_EAS_PROJECT_ID"
+      }
+    }
+  }
+}
