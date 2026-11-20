@@ -4,12 +4,26 @@ import {
   buildPushIdempotencyKey,
   clearPushDeduplicationCache,
   shouldSkipDuplicatePush,
+  toOneSignalUuid,
 } from './oneSignalService.ts';
 import { buildOneSignalTargetClause } from './oneSignalTargeting.ts';
 
 test('buildPushIdempotencyKey creates deterministic, safe keys', () => {
   const key = buildPushIdempotencyKey('ride_accepted', 'ride_123', 'user-abc');
   assert.equal(key, 'piramobi_ride_accepted_ride_123_user-abc');
+});
+
+test('toOneSignalUuid converts arbitrary keys into deterministic valid RFC 4122 UUIDs', () => {
+  const uuid1 = toOneSignalUuid('piramobi_ride_accepted_ride_123_user_456');
+  const uuid2 = toOneSignalUuid('piramobi_ride_accepted_ride_123_user_456');
+  const uuidOther = toOneSignalUuid('piramobi_ride_started_ride_123_user_456');
+  assert.equal(uuid1, uuid2);
+  assert.notEqual(uuid1, uuidOther);
+  assert.match(uuid1, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.equal(
+    toOneSignalUuid('550E8400-E29B-41D4-A716-446655440000'),
+    '550e8400-e29b-41d4-a716-446655440000'
+  );
 });
 
 test('shouldSkipDuplicatePush blocks duplicate dispatches for the same event key', () => {

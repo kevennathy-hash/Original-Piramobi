@@ -153,7 +153,26 @@ async function startServer() {
     };
 
     if (typeof idempotencyKey === 'string' && idempotencyKey.trim()) {
-      payload.external_id = idempotencyKey.trim().slice(0, 64);
+      const clean = idempotencyKey.trim();
+      if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(clean)) {
+        payload.external_id = clean.toLowerCase();
+      } else {
+        let h1 = 0x811c9dc5;
+        let h2 = 0x9e3779b9;
+        let h3 = 0x243f6a88;
+        let h4 = 0xb7e15162;
+        for (let i = 0; i < clean.length; i++) {
+          const c = clean.charCodeAt(i);
+          h1 = Math.imul(h1 ^ c, 0x01000193);
+          h2 = Math.imul(h2 ^ (c + i), 0x01000193);
+          h3 = Math.imul(h3 ^ (c * 31 + i), 0x01000193);
+          h4 = Math.imul(h4 ^ (c * 131 + i), 0x01000193);
+        }
+        const hex = (n: number) => (n >>> 0).toString(16).padStart(8, '0');
+        const raw = `${hex(h1)}${hex(h2)}${hex(h3)}${hex(h4)}`;
+        const variantNibble = ((parseInt(raw[16], 16) & 0x3) | 0x8).toString(16);
+        payload.external_id = `${raw.slice(0, 8)}-${raw.slice(8, 12)}-4${raw.slice(13, 16)}-${variantNibble}${raw.slice(17, 20)}-${raw.slice(20, 32)}`;
+      }
     }
 
     const audience = targetAudience || targetRole;
