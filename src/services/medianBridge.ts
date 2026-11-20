@@ -132,6 +132,7 @@ export async function syncMedianOneSignalIdentity(params: {
   uid: string;
   role: 'passenger' | 'driver' | 'admin';
   city?: string;
+  online?: boolean;
 }): Promise<{ synced: boolean; subscriptionId: string | null }> {
   const bridge = getMedianBridge();
   if (!bridge?.onesignal) {
@@ -145,6 +146,7 @@ export async function syncMedianOneSignalIdentity(params: {
         role: params.role,
         city: params.city || 'pirapemas-ma',
         app: 'piramobi-beta',
+        driver_online: params.role === 'driver' && params.online ? 'true' : 'false',
       },
     });
     let subscriptionId: string | null = null;
@@ -155,6 +157,17 @@ export async function syncMedianOneSignalIdentity(params: {
     return { synced: true, subscriptionId };
   } catch {
     return { synced: false, subscriptionId: null };
+  }
+}
+
+export function updateMedianOneSignalTags(tags: Record<string, string>): boolean {
+  const bridge = getMedianBridge();
+  if (!bridge?.onesignal?.tags?.setTags) return false;
+  try {
+    bridge.onesignal.tags.setTags({ tags });
+    return true;
+  } catch {
+    return false;
   }
 }
 

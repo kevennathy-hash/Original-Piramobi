@@ -193,19 +193,19 @@ export function PushNotificationPanel({
 
       <details className="text-xs text-slate-600">
         <summary className="cursor-pointer font-semibold text-[#2563EB] hover:underline">
-          Configuração do OneSignal no Cloudflare Pages + Median.co
+          Como funcionam as notificações push no PiraMobi
         </summary>
-        <ol className="list-decimal list-inside space-y-1 mt-2 text-[11px] leading-relaxed text-slate-600">
+        <ul className="list-disc list-inside space-y-1 mt-2 text-[11px] leading-relaxed text-slate-600">
           <li>
-            No painel do <strong>OneSignal</strong>, crie o app Android com FCM v1 (chave privada do projeto Firebase) e copie o <code className="font-mono bg-white px-1 rounded border border-slate-200">App ID</code> e a <code className="font-mono bg-white px-1 rounded border border-slate-200">REST API Key</code>.
+            <strong>Motoristas online:</strong> recebem alerta imediato quando um passageiro solicita corrida ou cancela.
           </li>
           <li>
-            No <strong>Cloudflare Pages → Settings → Environment Variables</strong>, defina <code className="font-mono bg-white px-1 rounded border border-slate-200">VITE_ONESIGNAL_APP_ID</code>, <code className="font-mono bg-white px-1 rounded border border-slate-200">ONESIGNAL_APP_ID</code> e a chave secreta <code className="font-mono bg-white px-1 rounded border border-slate-200">ONESIGNAL_REST_API_KEY</code>.
+            <strong>Passageiros:</strong> recebem push automático quando o motorista aceita, está a caminho, chega no embarque, inicia ou conclui a corrida.
           </li>
           <li>
-            No <strong>Median.co → Push Notifications → OneSignal</strong>, ative o SDK nativo informando o mesmo <code className="font-mono bg-white px-1 rounded border border-slate-200">OneSignal App ID</code>. Ao fazer login, o PiraMobi vincula automaticamente o usuário via <code className="font-mono">median.onesignal.login(uid)</code>.
+            <strong>Todos os usuários:</strong> recebem comunicados enviados pelo painel Administrativo (tanto no app Android Median quanto no navegador/PWA).
           </li>
-        </ol>
+        </ul>
       </details>
     </div>
   );

@@ -104,16 +104,25 @@ async function startServer() {
       return;
     }
 
-    const { eventType, title, body, externalUserIds, targetRole, rideId, idempotencyKey } =
-      req.body as {
-        eventType?: string;
-        title?: string;
-        body?: string;
-        externalUserIds?: unknown;
-        targetRole?: 'passenger' | 'driver' | 'admin';
-        rideId?: string;
-        idempotencyKey?: string;
-      };
+    const {
+      eventType,
+      title,
+      body,
+      externalUserIds,
+      targetRole,
+      targetAudience,
+      rideId,
+      idempotencyKey,
+    } = req.body as {
+      eventType?: string;
+      title?: string;
+      body?: string;
+      externalUserIds?: unknown;
+      targetRole?: 'passenger' | 'driver' | 'admin';
+      targetAudience?: 'all' | 'passenger' | 'driver' | 'online_drivers' | 'admin';
+      rideId?: string;
+      idempotencyKey?: string;
+    };
 
     if (typeof title !== 'string' || typeof body !== 'string' || !title.trim() || !body.trim()) {
       res.status(400).json({ ok: false, error: 'Informe title e body para enviar a notificação.' });
@@ -121,7 +130,13 @@ async function startServer() {
     }
 
     const externalIds = Array.isArray(externalUserIds)
-      ? externalUserIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).slice(0, 50)
+      ? Array.from(
+          new Set(
+            externalUserIds
+              .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+              .map((id) => id.trim())
+          )
+        ).slice(0, 50)
       : [];
 
     const payload: Record<string, unknown> = {
@@ -141,12 +156,21 @@ async function startServer() {
       payload.external_id = idempotencyKey.trim().slice(0, 64);
     }
 
+    const audience = targetAudience || targetRole;
     if (externalIds.length > 0) {
       payload.include_aliases = { external_id: externalIds };
-    } else if (targetRole) {
-      payload.filters = [{ field: 'tag', key: 'role', relation: '=', value: targetRole }];
+    } else if (audience === 'all') {
+      payload.included_segments = ['Subscribed Users'];
+    } else if (audience === 'online_drivers') {
+      payload.filters = [
+        { field: 'tag', key: 'role', relation: '=', value: 'driver' },
+        { operator: 'AND' },
+        { field: 'tag', key: 'driver_online', relation: '=', value: 'true' },
+      ];
+    } else if (audience) {
+      payload.filters = [{ field: 'tag', key: 'role', relation: '=', value: audience }];
     } else {
-      res.status(400).json({ ok: false, error: 'Informe externalUserIds ou targetRole.' });
+      res.status(400).json({ ok: false, error: 'Informe externalUserIds, targetAudience ou targetRole.' });
       return;
     }
 

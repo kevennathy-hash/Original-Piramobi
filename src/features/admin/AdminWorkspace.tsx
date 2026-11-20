@@ -1,7 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import {
   Ban,
+  BellRing,
   CheckCircle2,
+  Send,
   Settings,
   Shield,
   Smartphone,
@@ -9,6 +11,7 @@ import {
   Users,
   Car,
 } from 'lucide-react';
+import type { PushTargetAudience } from '../../services/oneSignalTargeting';
 import { RIDE_STATUS_LABELS } from '../../constants';
 import type {
   DriverProfile,
@@ -19,7 +22,7 @@ import type {
 } from '../../types';
 import { formatBRL, formatDateTimeBR, isActiveRideStatus } from '../../utils/rideEngine';
 
-type AdminTab = 'overview' | 'rides' | 'users' | 'ratings' | 'settings';
+type AdminTab = 'overview' | 'rides' | 'users' | 'ratings' | 'push' | 'settings';
 
 interface AdminWorkspaceProps {
   users: UserProfile[];
@@ -29,6 +32,11 @@ interface AdminWorkspaceProps {
   settings: TariffSettings;
   onUpdateSettings: (next: TariffSettings) => Promise<void>;
   onToggleUserActive: (uid: string, active: boolean) => Promise<void>;
+  onSendBroadcastPush: (params: {
+    audience: PushTargetAudience;
+    title: string;
+    body: string;
+  }) => Promise<{ ok: boolean; message: string }>;
 }
 
 export function AdminWorkspace({
@@ -39,9 +47,17 @@ export function AdminWorkspace({
   settings,
   onUpdateSettings,
   onToggleUserActive,
+  onSendBroadcastPush,
 }: AdminWorkspaceProps) {
   const [tab, setTab] = useState<AdminTab>('overview');
   const [rideFilter, setRideFilter] = useState<'all' | 'active' | 'completed' | 'cancelled'>('all');
+
+  // Broadcast push form
+  const [pushAudience, setPushAudience] = useState<PushTargetAudience>('all');
+  const [pushTitle, setPushTitle] = useState('');
+  const [pushBody, setPushBody] = useState('');
+  const [pushSending, setPushSending] = useState(false);
+  const [pushResult, setPushResult] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Settings form
   const [baseFare, setBaseFare] = useState(String(settings.baseFare));
@@ -90,6 +106,32 @@ export function AdminWorkspace({
     setSavedNotice('Configurações de tarifas e expiração atualizadas com sucesso.');
   };
 
+  const handleBroadcastSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPushResult(null);
+    const title = pushTitle.trim();
+    const body = pushBody.trim();
+    if (!title || !body) {
+      setPushResult({ ok: false, text: 'Preencha o título e a mensagem do comunicado.' });
+      return;
+    }
+    setPushSending(true);
+    try {
+      const res = await onSendBroadcastPush({
+        audience: pushAudience,
+        title,
+        body,
+      });
+      setPushResult({ ok: res.ok, text: res.message });
+      if (res.ok) {
+        setPushTitle('');
+        setPushBody('');
+      }
+    } finally {
+      setPushSending(false);
+    }
+  };
+
   return (
     <div className="space-y-6 pb-12">
       {/* Admin Sub-Nav */}
@@ -99,7 +141,8 @@ export function AdminWorkspace({
           { id: 'rides' as const, label: `Corridas (${rides.length})`, icon: Car },
           { id: 'users' as const, label: `Usuários (${users.length})`, icon: Users },
           { id: 'ratings' as const, label: `Avaliações (${ratings.length})`, icon: Star },
-          { id: 'settings' as const, label: 'Tarifas e EAS APK', icon: Settings },
+          { id: 'push' as const, label: 'Push (Todos)', icon: BellRing },
+          { id: 'settings' as const, label: 'Tarifas e App', icon: Settings },
         ].map((item) => {
           const Icon = item.icon;
           const active = tab === item.id;
@@ -337,6 +380,184 @@ export function AdminWorkspace({
             </div>
           )}
         </section>
+      )}
+
+      {/* PUSH BROADCAST */}
+      {tab === 'push' && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <form
+            onSubmit={handleBroadcastSubmit}
+            className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4"
+          >
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-[#0A0D14] text-white flex items-center justify-center shrink-0">
+                <BellRing className="w-4 h-4 text-blue-400" />
+              </div>
+              <div>
+                <h2 className="font-display text-lg font-bold text-[#0A0D14]">
+                  Enviar Notificação Push
+                </h2>
+                <p className="text-xs text-slate-600">
+                  Disparo imediato via OneSignal para app Android e navegador/PWA.
+                </p>
+              </div>
+            </div>
+
+            {pushResult && (
+              <div
+                role="status"
+                className={`p-3 rounded-xl text-xs border ${
+                  pushResult.ok
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-red-50 border-red-200 text-red-700'
+                }`}
+              >
+                {pushResult.text}
+              </div>
+            )}
+
+            <div>
+              <label htmlFor="push-audience" className="block text-xs font-semibold text-slate-700 mb-1">
+                Público destinatário
+              </label>
+              <select
+                id="push-audience"
+                value={pushAudience}
+                onChange={(e) => setPushAudience(e.target.value as PushTargetAudience)}
+                className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm font-medium text-[#0A0D14]"
+              >
+                <option value="all">Todos os usuários inscritos (Passageiros + Motoristas)</option>
+                <option value="passenger">Apenas Passageiros</option>
+                <option value="driver">Todos os Motoristas</option>
+                <option value="online_drivers">Apenas Motoristas Online agora</option>
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="push-title" className="block text-xs font-semibold text-slate-700 mb-1">
+                Título da notificação
+              </label>
+              <input
+                id="push-title"
+                type="text"
+                maxLength={100}
+                value={pushTitle}
+                onChange={(e) => setPushTitle(e.target.value)}
+                placeholder="Ex.: PiraMobi ativo em Pirapemas!"
+                className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-[#2563EB]"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="push-body" className="block text-xs font-semibold text-slate-700 mb-1">
+                Mensagem
+              </label>
+              <textarea
+                id="push-body"
+                rows={3}
+                maxLength={320}
+                value={pushBody}
+                onChange={(e) => setPushBody(e.target.value)}
+                placeholder="Digite o aviso que aparecerá na tela do celular dos usuários..."
+                className="w-full p-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-[#2563EB]"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <p className="text-[11px] font-semibold text-slate-500">Modelos rápidos:</p>
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  {
+                    label: 'Motoristas disponíveis',
+                    title: 'Motoristas disponíveis em Pirapemas!',
+                    body: 'Precisa sair agora? Peça sua corrida particular pelo PiraMobi com pagamento direto via Pix ou dinheiro.',
+                  },
+                  {
+                    label: 'Horário de pico',
+                    title: 'Alta demanda agora em Pirapemas',
+                    body: 'Motoristas parceiros: fique online no PiraMobi para receber chamadas de corrida na região.',
+                  },
+                  {
+                    label: 'Aviso geral Beta',
+                    title: 'Novidade no PiraMobi Beta',
+                    body: 'O aplicativo foi atualizado com alertas instantâneos de corrida. Abra o app para conferir.',
+                  },
+                ].map((tpl) => (
+                  <button
+                    key={tpl.label}
+                    type="button"
+                    onClick={() => {
+                      setPushTitle(tpl.title);
+                      setPushBody(tpl.body);
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 transition-colors"
+                  >
+                    {tpl.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={pushSending}
+              className="w-full min-h-[46px] rounded-xl bg-[#2563EB] text-white text-sm font-semibold hover:bg-[#1D4ED8] disabled:opacity-60 flex items-center justify-center gap-2 transition-colors"
+            >
+              <Send className="w-4 h-4" />
+              {pushSending ? 'Enviando via OneSignal...' : 'Enviar push agora'}
+            </button>
+          </form>
+
+          <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4">
+            <h2 className="font-display text-lg font-bold text-[#0A0D14]">
+              Fluxo automático de alertas no app
+            </h2>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Além dos comunicados manuais acima, o PiraMobi dispara notificações push automaticamente
+              via OneSignal + Cloudflare Worker para cada etapa das corridas:
+            </p>
+            <div className="space-y-2.5 text-xs">
+              {[
+                {
+                  event: 'Nova corrida solicitada',
+                  target: 'Motoristas online',
+                  desc: 'Disparado quando o passageiro confirma origem e destino.',
+                },
+                {
+                  event: 'Corrida aceita',
+                  target: 'Passageiro da corrida',
+                  desc: 'Envia nome do motorista, modelo e placa do veículo.',
+                },
+                {
+                  event: 'Motorista a caminho / Chegou no embarque',
+                  target: 'Passageiro da corrida',
+                  desc: 'Avisa em tempo real quando o motorista está chegando.',
+                },
+                {
+                  event: 'Corrida iniciada / Finalizada',
+                  target: 'Passageiro da corrida',
+                  desc: 'Confirma início e conclusão com resumo do pagamento direto.',
+                },
+                {
+                  event: 'Cancelamento',
+                  target: 'Outra parte da corrida',
+                  desc: 'Notifica imediatamente o passageiro ou o motorista com o motivo.',
+                },
+              ].map((item) => (
+                <div
+                  key={item.event}
+                  className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-0.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-[#0A0D14]">{item.event}</span>
+                    <span className="text-[11px] font-semibold text-[#2563EB]">{item.target}</span>
+                  </div>
+                  <p className="text-slate-600">{item.desc}</p>
+                </div>
+              ))}
+            </div>
+          </section>
+        </div>
       )}
 
       {/* SETTINGS & EAS BUILD */}

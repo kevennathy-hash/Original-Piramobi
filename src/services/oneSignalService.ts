@@ -1,9 +1,9 @@
 /**
- * OneSignal Push Service for PiraMobi Beta (Cloudflare Pages + Median.co Android + Web).
+ * OneSignal Push Service for PiraMobi Beta (Cloudflare Workers + Median.co Android + Web/PWA).
  *
  * Security rule: NEVER place ONESIGNAL_REST_API_KEY in frontend code.
  * All push deliveries go through the secure server endpoint `/api/onesignal/send`
- * (Cloudflare Pages Function in production, Express route in local dev).
+ * (Cloudflare Worker in production, Express route in local dev).
  */
 
 import type { UserRole } from '../types';
@@ -11,7 +11,11 @@ import {
   isMedianApp,
   logoutMedianOneSignal,
   syncMedianOneSignalIdentity,
+  updateMedianOneSignalTags,
 } from './medianBridge';
+import type { PushTargetAudience } from './oneSignalTargeting';
+
+export type { PushTargetAudience } from './oneSignalTargeting';
 
 export type RidePushEventType =
   | 'ride_requested'
@@ -21,6 +25,7 @@ export type RidePushEventType =
   | 'ride_started'
   | 'ride_completed'
   | 'ride_cancelled'
+  | 'broadcast'
   | 'test';
 
 export interface OneSignalDispatchPayload {
@@ -29,6 +34,7 @@ export interface OneSignalDispatchPayload {
   body: string;
   externalUserIds?: string[];
   targetRole?: UserRole;
+  targetAudience?: PushTargetAudience;
   rideId?: string;
   idempotencyKey?: string;
 }
@@ -41,7 +47,33 @@ export interface OneSignalDispatchResult {
   error?: string;
 }
 
+interface OneSignalWebSDK {
+  init: (config: Record<string, unknown>) => Promise<void>;
+  login: (externalId: string) => Promise<void>;
+  logout: () => Promise<void>;
+  User?: {
+    addTags?: (tags: Record<string, string>) => Promise<void> | void;
+    PushSubscription?: {
+      id?: string | null;
+      optedIn?: boolean;
+      optIn?: () => Promise<void>;
+    };
+  };
+  Notifications?: {
+    permission?: boolean;
+    requestPermission?: () => Promise<void>;
+  };
+}
+
+declare global {
+  interface Window {
+    OneSignal?: OneSignalWebSDK;
+    OneSignalDeferred?: Array<(oneSignal: OneSignalWebSDK) => void | Promise<void>>;
+  }
+}
+
 const dispatchedKeys = new Set<string>();
+let webSdkInitPromise: Promise<OneSignalWebSDK | null> | null = null;
 
 export const PUBLIC_ONESIGNAL_APP_ID = '7297a4aa-e120-4cf3-8a74-3c77376d80b2';
 
@@ -80,19 +112,81 @@ export function clearPushDeduplicationCache(): void {
 }
 
 /**
+ * Lazily loads and initializes OneSignal Web SDK v16 when running in a standard
+ * HTTPS browser / PWA (outside Median.co native WebView).
+ * Fails gracefully on local preview / restricted iframe environments without throwing.
+ */
+export async function ensureOneSignalWebSdk(): Promise<OneSignalWebSDK | null> {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return null;
+  if (isMedianApp()) return null;
+
+  const isLocalHost =
+    window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+  if (window.location.protocol !== 'https:' && !isLocalHost) {
+    return null;
+  }
+
+  if (webSdkInitPromise) return webSdkInitPromise;
+
+  webSdkInitPromise = new Promise<OneSignalWebSDK | null>((resolve) => {
+    const appId = getPublicOneSignalAppId();
+    if (!appId) {
+      resolve(null);
+      return;
+    }
+
+    const timeout = window.setTimeout(() => resolve(null), 8000);
+
+    window.OneSignalDeferred = window.OneSignalDeferred || [];
+    window.OneSignalDeferred.push(async (OneSignal) => {
+      try {
+        await OneSignal.init({
+          appId,
+          allowLocalhostAsSecureOrigin: true,
+          serviceWorkerPath: '/OneSignalSDKWorker.js',
+          serviceWorkerParam: { scope: '/' },
+        });
+        window.clearTimeout(timeout);
+        resolve(OneSignal);
+      } catch {
+        window.clearTimeout(timeout);
+        resolve(null);
+      }
+    });
+
+    if (!document.querySelector('script[data-piramobi-onesignal-sdk="true"]')) {
+      const script = document.createElement('script');
+      script.src = 'https://cdn.onesignal.com/sdks/web/v16/OneSignalSDK.page.js';
+      script.defer = true;
+      script.async = true;
+      script.dataset.piramobiOnesignalSdk = 'true';
+      script.onerror = () => {
+        window.clearTimeout(timeout);
+        resolve(null);
+      };
+      document.head.appendChild(script);
+    }
+  });
+
+  return webSdkInitPromise;
+}
+
+/**
  * Syncs the authenticated Firebase user with OneSignal.
  * - Inside Median.co Android APK: uses Median Native OneSignal SDK Bridge.
- * - In standard browser: prepares external_id association when OneSignal Web SDK is loaded.
+ * - In standard browser / PWA: initializes OneSignal Web SDK v16, binds external_id, and sets role tags.
  */
 export async function syncOneSignalUser(params: {
   uid: string;
   role: UserRole;
+  online?: boolean;
 }): Promise<{ channel: 'median_native' | 'web'; synced: boolean; subscriptionId: string | null }> {
   if (isMedianApp()) {
     const res = await syncMedianOneSignalIdentity({
       uid: params.uid,
       role: params.role,
       city: 'pirapemas-ma',
+      online: params.online,
     });
     return {
       channel: 'median_native',
@@ -101,16 +195,114 @@ export async function syncOneSignalUser(params: {
     };
   }
 
-  return {
-    channel: 'web',
-    synced: Boolean(getPublicOneSignalAppId()),
-    subscriptionId: null,
-  };
+  const sdk = await ensureOneSignalWebSdk();
+  if (!sdk) {
+    return {
+      channel: 'web',
+      synced: false,
+      subscriptionId: null,
+    };
+  }
+
+  try {
+    await sdk.login(params.uid);
+    await sdk.User?.addTags?.({
+      role: params.role,
+      city: 'pirapemas-ma',
+      app: 'piramobi-beta',
+      driver_online: params.role === 'driver' && params.online ? 'true' : 'false',
+    });
+    const subId = sdk.User?.PushSubscription?.id || null;
+    return {
+      channel: 'web',
+      synced: true,
+      subscriptionId: subId && subId.length >= 8 ? subId : null,
+    };
+  } catch {
+    return {
+      channel: 'web',
+      synced: false,
+      subscriptionId: null,
+    };
+  }
+}
+
+/**
+ * Requests push notification permission on both Median Android and Web/PWA.
+ */
+export async function requestOneSignalPushPermission(): Promise<{
+  granted: boolean;
+  subscriptionId: string | null;
+}> {
+  if (isMedianApp()) {
+    const bridge = typeof window !== 'undefined' ? window.median || window.gonative : null;
+    try {
+      bridge?.onesignal?.register?.();
+      const info = bridge?.onesignal?.onesignalInfo
+        ? await bridge.onesignal.onesignalInfo()
+        : null;
+      const subId = info?.subscription?.id || info?.oneSignalUserId || null;
+      return { granted: true, subscriptionId: subId };
+    } catch {
+      return { granted: false, subscriptionId: null };
+    }
+  }
+
+  const sdk = await ensureOneSignalWebSdk();
+  if (sdk?.Notifications?.requestPermission) {
+    try {
+      await sdk.Notifications.requestPermission();
+      await sdk.User?.PushSubscription?.optIn?.();
+      const granted =
+        sdk.Notifications.permission === true ||
+        (typeof Notification !== 'undefined' && Notification.permission === 'granted');
+      const subId = sdk.User?.PushSubscription?.id || null;
+      return { granted, subscriptionId: subId && subId.length >= 8 ? subId : null };
+    } catch {
+      // Fallback to native Notification API below
+    }
+  }
+
+  if (typeof window !== 'undefined' && 'Notification' in window) {
+    try {
+      const perm =
+        Notification.permission === 'granted'
+          ? 'granted'
+          : await Notification.requestPermission();
+      return { granted: perm === 'granted', subscriptionId: null };
+    } catch {
+      return { granted: false, subscriptionId: null };
+    }
+  }
+
+  return { granted: false, subscriptionId: null };
+}
+
+/**
+ * Keeps the `driver_online` segmentation tag synchronized on Median Android and Web/PWA
+ * so ride alerts and admin broadcasts can target online drivers accurately.
+ */
+export async function updateDriverOnlinePushTag(online: boolean): Promise<void> {
+  const value = online ? 'true' : 'false';
+  if (isMedianApp()) {
+    updateMedianOneSignalTags({ driver_online: value });
+    return;
+  }
+  const sdk = await ensureOneSignalWebSdk();
+  try {
+    await sdk?.User?.addTags?.({ driver_online: value });
+  } catch {
+    // Non-blocking tag sync
+  }
 }
 
 export function clearOneSignalUser(): void {
   if (isMedianApp()) {
     logoutMedianOneSignal();
+    return;
+  }
+  if (typeof window !== 'undefined' && window.OneSignal?.logout) {
+    window.OneSignal.logout().catch(() => {});
   }
 }
 
@@ -121,17 +313,18 @@ export function clearOneSignalUser(): void {
 export async function dispatchOneSignalPush(
   payload: OneSignalDispatchPayload
 ): Promise<OneSignalDispatchResult> {
+  const isUniqueSend = payload.eventType === 'test' || payload.eventType === 'broadcast';
   const key =
     payload.idempotencyKey ||
-    (payload.eventType === 'test'
-      ? `piramobi_test_${Date.now()}`
+    (isUniqueSend
+      ? `piramobi_${payload.eventType}_${Date.now()}`
       : buildPushIdempotencyKey(
           payload.eventType,
           payload.rideId,
-          payload.externalUserIds?.[0] || payload.targetRole
+          payload.externalUserIds?.[0] || payload.targetAudience || payload.targetRole
         ));
 
-  if (payload.eventType !== 'test' && shouldSkipDuplicatePush(key)) {
+  if (!isUniqueSend && shouldSkipDuplicatePush(key)) {
     return { ok: true, delivered: false };
   }
 

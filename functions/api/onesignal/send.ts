@@ -17,6 +17,7 @@ interface OneSignalRequestBody {
   body?: string;
   externalUserIds?: string[];
   targetRole?: 'passenger' | 'driver' | 'admin';
+  targetAudience?: 'all' | 'passenger' | 'driver' | 'online_drivers' | 'admin';
   rideId?: string;
   idempotencyKey?: string;
 }
@@ -43,7 +44,7 @@ export const onRequestPost = async (context: {
       {
         ok: false,
         error:
-          'OneSignal não configurado no backend. Defina ONESIGNAL_APP_ID e ONESIGNAL_REST_API_KEY nas variáveis de ambiente do Cloudflare Pages.',
+          'OneSignal não configurado no backend. Defina ONESIGNAL_APP_ID e ONESIGNAL_REST_API_KEY nas variáveis de ambiente do Cloudflare.',
       },
       503
     );
@@ -63,7 +64,13 @@ export const onRequestPost = async (context: {
   }
 
   const externalIds = Array.isArray(payload.externalUserIds)
-    ? payload.externalUserIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).slice(0, 50)
+    ? Array.from(
+        new Set(
+          payload.externalUserIds
+            .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+            .map((id) => id.trim())
+        )
+      ).slice(0, 50)
     : [];
 
   const oneSignalBody: Record<string, unknown> = {
@@ -71,12 +78,12 @@ export const onRequestPost = async (context: {
     target_channel: 'push',
     headings: { pt: title, en: title },
     contents: { pt: body, en: body },
+    url: new URL(context.request.url).origin,
     data: {
       eventType: payload.eventType || 'system',
       rideId: payload.rideId || '',
       app: 'piramobi-beta',
     },
-    android_channel_id: undefined,
     priority: 10,
   };
 
@@ -84,15 +91,25 @@ export const onRequestPost = async (context: {
     oneSignalBody.external_id = payload.idempotencyKey.slice(0, 64);
   }
 
+  const audience = payload.targetAudience || payload.targetRole;
+
   if (externalIds.length > 0) {
     oneSignalBody.include_aliases = { external_id: externalIds };
-  } else if (payload.targetRole) {
+  } else if (audience === 'all') {
+    oneSignalBody.included_segments = ['Subscribed Users'];
+  } else if (audience === 'online_drivers') {
     oneSignalBody.filters = [
-      { field: 'tag', key: 'role', relation: '=', value: payload.targetRole },
+      { field: 'tag', key: 'role', relation: '=', value: 'driver' },
+      { operator: 'AND' },
+      { field: 'tag', key: 'driver_online', relation: '=', value: 'true' },
+    ];
+  } else if (audience) {
+    oneSignalBody.filters = [
+      { field: 'tag', key: 'role', relation: '=', value: audience },
     ];
   } else {
     return jsonResponse(
-      { ok: false, error: 'Informe externalUserIds ou targetRole para segmentar o push.' },
+      { ok: false, error: 'Informe externalUserIds, targetAudience ou targetRole para segmentar o push.' },
       400
     );
   }

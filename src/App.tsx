@@ -4,6 +4,7 @@ import { BellRing, LogOut, RotateCcw, X } from 'lucide-react';
 import { AuthOnboarding } from './components/AuthOnboarding';
 import { CompleteProfileModal } from './components/CompleteProfileModal';
 import { NetworkAndPwaBar } from './components/NetworkAndPwaBar';
+import { PushOptInBanner } from './components/PushOptInBanner';
 import {
   ADMIN_EMAIL,
   BRAND_ASSETS,
@@ -77,7 +78,10 @@ import {
 import {
   clearOneSignalUser,
   dispatchOneSignalPush,
+  requestOneSignalPushPermission,
   syncOneSignalUser,
+  updateDriverOnlinePushTag,
+  type PushTargetAudience,
 } from './services/oneSignalService';
 import { canTransitionRideStatus, generateSafeId } from './utils/rideEngine';
 
@@ -191,11 +195,19 @@ export default function App() {
       );
     }
 
-    // Sync authenticated user with OneSignal (Median native SDK or Web)
-    syncOneSignalUser({ uid: fbProfile.uid, role: fbProfile.role })
+    // Sync authenticated user with OneSignal (Median native SDK or Web/PWA SDK v16)
+    syncOneSignalUser({
+      uid: fbProfile.uid,
+      role: fbProfile.role,
+      online: fbProfile.role === 'driver' ? Boolean(fbDriverProfile?.online) : false,
+    })
       .then((res) => {
         if (res.subscriptionId) {
-          registerDevicePushToken(fbProfile.uid, res.subscriptionId, 'android').catch(() => {});
+          registerDevicePushToken(
+            fbProfile.uid,
+            res.subscriptionId,
+            res.channel === 'median_native' ? 'android' : 'web'
+          ).catch(() => {});
         }
       })
       .catch(() => {});
@@ -367,11 +379,17 @@ export default function App() {
       paymentMethod: params.paymentMethod,
       expirationSeconds: fbSettings.requestExpirationSeconds,
     });
+    const onlineDriverIds = fbOnlineDrivers
+      .filter((d) => d.online && d.available)
+      .map((d) => d.uid);
+
     dispatchOneSignalPush({
       eventType: 'ride_requested',
       title: 'Nova solicitação de corrida',
       body: `${currentUser.name} pediu corrida para ${params.destination.address}.`,
-      targetRole: 'driver',
+      ...(onlineDriverIds.length > 0
+        ? { externalUserIds: onlineDriverIds }
+        : { targetAudience: 'online_drivers' as const }),
       rideId: newRideId,
     }).catch(() => {});
   };
@@ -688,6 +706,7 @@ export default function App() {
       return;
     }
     setMedianKeepScreenOn(online);
+    updateDriverOnlinePushTag(online).catch(() => {});
     await setDriverOnlineStatus(currentUser.uid, online, location);
     if (location) {
       const vehicleLabel = currentVehicle
@@ -790,23 +809,19 @@ export default function App() {
 
   const handleRegisterPushToken = async () => {
     if (!currentUser) return;
-    if (isMedianApp()) {
-      const synced = await syncOneSignalUser({ uid: currentUser.uid, role: currentUser.role });
-      if (synced.subscriptionId) {
-        if (envMode === 'firebase') {
-          await registerDevicePushToken(currentUser.uid, synced.subscriptionId, 'android');
-        }
-        return;
-      }
-    }
-    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default') {
-      try {
-        await Notification.requestPermission();
-      } catch {
-        // Ignore denied prompt
-      }
-    }
-    const token = `onesignal-web-${currentUser.uid.slice(0, 8)}-${Date.now().toString(36)}`;
+    const permRes = await requestOneSignalPushPermission();
+    const synced = await syncOneSignalUser({
+      uid: currentUser.uid,
+      role: currentUser.role,
+      online: currentUser.role === 'driver' ? currentDriver.online : false,
+    });
+
+    const platform = isMedianApp() ? 'android' : 'web';
+    const token =
+      synced.subscriptionId ||
+      permRes.subscriptionId ||
+      `onesignal-${platform}-${currentUser.uid.slice(0, 8)}-${Date.now().toString(36)}`;
+
     if (envMode === 'sandbox') {
       setSandbox((prev) => ({
         ...prev,
@@ -815,16 +830,16 @@ export default function App() {
             id: generateSafeId('tok'),
             userId: currentUser.uid,
             token,
-            platform: 'web',
+            platform,
             active: true,
             registeredAt: new Date().toISOString(),
           },
-          ...prev.pushTokens,
+          ...prev.pushTokens.filter((t) => t.token !== token),
         ],
       }));
       return;
     }
-    await registerDevicePushToken(currentUser.uid, token, 'web');
+    await registerDevicePushToken(currentUser.uid, token, platform);
   };
 
   const handleRegisterExpoToken = async (deviceToken: string) => {
@@ -877,8 +892,64 @@ export default function App() {
     return {
       ok: true,
       message: browserSent
-        ? `Alerta exibido no navegador. Para push nativo Android via OneSignal: ${oneSignalRes.error || 'configure ONESIGNAL_APP_ID e ONESIGNAL_REST_API_KEY no Cloudflare Pages.'}`
-        : `Alerta exibido no app! Para push nativo Android via OneSignal: ${oneSignalRes.error || 'configure ONESIGNAL_APP_ID e ONESIGNAL_REST_API_KEY no Cloudflare Pages.'}`,
+        ? `Alerta exibido no navegador. Para push nativo Android via OneSignal: ${oneSignalRes.error || 'verifique ONESIGNAL_APP_ID e ONESIGNAL_REST_API_KEY no Cloudflare.'}`
+        : `Alerta exibido no app! Para push nativo Android via OneSignal: ${oneSignalRes.error || 'verifique ONESIGNAL_APP_ID e ONESIGNAL_REST_API_KEY no Cloudflare.'}`,
+    };
+  };
+
+  const handleSendBroadcastPush = async (params: {
+    audience: PushTargetAudience;
+    title: string;
+    body: string;
+  }): Promise<{ ok: boolean; message: string }> => {
+    if (envMode === 'sandbox') {
+      const nowIso = new Date().toISOString();
+      const targetUsers = sandbox.users.filter((u) => {
+        if (params.audience === 'all') return true;
+        if (params.audience === 'online_drivers') {
+          return sandbox.drivers.some((d) => d.uid === u.uid && d.online);
+        }
+        return u.role === params.audience;
+      });
+      setSandbox((prev) => ({
+        ...prev,
+        notifications: [
+          ...targetUsers.map((u) => ({
+            id: generateSafeId('notif'),
+            userId: u.uid,
+            title: params.title,
+            body: params.body,
+            type: 'system' as const,
+            read: false,
+            createdAt: nowIso,
+          })),
+          ...prev.notifications,
+        ],
+      }));
+      setPushToast({ title: params.title, body: params.body });
+      return {
+        ok: true,
+        message: `Comunicado simulado no Sandbox para ${targetUsers.length} usuário(s). No app real (Firebase/Cloudflare), o disparo vai via OneSignal para todos os celulares inscritos.`,
+      };
+    }
+
+    const res = await dispatchOneSignalPush({
+      eventType: 'broadcast',
+      title: params.title,
+      body: params.body,
+      targetAudience: params.audience,
+    });
+
+    if (res.ok && res.delivered) {
+      return {
+        ok: true,
+        message: `Push enviado via OneSignal com sucesso (${res.recipients ?? 0} dispositivo(s) alcançado(s)).`,
+      };
+    }
+
+    return {
+      ok: false,
+      message: res.error || 'Não foi possível enviar o push pelo OneSignal.',
     };
   };
 
@@ -1020,6 +1091,7 @@ export default function App() {
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-[#0A0D14] flex flex-col">
       <NetworkAndPwaBar />
+      <PushOptInBanner role={activeRole} onEnablePush={handleRegisterPushToken} />
       {/* Live Push Toast Alert */}
       {pushToast && (
         <div
@@ -1221,6 +1293,7 @@ export default function App() {
             settings={currentSettings}
             onUpdateSettings={handleUpdateSettings}
             onToggleUserActive={handleToggleUserActive}
+            onSendBroadcastPush={handleSendBroadcastPush}
           />
         )}
       </main>
