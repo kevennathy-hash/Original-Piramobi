@@ -1,12 +1,13 @@
 import React, { useState } from 'react';
 import { BellRing, CheckCircle2, Send, Smartphone } from 'lucide-react';
-import { isValidExpoPushToken } from '../services/expoPush';
+import { isMedianApp } from '../services/medianBridge';
+import { getPublicOneSignalAppId } from '../services/oneSignalService';
 import type { PushTokenRecord } from '../types';
 
 interface PushNotificationPanelProps {
   pushTokens: PushTokenRecord[];
   onRegisterWebPush: () => Promise<void>;
-  onRegisterExpoToken: (expoToken: string) => Promise<void>;
+  onRegisterExpoToken: (deviceId: string) => Promise<void>;
   onSendTestPush: () => Promise<{ ok: boolean; message: string }>;
 }
 
@@ -16,10 +17,12 @@ export function PushNotificationPanel({
   onRegisterExpoToken,
   onSendTestPush,
 }: PushNotificationPanelProps) {
-  const [expoTokenInput, setExpoTokenInput] = useState('');
+  const [deviceIdInput, setDeviceIdInput] = useState('');
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
 
+  const runningInMedian = isMedianApp();
+  const oneSignalAppId = getPublicOneSignalAppId();
   const browserPermission =
     typeof window !== 'undefined' && 'Notification' in window
       ? Notification.permission
@@ -27,24 +30,24 @@ export function PushNotificationPanel({
 
   const androidTokens = pushTokens.filter((t) => t.platform === 'android' && t.active);
 
-  const handleSaveExpoToken = async (e: React.FormEvent) => {
+  const handleSaveManualId = async (e: React.FormEvent) => {
     e.preventDefault();
     setFeedback(null);
-    const trimmed = expoTokenInput.trim();
-    if (!isValidExpoPushToken(trimmed)) {
+    const trimmed = deviceIdInput.trim();
+    if (trimmed.length < 8) {
       setFeedback({
         type: 'error',
-        text: 'Formato inválido. O token gerado pelo Expo APK começa com ExponentPushToken[...].',
+        text: 'Informe um OneSignal Subscription ID válido (mínimo 8 caracteres).',
       });
       return;
     }
     setBusy(true);
     try {
       await onRegisterExpoToken(trimmed);
-      setExpoTokenInput('');
+      setDeviceIdInput('');
       setFeedback({
         type: 'ok',
-        text: 'Dispositivo Android (Expo) vinculado! As notificações de corrida serão enviadas para este APK.',
+        text: 'Dispositivo Android (OneSignal / Median) vinculado à sua conta.',
       });
     } finally {
       setBusy(false);
@@ -71,10 +74,12 @@ export function PushNotificationPanel({
           </div>
           <div>
             <h3 className="font-display text-sm font-bold text-[#0A0D14]">
-              Notificações Push (Expo APK + Navegador)
+              Notificações Push (OneSignal · Median Android + Web)
             </h3>
             <p className="text-xs text-slate-600 mt-0.5">
-              Envio gratuito via Expo Push Service (FCM v1) no Android e alertas em tempo real no app.
+              {runningInMedian
+                ? 'Executando dentro do app Android (Median.co) com integração nativa OneSignal.'
+                : 'Alertas nativos via OneSignal no app Android (Median.co) e notificações em tempo real no navegador.'}
             </p>
           </div>
         </div>
@@ -89,14 +94,18 @@ export function PushNotificationPanel({
               setFeedback({
                 type: 'ok',
                 text:
-                  browserPermission === 'denied'
+                  browserPermission === 'denied' && !runningInMedian
                     ? 'Permissão bloqueada no navegador. Libere nas configurações do site.'
-                    : 'Notificações ativadas para este dispositivo.',
+                    : 'Dispositivo sincronizado com o canal de notificações do PiraMobi.',
               });
             }}
             className="min-h-[40px] px-3.5 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-[#0A0D14] hover:bg-slate-100 transition-colors whitespace-nowrap"
           >
-            {browserPermission === 'granted' ? 'Navegador ativo' : 'Ativar no navegador'}
+            {runningInMedian
+              ? 'Sincronizar Android'
+              : browserPermission === 'granted'
+                ? 'Navegador ativo'
+                : 'Ativar notificações'}
           </button>
 
           <button
@@ -124,30 +133,30 @@ export function PushNotificationPanel({
         </div>
       )}
 
-      {/* Link Real Android APK Expo Push Token */}
-      <form onSubmit={handleSaveExpoToken} className="space-y-2">
+      {/* Optional manual OneSignal Subscription ID registration */}
+      <form onSubmit={handleSaveManualId} className="space-y-2">
         <label
-          htmlFor="expo-push-token-input"
+          htmlFor="onesignal-subscription-input"
           className="text-xs font-semibold text-slate-700 flex items-center gap-1.5"
         >
           <Smartphone className="w-3.5 h-3.5 text-[#2563EB]" />
-          Vincular token do APK Android (Expo Push)
+          Vincular OneSignal Subscription ID manualmente (opcional)
         </label>
         <div className="flex flex-col sm:flex-row gap-2">
           <input
-            id="expo-push-token-input"
+            id="onesignal-subscription-input"
             type="text"
-            value={expoTokenInput}
-            onChange={(e) => setExpoTokenInput(e.target.value)}
-            placeholder="ExponentPushToken[xxxxxxxxxxxxxxxxxxxxxx]"
+            value={deviceIdInput}
+            onChange={(e) => setDeviceIdInput(e.target.value)}
+            placeholder="Ex.: os-sub-xxxxxxxx-xxxx-xxxx-xxxx"
             className="flex-1 min-h-[42px] px-3 rounded-xl border border-slate-300 bg-white text-xs font-mono focus:outline-none focus:border-[#2563EB]"
           />
           <button
             type="submit"
-            disabled={busy || !expoTokenInput.trim()}
+            disabled={busy || !deviceIdInput.trim()}
             className="min-h-[42px] px-4 rounded-xl bg-[#0A0D14] text-white text-xs font-semibold hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap"
           >
-            Vincular APK
+            Vincular ID
           </button>
         </div>
       </form>
@@ -157,10 +166,10 @@ export function PushNotificationPanel({
         <span className="flex items-center gap-1.5">
           <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
           <strong>{pushTokens.length}</strong> dispositivo{pushTokens.length === 1 ? '' : 's'}{' '}
-          registrado{pushTokens.length === 1 ? '' : 's'} ({androidTokens.length} Android Expo)
+          registrado{pushTokens.length === 1 ? '' : 's'} ({androidTokens.length} Android)
         </span>
         <span className="font-mono text-[11px] text-slate-500">
-          Canal Android: piramobi-corridas
+          {oneSignalAppId ? `OneSignal App: ${oneSignalAppId.slice(0, 8)}...` : 'Aguardando ONESIGNAL_APP_ID'}
         </span>
       </div>
 
@@ -172,7 +181,7 @@ export function PushNotificationPanel({
               className="px-3 py-2 rounded-lg bg-white border border-slate-200 flex items-center justify-between gap-2 text-[11px]"
             >
               <span className="font-semibold text-[#0A0D14] uppercase">
-                {tok.platform === 'android' ? 'Android (Expo APK)' : tok.platform}
+                {tok.platform === 'android' ? 'Android (Median / OneSignal)' : tok.platform}
               </span>
               <span className="font-mono text-slate-500 truncate max-w-[240px]">
                 {tok.token}
@@ -184,30 +193,17 @@ export function PushNotificationPanel({
 
       <details className="text-xs text-slate-600">
         <summary className="cursor-pointer font-semibold text-[#2563EB] hover:underline">
-          Como gerar o APK Android com Push ativo no Expo (EAS Build)
+          Configuração do OneSignal no Cloudflare Pages + Median.co
         </summary>
         <ol className="list-decimal list-inside space-y-1 mt-2 text-[11px] leading-relaxed text-slate-600">
           <li>
-            No Firebase Console, adicione o app Android{' '}
-            <code className="font-mono bg-white px-1 py-0.5 rounded border border-slate-200">
-              com.piramobi.app
-            </code>{' '}
-            e baixe o <code className="font-mono bg-white px-1 py-0.5 rounded border border-slate-200">google-services.json</code> para a raiz do projeto.
+            No painel do <strong>OneSignal</strong>, crie o app Android com FCM v1 (chave privada do projeto Firebase) e copie o <code className="font-mono bg-white px-1 rounded border border-slate-200">App ID</code> e a <code className="font-mono bg-white px-1 rounded border border-slate-200">REST API Key</code>.
           </li>
           <li>
-            No terminal, rode{' '}
-            <code className="font-mono bg-white px-1 py-0.5 rounded border border-slate-200">
-              eas credentials
-            </code>{' '}
-            (Android → Push Notifications / FCM v1) e envie a chave de conta de serviço do Firebase.
+            No <strong>Cloudflare Pages → Settings → Environment Variables</strong>, defina <code className="font-mono bg-white px-1 rounded border border-slate-200">VITE_ONESIGNAL_APP_ID</code>, <code className="font-mono bg-white px-1 rounded border border-slate-200">ONESIGNAL_APP_ID</code> e a chave secreta <code className="font-mono bg-white px-1 rounded border border-slate-200">ONESIGNAL_REST_API_KEY</code>.
           </li>
           <li>
-            Gere o APK com{' '}
-            <code className="font-mono bg-white px-1 py-0.5 rounded border border-slate-200">
-              eas build --platform android --profile preview
-            </code>
-            . O app solicitará permissão automaticamente e enviará o{' '}
-            <code className="font-mono">ExponentPushToken</code> para o Firestore.
+            No <strong>Median.co → Push Notifications → OneSignal</strong>, ative o SDK nativo informando o mesmo <code className="font-mono bg-white px-1 rounded border border-slate-200">OneSignal App ID</code>. Ao fazer login, o PiraMobi vincula automaticamente o usuário via <code className="font-mono">median.onesignal.login(uid)</code>.
           </li>
         </ol>
       </details>

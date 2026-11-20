@@ -87,6 +87,96 @@ async function startServer() {
     }
   });
 
+  /**
+   * Secure server-side proxy for OneSignal REST API v1 (mirrors Cloudflare Pages
+   * Function `functions/api/onesignal/send.ts` for local development).
+   */
+  app.post('/api/onesignal/send', async (req, res) => {
+    const appId = (process.env.ONESIGNAL_APP_ID || '').trim();
+    const restApiKey = (process.env.ONESIGNAL_REST_API_KEY || '').trim();
+
+    if (!appId || !restApiKey || appId === 'SEU_ONESIGNAL_APP_ID') {
+      res.status(503).json({
+        ok: false,
+        error:
+          'OneSignal não configurado no servidor. Defina ONESIGNAL_APP_ID e ONESIGNAL_REST_API_KEY nas variáveis de ambiente.',
+      });
+      return;
+    }
+
+    const { eventType, title, body, externalUserIds, targetRole, rideId, idempotencyKey } =
+      req.body as {
+        eventType?: string;
+        title?: string;
+        body?: string;
+        externalUserIds?: unknown;
+        targetRole?: 'passenger' | 'driver' | 'admin';
+        rideId?: string;
+        idempotencyKey?: string;
+      };
+
+    if (typeof title !== 'string' || typeof body !== 'string' || !title.trim() || !body.trim()) {
+      res.status(400).json({ ok: false, error: 'Informe title e body para enviar a notificação.' });
+      return;
+    }
+
+    const externalIds = Array.isArray(externalUserIds)
+      ? externalUserIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).slice(0, 50)
+      : [];
+
+    const payload: Record<string, unknown> = {
+      app_id: appId,
+      target_channel: 'push',
+      headings: { pt: title.trim().slice(0, 120), en: title.trim().slice(0, 120) },
+      contents: { pt: body.trim().slice(0, 400), en: body.trim().slice(0, 400) },
+      data: {
+        eventType: eventType || 'system',
+        rideId: rideId || '',
+        app: 'piramobi-beta',
+      },
+      priority: 10,
+    };
+
+    if (typeof idempotencyKey === 'string' && idempotencyKey.trim()) {
+      payload.external_id = idempotencyKey.trim().slice(0, 64);
+    }
+
+    if (externalIds.length > 0) {
+      payload.include_aliases = { external_id: externalIds };
+    } else if (targetRole) {
+      payload.filters = [{ field: 'tag', key: 'role', relation: '=', value: targetRole }];
+    } else {
+      res.status(400).json({ ok: false, error: 'Informe externalUserIds ou targetRole.' });
+      return;
+    }
+
+    try {
+      const upstream = await fetch('https://api.onesignal.com/notifications', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          Authorization: `Key ${restApiKey}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      const json = (await upstream.json().catch(() => ({}))) as {
+        id?: string;
+        recipients?: number;
+        errors?: unknown;
+      };
+      if (!upstream.ok) {
+        res.status(502).json({ ok: false, error: 'Erro retornado pelo OneSignal.', details: json.errors });
+        return;
+      }
+      res.json({ ok: true, id: json.id || '', recipients: json.recipients || 0 });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Erro interno ao enviar push via OneSignal.',
+      });
+    }
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true },

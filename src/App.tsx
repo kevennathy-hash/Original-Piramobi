@@ -3,6 +3,7 @@ import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import { BellRing, LogOut, RotateCcw, X } from 'lucide-react';
 import { AuthOnboarding } from './components/AuthOnboarding';
 import { CompleteProfileModal } from './components/CompleteProfileModal';
+import { NetworkAndPwaBar } from './components/NetworkAndPwaBar';
 import {
   ADMIN_EMAIL,
   BRAND_ASSETS,
@@ -66,10 +67,18 @@ import type {
   Vehicle,
 } from './types';
 import {
-  dispatchExpoPush,
-  isValidExpoPushToken,
   showBrowserPushNotification,
 } from './services/expoPush';
+import {
+  configureMedianStatusBar,
+  isMedianApp,
+  setMedianKeepScreenOn,
+} from './services/medianBridge';
+import {
+  clearOneSignalUser,
+  dispatchOneSignalPush,
+  syncOneSignalUser,
+} from './services/oneSignalService';
 import { canTransitionRideStatus, generateSafeId } from './utils/rideEngine';
 
 export default function App() {
@@ -121,6 +130,11 @@ export default function App() {
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'instant' });
   }, [envMode, sandboxRole]);
+
+  // Configure Median.co native Android status bar when running inside Median WebView
+  useEffect(() => {
+    configureMedianStatusBar({ style: 'dark', color: '#FFFFFF', overlay: false });
+  }, []);
 
   // Boot Firebase connection check + auth listener
   useEffect(() => {
@@ -176,6 +190,15 @@ export default function App() {
         })
       );
     }
+
+    // Sync authenticated user with OneSignal (Median native SDK or Web)
+    syncOneSignalUser({ uid: fbProfile.uid, role: fbProfile.role })
+      .then((res) => {
+        if (res.subscriptionId) {
+          registerDevicePushToken(fbProfile.uid, res.subscriptionId, 'android').catch(() => {});
+        }
+      })
+      .catch(() => {});
 
     return () => {
       unsubs.forEach((fn) => fn());
@@ -254,6 +277,8 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    clearOneSignalUser();
+    setMedianKeepScreenOn(false);
     if (envMode === 'firebase') {
       await logoutFirebase();
     }
@@ -332,7 +357,7 @@ export default function App() {
       return;
     }
 
-    await createRideRequest({
+    const newRideId = await createRideRequest({
       passengerId: currentUser.uid,
       passengerName: currentUser.name,
       origin: params.origin,
@@ -342,6 +367,13 @@ export default function App() {
       paymentMethod: params.paymentMethod,
       expirationSeconds: fbSettings.requestExpirationSeconds,
     });
+    dispatchOneSignalPush({
+      eventType: 'ride_requested',
+      title: 'Nova solicitação de corrida',
+      body: `${currentUser.name} pediu corrida para ${params.destination.address}.`,
+      targetRole: 'driver',
+      rideId: newRideId,
+    }).catch(() => {});
   };
 
   const handleAcceptRide = async (
@@ -421,6 +453,13 @@ export default function App() {
           type: 'ride_accepted',
           rideId,
         });
+        dispatchOneSignalPush({
+          eventType: 'ride_accepted',
+          title: 'Motorista aceitou a corrida',
+          body: `${currentUser.name} (${currentVehicle.brand} ${currentVehicle.model} · ${currentVehicle.plate}) está indo até você.`,
+          externalUserIds: [target.passengerId],
+          rideId,
+        }).catch(() => {});
       }
     }
     return res;
@@ -496,20 +535,28 @@ export default function App() {
       finalPrice: nextStatus === 'completed' ? ride.estimatedPrice : undefined,
       driverLocation: location,
     });
+    const eventType =
+      nextStatus === 'completed'
+        ? 'ride_completed'
+        : nextStatus === 'in_progress'
+          ? 'ride_started'
+          : nextStatus === 'driver_arrived'
+            ? 'driver_arrived'
+            : 'driver_arriving';
     await createNotificationRecord({
       userId: ride.passengerId,
       title: RIDE_STATUS_LABELS[nextStatus],
       body: `Sua corrida foi atualizada para: ${RIDE_STATUS_LABELS[nextStatus]}.`,
-      type:
-        nextStatus === 'completed'
-          ? 'ride_completed'
-          : nextStatus === 'in_progress'
-            ? 'ride_started'
-            : nextStatus === 'driver_arrived'
-              ? 'driver_arrived'
-              : 'driver_arriving',
+      type: eventType,
       rideId: ride.id,
     });
+    dispatchOneSignalPush({
+      eventType,
+      title: RIDE_STATUS_LABELS[nextStatus],
+      body: `Sua corrida foi atualizada para: ${RIDE_STATUS_LABELS[nextStatus]}.`,
+      externalUserIds: [ride.passengerId],
+      rideId: ride.id,
+    }).catch(() => {});
   };
 
   const handleCancelRide = async (
@@ -554,6 +601,18 @@ export default function App() {
       return;
     }
     await cancelRideRequest({ rideId, cancelledBy, reason });
+    const cancelledRide = [...fbPassengerRides, ...fbDriverRides].find((r) => r.id === rideId);
+    const notifyUid =
+      cancelledBy === 'passenger' ? cancelledRide?.driverId : cancelledRide?.passengerId;
+    if (notifyUid) {
+      dispatchOneSignalPush({
+        eventType: 'ride_cancelled',
+        title: 'Corrida cancelada',
+        body: `Motivo informado: ${reason}`,
+        externalUserIds: [notifyUid],
+        rideId,
+      }).catch(() => {});
+    }
   };
 
   const handleSubmitRating = async (params: {
@@ -628,6 +687,7 @@ export default function App() {
       }));
       return;
     }
+    setMedianKeepScreenOn(online);
     await setDriverOnlineStatus(currentUser.uid, online, location);
     if (location) {
       const vehicleLabel = currentVehicle
@@ -730,6 +790,15 @@ export default function App() {
 
   const handleRegisterPushToken = async () => {
     if (!currentUser) return;
+    if (isMedianApp()) {
+      const synced = await syncOneSignalUser({ uid: currentUser.uid, role: currentUser.role });
+      if (synced.subscriptionId) {
+        if (envMode === 'firebase') {
+          await registerDevicePushToken(currentUser.uid, synced.subscriptionId, 'android');
+        }
+        return;
+      }
+    }
     if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default') {
       try {
         await Notification.requestPermission();
@@ -737,7 +806,7 @@ export default function App() {
         // Ignore denied prompt
       }
     }
-    const token = `web-push-${currentUser.uid.slice(0, 8)}-${Date.now().toString(36)}`;
+    const token = `onesignal-web-${currentUser.uid.slice(0, 8)}-${Date.now().toString(36)}`;
     if (envMode === 'sandbox') {
       setSandbox((prev) => ({
         ...prev,
@@ -758,9 +827,9 @@ export default function App() {
     await registerDevicePushToken(currentUser.uid, token, 'web');
   };
 
-  const handleRegisterExpoToken = async (expoToken: string) => {
+  const handleRegisterExpoToken = async (deviceToken: string) => {
     if (!currentUser) return;
-    const cleanToken = expoToken.trim();
+    const cleanToken = deviceToken.trim();
     if (envMode === 'sandbox') {
       setSandbox((prev) => ({
         ...prev,
@@ -786,43 +855,30 @@ export default function App() {
       return { ok: false, message: 'Faça login para testar notificações push.' };
     }
     const title = 'PiraMobi Beta · Teste Push';
-    const body = `Olá ${currentUser.name.split(' ')[0]}, seu canal de notificações de corridas em Pirapemas - MA está ativo!`;
+    const body = `Olá ${currentUser.name.split(' ')[0]}, seu canal OneSignal de corridas em Pirapemas - MA está ativo!`;
 
     setPushToast({ title, body });
     const browserSent = showBrowserPushNotification(title, body);
 
-    const activeTokens = (
-      envMode === 'sandbox'
-        ? sandbox.pushTokens.filter((t) => t.userId === currentUser.uid)
-        : fbPushTokens
-    )
-      .filter((t) => t.active && isValidExpoPushToken(t.token))
-      .map((t) => t.token);
+    const oneSignalRes = await dispatchOneSignalPush({
+      eventType: 'test',
+      title,
+      body,
+      externalUserIds: [currentUser.uid],
+    });
 
-    if (activeTokens.length > 0) {
-      const expoRes = await dispatchExpoPush({
-        tokens: activeTokens,
-        title,
-        body,
-        data: { type: 'test', userId: currentUser.uid },
-      });
-      if (expoRes.ok && expoRes.summary) {
-        return {
-          ok: true,
-          message: `Push enviado para o Expo Push Service (${expoRes.summary.sent} entregue(s), ${expoRes.summary.failed} falha(s)).`,
-        };
-      }
+    if (oneSignalRes.ok && oneSignalRes.delivered) {
       return {
-        ok: false,
-        message: expoRes.error || 'Não foi possível entregar ao Expo Push Service.',
+        ok: true,
+        message: `Push enviado via OneSignal (${oneSignalRes.recipients ?? 0} destinatário(s) alcançado(s)).`,
       };
     }
 
     return {
       ok: true,
       message: browserSent
-        ? 'Notificação exibida no navegador! Para testar no Android APK, vincule seu ExponentPushToken[...] abaixo.'
-        : 'Alerta exibido no app! Para push real no celular Android, vincule seu ExponentPushToken[...] do APK Expo.',
+        ? `Alerta exibido no navegador. Para push nativo Android via OneSignal: ${oneSignalRes.error || 'configure ONESIGNAL_APP_ID e ONESIGNAL_REST_API_KEY no Cloudflare Pages.'}`
+        : `Alerta exibido no app! Para push nativo Android via OneSignal: ${oneSignalRes.error || 'configure ONESIGNAL_APP_ID e ONESIGNAL_REST_API_KEY no Cloudflare Pages.'}`,
     };
   };
 
@@ -867,26 +923,29 @@ export default function App() {
   // --- Onboarding / Auth Screen ---
   if (!envMode) {
     return (
-      <AuthOnboarding
-        onEnterSandbox={handleEnterSandbox}
-        firebaseConnected={firebaseConnected}
-        onCompleteEmailRegistration={async (data) => {
-          await createUserProfileDoc({
-            uid: data.uid,
-            name: data.name,
-            email: data.email,
-            phone: data.phone,
-            role: data.role,
-          });
-          if (data.role === 'driver' && data.vehicle) {
-            await saveDriverAndVehicle({
+      <>
+        <NetworkAndPwaBar />
+        <AuthOnboarding
+          onEnterSandbox={handleEnterSandbox}
+          firebaseConnected={firebaseConnected}
+          onCompleteEmailRegistration={async (data) => {
+            await createUserProfileDoc({
               uid: data.uid,
               name: data.name,
-              vehicle: data.vehicle,
+              email: data.email,
+              phone: data.phone,
+              role: data.role,
             });
-          }
-        }}
-      />
+            if (data.role === 'driver' && data.vehicle) {
+              await saveDriverAndVehicle({
+                uid: data.uid,
+                name: data.name,
+                vehicle: data.vehicle,
+              });
+            }
+          }}
+        />
+      </>
     );
   }
 
@@ -960,6 +1019,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-[#0A0D14] flex flex-col">
+      <NetworkAndPwaBar />
       {/* Live Push Toast Alert */}
       {pushToast && (
         <div

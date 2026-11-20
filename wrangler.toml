@@ -1,0 +1,8 @@
+name = "piramobi-beta"
+compatibility_date = "2026-01-01"
+pages_build_output_dir = "dist"
+
+[vars]
+# Configure VITE_ONESIGNAL_APP_ID, ONESIGNAL_APP_ID e ONESIGNAL_REST_API_KEY
+# no painel do Cloudflare Pages (Settings -> Environment Variables).
+# NUNCA coloque chaves privadas neste arquivo.
