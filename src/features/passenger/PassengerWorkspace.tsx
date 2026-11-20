@@ -166,7 +166,7 @@ export function PassengerWorkspace({
   // Automatically geocode Origin street/number/neighborhood in Pirapemas - MA
   useEffect(() => {
     if (!originStreet.trim() && !originNeighborhood.trim()) return;
-    if (originStreet.startsWith('GPS (')) return;
+    if (originStreet.startsWith('GPS (') || originStreet.startsWith('Minha localização')) return;
 
     const controller = new AbortController();
     const timer = window.setTimeout(async () => {
@@ -311,12 +311,17 @@ export function PassengerWorkspace({
     );
   }, [estimatedDistanceKm, estimatedDurationMinutes, passengerCount, settings]);
 
-  const handleUseCurrentGpsAsOrigin = () => {
-    geo.requestLocation();
-    setOriginStreet(`GPS (${geo.lat.toFixed(4)}, ${geo.lng.toFixed(4)})`);
+  const handleUseCurrentGpsAsOrigin = async () => {
+    setFormError(null);
+    const result = await geo.requestLocation();
+    if (!result.ok) {
+      if (result.error) setFormError(result.error);
+      return;
+    }
+    setOriginCoords({ lat: result.lat, lng: result.lng });
+    setOriginStreet(`Minha localização (${result.lat.toFixed(5)}, ${result.lng.toFixed(5)})`);
     setOriginNumber('');
     setOriginNeighborhood('');
-    setOriginCoords({ lat: geo.lat, lng: geo.lng });
   };
 
   const handleCreateRide = async (e: React.FormEvent) => {
@@ -675,10 +680,11 @@ export function PassengerWorkspace({
                       </span>
                       <button
                         type="button"
+                        disabled={geo.loading}
                         onClick={handleUseCurrentGpsAsOrigin}
-                        className="text-xs font-semibold text-[#2563EB] hover:underline"
+                        className="text-xs font-semibold text-[#2563EB] hover:underline disabled:opacity-60"
                       >
-                        Usar meu GPS
+                        {geo.loading ? 'Buscando GPS...' : 'Usar meu GPS'}
                       </button>
                     </div>
                     <div className="grid grid-cols-12 gap-2">
