@@ -1,0 +1,312 @@
+import type { GeoPointData } from '../types';
+import { calculateHaversineKm } from '../utils/rideEngine';
+
+export interface RoadRouteResult {
+  distanceKm: number;
+  durationMinutes: number | null;
+  coordinates: [number, number][]; // [lat, lng] pairs for Leaflet
+  source: 'road' | 'estimate';
+}
+
+interface OsrmApiResponse {
+  code?: string;
+  routes?: Array<{
+    distance?: number;
+    duration?: number;
+    geometry?: {
+      type?: string;
+      coordinates?: [number, number][]; // GeoJSON [lng, lat]
+    };
+  }>;
+}
+
+const routeCache = new Map<string, RoadRouteResult>();
+
+function makeCacheKey(
+  origin: Pick<GeoPointData, 'lat' | 'lng'>,
+  destination: Pick<GeoPointData, 'lat' | 'lng'>
+): string {
+  return `${origin.lat.toFixed(4)},${origin.lng.toFixed(4)}->${destination.lat.toFixed(4)},${destination.lng.toFixed(4)}`;
+}
+
+/**
+ * Pure parser for OSRM GeoJSON route payloads.
+ * Converts [lng, lat] GeoJSON coordinates to [lat, lng] for Leaflet.
+ */
+export function parseOsrmRouteResponse(payload: unknown): RoadRouteResult | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const data = payload as OsrmApiResponse;
+  if (data.code !== 'Ok' || !Array.isArray(data.routes) || data.routes.length === 0) {
+    return null;
+  }
+
+  const best = data.routes[0];
+  const rawCoords = best.geometry?.coordinates;
+  if (!Array.isArray(rawCoords) || rawCoords.length < 2) {
+    return null;
+  }
+
+  const coordinates: [number, number][] = rawCoords
+    .filter(
+      (pt): pt is [number, number] =>
+        Array.isArray(pt) &&
+        pt.length >= 2 &&
+        typeof pt[0] === 'number' &&
+        typeof pt[1] === 'number'
+    )
+    .map(([lng, lat]) => [lat, lng]);
+
+  if (coordinates.length < 2) return null;
+
+  const distanceMeters = typeof best.distance === 'number' ? best.distance : 0;
+  const durationSeconds = typeof best.duration === 'number' ? best.duration : 0;
+
+  return {
+    distanceKm: Math.max(0.5, Number((distanceMeters / 1000).toFixed(1))),
+    durationMinutes: durationSeconds > 0 ? Math.max(1, Math.round(durationSeconds / 60)) : null,
+    coordinates,
+    source: 'road',
+  };
+}
+
+/**
+ * Formats travel duration in Brazilian Portuguese (e.g., "42 min", "2h 15min").
+ */
+export function formatDurationBR(minutes: number | null): string {
+  if (minutes === null || !Number.isFinite(minutes) || minutes <= 0) return '—';
+  if (minutes < 60) return `${Math.round(minutes)} min`;
+  const hours = Math.floor(minutes / 60);
+  const mins = Math.round(minutes % 60);
+  return mins > 0 ? `${hours}h ${mins}min` : `${hours}h`;
+}
+
+/**
+ * Fetches a real driving route along roads using the free public OSRM server (OpenStreetMap data).
+ * Falls back cleanly to Haversine straight-line estimate if unreachable or timed out.
+ */
+export async function fetchRoadRoute(
+  origin: Pick<GeoPointData, 'lat' | 'lng'>,
+  destination: Pick<GeoPointData, 'lat' | 'lng'>,
+  externalSignal?: AbortSignal
+): Promise<RoadRouteResult> {
+  const fallback: RoadRouteResult = {
+    distanceKm: calculateHaversineKm(origin, destination),
+    durationMinutes: null,
+    coordinates: [],
+    source: 'estimate',
+  };
+
+  // Identical coordinates: skip network call
+  if (
+    Math.abs(origin.lat - destination.lat) < 0.0001 &&
+    Math.abs(origin.lng - destination.lng) < 0.0001
+  ) {
+    return fallback;
+  }
+
+  const key = makeCacheKey(origin, destination);
+  const cached = routeCache.get(key);
+  if (cached) return cached;
+
+  const controller = new AbortController();
+  const timeoutId = globalThis.setTimeout(() => controller.abort(), 6000);
+
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      globalThis.clearTimeout(timeoutId);
+      return fallback;
+    }
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  try {
+    const url = `https://router.project-osrm.org/route/v1/driving/${origin.lng},${origin.lat};${destination.lng},${destination.lat}?overview=full&geometries=geojson`;
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) return fallback;
+    const json = await res.json();
+    const parsed = parseOsrmRouteResponse(json);
+    if (!parsed) return fallback;
+    routeCache.set(key, parsed);
+    return parsed;
+  } catch {
+    return fallback;
+  } finally {
+    globalThis.clearTimeout(timeoutId);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+}
+
+/**
+ * Strips diacritics/accents and normalizes whitespace for forgiving Brazilian city matching.
+ */
+export function normalizeSearchText(input: string): string {
+  return input
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[-,()]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Finds the best matching city from a local GeoPointData list (accent-insensitive).
+ */
+export function findMatchingMaranhaoDestination(
+  query: string,
+  catalog: GeoPointData[]
+): GeoPointData | null {
+  const norm = normalizeSearchText(query);
+  if (norm.length < 3) return null;
+
+  // Strip trailing "ma" or "maranhao" if user typed "Sao Luis MA"
+  const stripped = norm.replace(/\b(ma|maranhao)\b/g, '').trim();
+  const target = stripped.length >= 3 ? stripped : norm;
+
+  // 1. Exact city name match (before " - MA")
+  for (const item of catalog) {
+    const cityOnly = normalizeSearchText(item.address.split(' - ')[0]);
+    if (cityOnly === target) return item;
+  }
+
+  // 2. Unique prefix match (e.g. "sao lu" -> "São Luís - MA (Capital)")
+  const prefixMatches = catalog.filter((item) => {
+    const cityOnly = normalizeSearchText(item.address.split(' - ')[0]);
+    return cityOnly.startsWith(target);
+  });
+  if (prefixMatches.length === 1) return prefixMatches[0];
+
+  // 3. Unique substring match
+  const containsMatches = catalog.filter((item) =>
+    normalizeSearchText(item.address).includes(target)
+  );
+  if (containsMatches.length === 1) return containsMatches[0];
+
+  return null;
+}
+
+export interface AddressParts {
+  street?: string;
+  number?: string;
+  neighborhood?: string;
+  city: string;
+}
+
+/**
+ * Formats a structured Brazilian address: "Rua, Número - Bairro, Cidade - MA".
+ */
+export function formatFullAddressBR(parts: AddressParts): string {
+  const street = (parts.street || '').trim();
+  const number = (parts.number || '').trim();
+  const neighborhood = (parts.neighborhood || '').trim();
+  const city = parts.city.trim();
+
+  const streetSegment = street ? (number ? `${street}, ${number}` : street) : '';
+  const left = [streetSegment, neighborhood].filter(Boolean).join(' - ');
+
+  if (left && city) return `${left}, ${city}`;
+  return left || city;
+}
+
+const geocodeCache = new Map<string, GeoPointData | null>();
+
+/**
+ * Free OpenStreetMap Nominatim geocoding scoped to Maranhão, Brazil (no paid API key).
+ * Covers all 217 municipalities, streets, neighborhoods, and house numbers in Maranhão.
+ */
+export async function geocodeMaranhaoAddress(
+  query: string,
+  signal?: AbortSignal
+): Promise<GeoPointData | null> {
+  const trimmed = query.trim();
+  if (trimmed.length < 3) return null;
+
+  const key = normalizeSearchText(trimmed);
+  if (geocodeCache.has(key)) return geocodeCache.get(key) ?? null;
+
+  const searchQuery = /maranh[aã]o|\bma\b/i.test(trimmed)
+    ? `${trimmed}, Brasil`
+    : `${trimmed}, Maranhão, Brasil`;
+
+  try {
+    const url = `https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=br&q=${encodeURIComponent(
+      searchQuery
+    )}`;
+    const res = await fetch(url, {
+      signal,
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) return null;
+    const results = (await res.json()) as Array<{
+      display_name?: string;
+      lat?: string;
+      lon?: string;
+    }>;
+    if (!Array.isArray(results) || results.length === 0) {
+      geocodeCache.set(key, null);
+      return null;
+    }
+    const top = results[0];
+    const lat = Number(top.lat);
+    const lng = Number(top.lon);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+
+    const resolved: GeoPointData = {
+      address: trimmed,
+      lat,
+      lng,
+    };
+    geocodeCache.set(key, resolved);
+    return resolved;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Tries to geocode an exact street/number/neighborhood/city via free Nominatim,
+ * falling back to street+city or neighborhood+city if the house number is not mapped in OSM.
+ * When anchorCoords is provided, rejects out-of-city false matches (> maxAnchorKm away).
+ */
+export async function geocodeStructuredMaranhaoAddress(
+  parts: AddressParts,
+  signal?: AbortSignal,
+  anchorCoords?: { lat: number; lng: number } | null,
+  maxAnchorKm = 25
+): Promise<GeoPointData | null> {
+  const isNearAnchor = (pt: GeoPointData | null): pt is GeoPointData => {
+    if (!pt) return false;
+    if (!anchorCoords) return true;
+    const toRad = (deg: number) => (deg * Math.PI) / 180;
+    const dLat = toRad(pt.lat - anchorCoords.lat);
+    const dLng = toRad(pt.lng - anchorCoords.lng);
+    const h =
+      Math.sin(dLat / 2) ** 2 +
+      Math.cos(toRad(anchorCoords.lat)) *
+        Math.cos(toRad(pt.lat)) *
+        Math.sin(dLng / 2) ** 2;
+    const km = 6371 * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
+    return km <= maxAnchorKm;
+  };
+
+  const full = formatFullAddressBR(parts);
+  const exact = await geocodeMaranhaoAddress(full, signal);
+  if (isNearAnchor(exact)) return { ...exact, address: full };
+
+  if (parts.street?.trim() && parts.city.trim()) {
+    const streetCity = `${parts.street.trim()}, ${parts.city.trim()}`;
+    const byStreet = await geocodeMaranhaoAddress(streetCity, signal);
+    if (isNearAnchor(byStreet)) return { ...byStreet, address: full };
+  }
+
+  if (parts.neighborhood?.trim() && parts.city.trim()) {
+    const bairroCity = `${parts.neighborhood.trim()}, ${parts.city.trim()}`;
+    const byBairro = await geocodeMaranhaoAddress(bairroCity, signal);
+    if (isNearAnchor(byBairro)) return { ...byBairro, address: full };
+  }
+
+  return null;
+}

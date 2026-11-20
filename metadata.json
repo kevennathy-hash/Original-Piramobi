@@ -1,0 +1,6 @@
+{
+  "name": "PiraMobi Beta",
+  "description": "Aplicativo de mobilidade urbana particular com áreas de passageiro, motorista, rastreamento em tempo real via Firebase e painel administrativo.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

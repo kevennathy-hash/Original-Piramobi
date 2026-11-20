@@ -1,0 +1,54 @@
+{
+  "expo": {
+    "name": "PiraMobi Beta",
+    "slug": "piramobi-beta",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./src/assets/images/piramobi_app_icon_1795139417942.jpg",
+    "scheme": "piramobi",
+    "userInterfaceStyle": "light",
+    "splash": {
+      "image": "./src/assets/images/piramobi_app_icon_1795139417942.jpg",
+      "resizeMode": "contain",
+      "backgroundColor": "#0A0D14"
+    },
+    "android": {
+      "package": "com.piramobi.app",
+      "versionCode": 1,
+      "googleServicesFile": "./google-services.json",
+      "adaptiveIcon": {
+        "foregroundImage": "./src/assets/images/piramobi_app_icon_1795139417942.jpg",
+        "backgroundColor": "#0A0D14"
+      },
+      "permissions": [
+        "ACCESS_COARSE_LOCATION",
+        "ACCESS_FINE_LOCATION",
+        "POST_NOTIFICATIONS",
+        "VIBRATE",
+        "RECEIVE_BOOT_COMPLETED"
+      ]
+    },
+    "plugins": [
+      "expo-router",
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "O PiraMobi Beta usa sua localização para identificar o ponto de embarque e acompanhar sua corrida."
+        }
+      ],
+      [
+        "expo-notifications",
+        {
+          "icon": "./src/assets/images/piramobi_app_icon_1795139417942.jpg",
+          "color": "#2563EB",
+          "defaultChannel": "piramobi-corridas"
+        }
+      ]
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "CONFIGURE_SEU_EAS_PROJECT_ID"
+      }
+    }
+  }
+}

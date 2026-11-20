@@ -1,0 +1,157 @@
+import type { GeoPointData, RideStatus, TariffSettings } from '../types';
+
+/**
+ * Computes straight-line distance in kilometers between two coordinates using Haversine formula.
+ * Applies an urban road factor (1.25x) strictly marked as an estimate when no paid routing API is used.
+ */
+export function calculateHaversineKm(
+  origin: Pick<GeoPointData, 'lat' | 'lng'>,
+  destination: Pick<GeoPointData, 'lat' | 'lng'>
+): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const R = 6371;
+  const dLat = toRad(destination.lat - origin.lat);
+  const dLng = toRad(destination.lng - origin.lng);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(origin.lat)) *
+      Math.cos(toRad(destination.lat)) *
+      Math.sin(dLng / 2) *
+      Math.sin(dLng / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  const straightKm = R * c;
+  // Mild urban road approximation factor, rounded to 1 decimal place
+  return Math.max(0.5, Number((straightKm * 1.25).toFixed(1)));
+}
+
+/**
+ * Estimates ride fare in BRL using configurable tariff settings.
+ */
+export function calculateEstimatedFare(
+  distanceKm: number,
+  settings: Pick<TariffSettings, 'baseFare' | 'pricePerKm' | 'minimumFare'>
+): number {
+  const safeDist = Math.max(0, distanceKm);
+  const raw = settings.baseFare + safeDist * settings.pricePerKm;
+  const clamped = Math.max(settings.minimumFare, raw);
+  return Number(clamped.toFixed(2));
+}
+
+/**
+ * Formats a numeric value in Brazilian Real (R$).
+ */
+export function formatBRL(value: number): string {
+  return new Intl.NumberFormat('pt-BR', {
+    style: 'currency',
+    currency: 'BRL',
+  }).format(Number.isFinite(value) ? value : 0);
+}
+
+/**
+ * Formats an ISO timestamp string to Brazilian date/time format (dd/MM/yyyy HH:mm).
+ */
+export function formatDateTimeBR(isoDate?: string): string {
+  if (!isoDate) return '—';
+  const date = new Date(isoDate);
+  if (Number.isNaN(date.getTime())) return '—';
+  return new Intl.DateTimeFormat('pt-BR', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(date);
+}
+
+/**
+ * Allowed ride state transitions enforced by both the client state machine and Firestore rules.
+ */
+const VALID_TRANSITIONS: Record<RideStatus, RideStatus[]> = {
+  requested: ['searching_driver', 'accepted', 'cancelled', 'expired'],
+  searching_driver: ['accepted', 'cancelled', 'expired'],
+  accepted: ['driver_arriving', 'cancelled'],
+  driver_arriving: ['driver_arrived', 'cancelled'],
+  driver_arrived: ['in_progress', 'cancelled'],
+  in_progress: ['completed', 'cancelled'],
+  completed: [],
+  cancelled: [],
+  expired: [],
+};
+
+export function canTransitionRideStatus(from: RideStatus, to: RideStatus): boolean {
+  return VALID_TRANSITIONS[from]?.includes(to) ?? false;
+}
+
+export function isActiveRideStatus(status: RideStatus): boolean {
+  return (
+    status === 'requested' ||
+    status === 'searching_driver' ||
+    status === 'accepted' ||
+    status === 'driver_arriving' ||
+    status === 'driver_arrived' ||
+    status === 'in_progress'
+  );
+}
+
+export function isTerminalRideStatus(status: RideStatus): boolean {
+  return status === 'completed' || status === 'cancelled' || status === 'expired';
+}
+
+export function getNextDriverStatus(current: RideStatus): {
+  nextStatus: RideStatus;
+  actionLabel: string;
+} | null {
+  switch (current) {
+    case 'accepted':
+      return { nextStatus: 'driver_arriving', actionLabel: 'Informar que estou a caminho' };
+    case 'driver_arriving':
+      return { nextStatus: 'driver_arrived', actionLabel: 'Informar chegada ao passageiro' };
+    case 'driver_arrived':
+      return { nextStatus: 'in_progress', actionLabel: 'Iniciar corrida' };
+    case 'in_progress':
+      return { nextStatus: 'completed', actionLabel: 'Finalizar corrida' };
+    default:
+      return null;
+  }
+}
+
+/**
+ * Builds free external navigation URLs for Google Maps and Waze without any paid APIs.
+ */
+export function buildGoogleMapsDirectionsUrl(
+  origin: Pick<GeoPointData, 'lat' | 'lng'>,
+  destination: Pick<GeoPointData, 'lat' | 'lng'>
+): string {
+  return `https://www.google.com/maps/dir/?api=1&origin=${origin.lat},${origin.lng}&destination=${destination.lat},${destination.lng}&travelmode=driving`;
+}
+
+export function buildWazeNavigationUrl(
+  destination: Pick<GeoPointData, 'lat' | 'lng'>
+): string {
+  return `https://waze.com/ul?ll=${destination.lat},${destination.lng}&navigate=yes`;
+}
+
+/**
+ * Validates Brazilian license plates (Mercosul ABC1D23 or legacy ABC-1234 / ABC1234).
+ */
+export function normalizePlate(input: string): string {
+  return input.toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 8);
+}
+
+export function isValidBrazilianPlate(plate: string): boolean {
+  const clean = plate.toUpperCase().replace(/-/g, '').trim();
+  return /^[A-Z]{3}[0-9][A-Z0-9][0-9]{2}$/.test(clean);
+}
+
+/**
+ * Validates Brazilian phone number (minimum 10 digits with DDD).
+ */
+export function isValidPhoneBR(phone: string): boolean {
+  const digits = phone.replace(/\D/g, '');
+  return digits.length >= 10 && digits.length <= 13;
+}
+
+export function generateSafeId(prefix: string): string {
+  const rand = Math.random().toString(36).slice(2, 10);
+  return `${prefix}_${Date.now()}_${rand}`;
+}

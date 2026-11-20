@@ -1,0 +1,218 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Conta de usuário do PiraMobi Beta (passageiro, motorista ou administrador).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "email": { "type": "string", "format": "email", "maxLength": 150 },
+        "phone": { "type": "string", "minLength": 8, "maxLength": 25 },
+        "role": { "type": "string", "enum": ["passenger", "driver", "admin"] },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "active": { "type": "boolean" }
+      },
+      "required": ["uid", "name", "email", "phone", "role", "createdAt", "active"]
+    },
+    "Driver": {
+      "title": "Driver",
+      "description": "Estado operacional, disponibilidade e métricas de um motorista.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "phone": { "type": "string", "maxLength": 25 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "online": { "type": "boolean" },
+        "available": { "type": "boolean" },
+        "currentLocation": { "type": "object" },
+        "vehicleId": { "type": "string", "maxLength": 128 },
+        "vehicleSummary": { "type": "string", "maxLength": 160 },
+        "rating": { "type": "number" },
+        "totalRides": { "type": "number" },
+        "totalEarnings": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "online", "available", "rating", "totalRides", "updatedAt"]
+    },
+    "ActiveDriverPresence": {
+      "title": "ActiveDriverPresence",
+      "description": "Presença em tempo real no mapa de motoristas online com GPS ativo (sem dados pessoais sensíveis).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "online": { "type": "boolean" },
+        "available": { "type": "boolean" },
+        "gpsActive": { "type": "boolean" },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "vehicleLabel": { "type": "string", "maxLength": 80 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "online", "available", "gpsActive", "lat", "lng", "updatedAt"]
+    },
+    "Vehicle": {
+      "title": "Vehicle",
+      "description": "Dados do veículo vinculado a um motorista.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "driverId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "brand": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "model": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "color": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "plate": { "type": "string", "minLength": 7, "maxLength": 10, "pattern": "^[A-Z0-9\\-]+$" },
+        "year": { "type": "number" }
+      },
+      "required": ["id", "driverId", "brand", "model", "color", "plate", "year"]
+    },
+    "Ride": {
+      "title": "Ride",
+      "description": "Corrida particular solicitada por passageiro e atendida por motorista exclusivo.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "passengerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "passengerName": { "type": "string", "maxLength": 100 },
+        "driverId": { "type": "string", "maxLength": 128 },
+        "driverName": { "type": "string", "maxLength": 100 },
+        "driverPhone": { "type": "string", "maxLength": 25 },
+        "driverPhotoURL": { "type": "string", "maxLength": 500 },
+        "vehicleInfo": { "type": "object" },
+        "driverLocation": { "type": "object" },
+        "origin": { "type": "object" },
+        "destination": { "type": "object" },
+        "distanceKm": { "type": "number" },
+        "estimatedPrice": { "type": "number" },
+        "finalPrice": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["cash", "pix"] },
+        "paymentStatus": { "type": "string", "enum": ["pending", "paid"] },
+        "status": {
+          "type": "string",
+          "enum": [
+            "requested",
+            "searching_driver",
+            "accepted",
+            "driver_arriving",
+            "driver_arrived",
+            "in_progress",
+            "completed",
+            "cancelled",
+            "expired"
+          ]
+        },
+        "cancelReason": { "type": "string", "maxLength": 240 },
+        "cancelledBy": { "type": "string", "enum": ["passenger", "driver", "admin", "system"] },
+        "declinedBy": { "type": "array" },
+        "expiresAt": { "type": "number" },
+        "rated": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "acceptedAt": { "type": "string", "format": "date-time" },
+        "startedAt": { "type": "string", "format": "date-time" },
+        "completedAt": { "type": "string", "format": "date-time" },
+        "cancelledAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "passengerId", "origin", "destination", "estimatedPrice", "paymentMethod", "paymentStatus", "status", "createdAt"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "Notificação in-app e registro de evento push do usuário.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "body": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "type": { "type": "string", "maxLength": 60 },
+        "rideId": { "type": "string", "maxLength": 128 },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "title", "body", "type", "read", "createdAt"]
+    },
+    "PushToken": {
+      "title": "PushToken",
+      "description": "Token de dispositivo para notificações Push (Expo Push / FCM / Web).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "token": { "type": "string", "minLength": 8, "maxLength": 300 },
+        "platform": { "type": "string", "enum": ["android", "ios", "web"] },
+        "active": { "type": "boolean" },
+        "registeredAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "token", "platform", "active", "registeredAt"]
+    },
+    "Rating": {
+      "title": "Rating",
+      "description": "Avaliação do motorista enviada pelo passageiro após corrida concluída.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "rideId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "passengerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "driverId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "score": { "type": "number" },
+        "comment": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "rideId", "passengerId", "driverId", "score", "createdAt"]
+    },
+    "Settings": {
+      "title": "Settings",
+      "description": "Configurações globais de tarifa e busca de corridas.",
+      "type": "object",
+      "properties": {
+        "baseFare": { "type": "number" },
+        "pricePerKm": { "type": "number" },
+        "minimumFare": { "type": "number" },
+        "currency": { "type": "string", "maxLength": 10 },
+        "searchRadius": { "type": "number" },
+        "requestExpirationSeconds": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["baseFare", "pricePerKm", "minimumFare", "currency", "searchRadius", "requestExpirationSeconds"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "Perfis de usuários com isolamento de PII (leitura restrita ao próprio usuário ou administrador)."
+    },
+    "/drivers/{driverId}": {
+      "schema": { "$ref": "#/entities/Driver" },
+      "description": "Estado online/disponível, localização atual e resumo do motorista."
+    },
+    "/activeDrivers/{driverId}": {
+      "schema": { "$ref": "#/entities/ActiveDriverPresence" },
+      "description": "Coordenadas em tempo real de motoristas online com GPS ligado para exibição no mapa."
+    },
+    "/vehicles/{vehicleId}": {
+      "schema": { "$ref": "#/entities/Vehicle" },
+      "description": "Veículos cadastrados pelos motoristas."
+    },
+    "/rides/{rideId}": {
+      "schema": { "$ref": "#/entities/Ride" },
+      "description": "Corridas particulares e máquina de estados em tempo real."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/Notification" },
+      "description": "Central de notificações por usuário."
+    },
+    "/pushTokens/{tokenId}": {
+      "schema": { "$ref": "#/entities/PushToken" },
+      "description": "Tokens de dispositivos para notificações Push (Expo/FCM)."
+    },
+    "/ratings/{ratingId}": {
+      "schema": { "$ref": "#/entities/Rating" },
+      "description": "Avaliações de corridas concluídas."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/Settings" },
+      "description": "Configurações de tarifas (baseFare, pricePerKm, minimumFare) e expiração."
+    }
+  }
+}
