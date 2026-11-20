@@ -11,7 +11,9 @@ export const DRIVER_OPERATING_CITY = 'Pirapemas - MA';
 
 export const DEFAULT_TARIFF_SETTINGS: TariffSettings = {
   baseFare: 6.0,
-  pricePerKm: 2.5,
+  pricePerKm: 2.45,
+  pricePerMinute: 0.42,
+  extraPassengerFeePercent: 15,
   minimumFare: 12.0,
   currency: 'BRL',
   searchRadius: 25,

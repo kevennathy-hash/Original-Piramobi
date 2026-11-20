@@ -3,6 +3,7 @@ import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import { BellRing, LogOut, RotateCcw, X } from 'lucide-react';
 import { AuthOnboarding } from './components/AuthOnboarding';
 import { CompleteProfileModal } from './components/CompleteProfileModal';
+import { LegalDocumentPage } from './components/LegalDocumentModal';
 import { NetworkAndPwaBar } from './components/NetworkAndPwaBar';
 import { PushOptInBanner } from './components/PushOptInBanner';
 import {
@@ -328,10 +329,15 @@ export default function App() {
     origin: GeoPointData;
     destination: GeoPointData;
     distanceKm: number;
+    passengerCount?: number;
     estimatedPrice: number;
     paymentMethod: PaymentMethod;
   }) => {
     if (!currentUser) return;
+    const safePassengerCount = Math.max(1, Math.min(6, Math.round(params.passengerCount ?? 1)));
+    const paxLabel =
+      safePassengerCount > 1 ? ` (${safePassengerCount} pessoas)` : '';
+
     if (envMode === 'sandbox') {
       const rideId = generateSafeId('ride');
       const nowIso = new Date().toISOString();
@@ -342,6 +348,7 @@ export default function App() {
         origin: params.origin,
         destination: params.destination,
         distanceKm: params.distanceKm,
+        passengerCount: safePassengerCount,
         estimatedPrice: params.estimatedPrice,
         paymentMethod: params.paymentMethod,
         paymentStatus: 'pending',
@@ -355,7 +362,7 @@ export default function App() {
         id: generateSafeId('notif'),
         userId: sandbox.drivers[0].uid,
         title: 'Nova solicitação de corrida',
-        body: `${currentUser.name} solicitou corrida para ${params.destination.address}.`,
+        body: `${currentUser.name} solicitou corrida${paxLabel} para ${params.destination.address}.`,
         type: 'ride_requested',
         rideId,
         read: false,
@@ -375,6 +382,7 @@ export default function App() {
       origin: params.origin,
       destination: params.destination,
       distanceKm: params.distanceKm,
+      passengerCount: safePassengerCount,
       estimatedPrice: params.estimatedPrice,
       paymentMethod: params.paymentMethod,
       expirationSeconds: fbSettings.requestExpirationSeconds,
@@ -386,7 +394,7 @@ export default function App() {
     dispatchOneSignalPush({
       eventType: 'ride_requested',
       title: 'Nova solicitação de corrida',
-      body: `${currentUser.name} pediu corrida para ${params.destination.address}.`,
+      body: `${currentUser.name} pediu corrida${paxLabel} para ${params.destination.address}.`,
       ...(onlineDriverIds.length > 0
         ? { externalUserIds: onlineDriverIds }
         : { targetAudience: 'online_drivers' as const }),
@@ -869,8 +877,8 @@ export default function App() {
     if (!currentUser) {
       return { ok: false, message: 'Faça login para testar notificações push.' };
     }
-    const title = 'PiraMobi Beta · Teste Push';
-    const body = `Olá ${currentUser.name.split(' ')[0]}, seu canal OneSignal de corridas em Pirapemas - MA está ativo!`;
+    const title = 'PiraMobi · Teste de Alerta';
+    const body = `Olá ${currentUser.name.split(' ')[0]}, seus alertas de corrida em Pirapemas - MA estão ativos!`;
 
     setPushToast({ title, body });
     const browserSent = showBrowserPushNotification(title, body);
@@ -885,15 +893,15 @@ export default function App() {
     if (oneSignalRes.ok && oneSignalRes.delivered) {
       return {
         ok: true,
-        message: `Push enviado via OneSignal (${oneSignalRes.recipients ?? 0} destinatário(s) alcançado(s)).`,
+        message: 'Alerta de teste enviado com sucesso para o seu aparelho!',
       };
     }
 
     return {
       ok: true,
       message: browserSent
-        ? `Alerta exibido no navegador. Para push nativo Android via OneSignal: ${oneSignalRes.error || 'verifique ONESIGNAL_APP_ID e ONESIGNAL_REST_API_KEY no Cloudflare.'}`
-        : `Alerta exibido no app! Para push nativo Android via OneSignal: ${oneSignalRes.error || 'verifique ONESIGNAL_APP_ID e ONESIGNAL_REST_API_KEY no Cloudflare.'}`,
+        ? 'Alerta exibido neste aparelho!'
+        : 'Alerta exibido no aplicativo!',
     };
   };
 
@@ -975,18 +983,53 @@ export default function App() {
     await toggleUserActiveAdmin(uid, active);
   };
 
+  // --- Direct Public Legal Routes (/privacidade and /termos) ---
+  if (typeof window !== 'undefined') {
+    const pathname = window.location.pathname.toLowerCase();
+    if (pathname === '/privacidade' || pathname === '/privacy') {
+      return (
+        <LegalDocumentPage
+          type="privacy"
+          onClose={() => {
+            window.history.pushState({}, '', '/');
+            window.location.reload();
+          }}
+          onSwitchType={(next) => {
+            window.history.pushState({}, '', next === 'terms' ? '/termos' : '/privacidade');
+            window.location.reload();
+          }}
+        />
+      );
+    }
+    if (pathname === '/termos' || pathname === '/terms') {
+      return (
+        <LegalDocumentPage
+          type="terms"
+          onClose={() => {
+            window.history.pushState({}, '', '/');
+            window.location.reload();
+          }}
+          onSwitchType={(next) => {
+            window.history.pushState({}, '', next === 'terms' ? '/termos' : '/privacidade');
+            window.location.reload();
+          }}
+        />
+      );
+    }
+  }
+
   // --- Splash Loading Screen ---
   if (!firebaseReady && envMode !== 'sandbox') {
     return (
-      <div className="min-h-screen bg-[#0A0D14] text-white flex flex-col items-center justify-center p-6 gap-4">
+      <div className="min-h-[100dvh] bg-[#0A0D14] text-white flex flex-col items-center justify-center p-6 gap-4">
         <img
           src={BRAND_ASSETS.appIcon}
-          alt="PiraMobi Beta"
+          alt="PiraMobi"
           referrerPolicy="no-referrer"
           className="w-20 h-20 rounded-2xl object-cover shadow-xl"
         />
-        <h1 className="font-display text-2xl font-bold tracking-tight">PiraMobi Beta</h1>
-        <p className="text-xs text-slate-400">Inicializando serviços de mobilidade...</p>
+        <h1 className="font-display text-2xl font-bold tracking-tight">PiraMobi</h1>
+        <p className="text-xs text-slate-400">Carregando aplicativo...</p>
       </div>
     );
   }
@@ -1014,6 +1057,9 @@ export default function App() {
                 vehicle: data.vehicle,
               });
             }
+            const fresh = await fetchUserProfile(data.uid);
+            setFbProfile(fresh);
+            setFbProfileChecked(true);
           }}
         />
       </>
@@ -1115,19 +1161,19 @@ export default function App() {
         </div>
       )}
 
-      {/* Top App Bar (Clean 3-Zone Header, zero overflow on 390px mobile) */}
-      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-4">
+      {/* Top App Bar (Clean Native Mobile Header) */}
+      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200 safe-pt">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
           {/* Zone 1: Brand */}
           <div className="flex items-center gap-2.5 shrink-0">
             <img
               src={BRAND_ASSETS.appIcon}
-              alt="PiraMobi Beta"
+              alt="PiraMobi"
               referrerPolicy="no-referrer"
               className="w-8 h-8 rounded-lg object-cover border border-slate-200"
             />
-            <span className="font-display text-base sm:text-lg font-bold tracking-tight text-[#0A0D14] whitespace-nowrap">
-              PiraMobi Beta
+            <span className="font-display text-base font-bold tracking-tight text-[#0A0D14] whitespace-nowrap">
+              PiraMobi
             </span>
           </div>
 

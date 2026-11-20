@@ -8,10 +8,33 @@
 }
 
 @layer base {
+  html,
+  body,
+  #root {
+    overscroll-behavior: none;
+    overscroll-behavior-y: none;
+    overscroll-behavior-x: none;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  html,
   body {
     font-family: var(--font-sans);
     color: #0A0D14;
     background-color: #F8FAFC;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
+  }
+
+  input,
+  textarea,
+  [contenteditable="true"] {
+    user-select: text;
+    -webkit-user-select: text;
+    -webkit-touch-callout: default;
   }
 
   h1, h2, h3, h4, .font-display {
@@ -21,6 +44,14 @@
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+.safe-pb {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+.safe-pt {
+  padding-top: env(safe-area-inset-top);
 }
 
 /* Keep Leaflet map layers cleanly below modals & sticky navigation */

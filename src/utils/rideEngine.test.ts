@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   calculateHaversineKm,
   calculateEstimatedFare,
+  estimateDurationMinutesFromKm,
   canTransitionRideStatus,
   getNextDriverStatus,
   buildGoogleMapsDirectionsUrl,
@@ -20,12 +21,32 @@ test('calculateHaversineKm computes positive realistic distance between Pirapema
   assert.ok(km >= 40 && km <= 60, `Expected 40-60 km, got ${km}`);
 });
 
-test('calculateEstimatedFare respects minimumFare and pricePerKm', () => {
-  const tariff = { baseFare: 5.5, pricePerKm: 2.35, minimumFare: 10.0 };
-  // Short ride hits minimum fare
-  assert.equal(calculateEstimatedFare(1.0, tariff), 10.0);
-  // 10km ride: 5.5 + 23.5 = 29.0
-  assert.equal(calculateEstimatedFare(10, tariff), 29.0);
+test('calculateEstimatedFare respects minimumFare, pricePerKm, pricePerMinute, and extra passengers', () => {
+  const tariff = {
+    baseFare: 6.0,
+    pricePerKm: 2.45,
+    pricePerMinute: 0.42,
+    extraPassengerFeePercent: 15,
+    minimumFare: 12.0,
+  };
+  // Short ride (1 person) hits minimum fare: 6 + 2.45 + 1.26 = 9.71 -> 12.00
+  assert.equal(calculateEstimatedFare(1.0, tariff, 3, 1), 12.0);
+  // Short ride (2 people): 12.00 * 1.15 = 13.80
+  assert.equal(calculateEstimatedFare(1.0, tariff, 3, 2), 13.8);
+  // Short ride (4 people): 12.00 * 1.45 = 17.40
+  assert.equal(calculateEstimatedFare(1.0, tariff, 3, 4), 17.4);
+  // Pirapemas -> Sao Luis (169.5 km, 187 min, 1 person): 499.82 (~R$ 500)
+  assert.equal(calculateEstimatedFare(169.5, tariff, 187, 1), 499.82);
+  // Pirapemas -> Sao Luis (2 people, +15%): 499.815 * 1.15 = 574.79
+  assert.equal(calculateEstimatedFare(169.5, tariff, 187, 2), 574.79);
+  // Backward compatible when durationMinutes and passengerCount are omitted
+  assert.equal(calculateEstimatedFare(10, tariff), 30.5);
+});
+
+test('estimateDurationMinutesFromKm returns realistic fallback minutes', () => {
+  assert.equal(estimateDurationMinutesFromKm(0), 0);
+  assert.equal(estimateDurationMinutesFromKm(1), 3);
+  assert.equal(estimateDurationMinutesFromKm(169.5), 185);
 });
 
 test('ride state machine enforces valid progression and blocks shortcutting', () => {

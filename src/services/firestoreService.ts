@@ -53,7 +53,31 @@ function tsToIso(val: unknown): string {
 
 export async function loginWithGoogle(): Promise<void> {
   const provider = new GoogleAuthProvider();
-  await signInWithPopup(auth, provider);
+  provider.setCustomParameters({ prompt: 'select_account' });
+  try {
+    await signInWithPopup(auth, provider);
+  } catch (err: unknown) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: string }).code)
+        : '';
+    if (
+      code === 'auth/popup-blocked' ||
+      code === 'auth/popup-closed-by-user' ||
+      code === 'auth/cancelled-popup-request' ||
+      code === 'auth/operation-not-supported-in-this-environment'
+    ) {
+      throw new Error(
+        'O navegador bloqueou ou fechou a janela do Google. Se estiver no app instalado (PWA/Android) ou navegador interno, use a opção "Criar conta" ou "Entrar" com E-mail e Senha abaixo.'
+      );
+    }
+    if (code === 'auth/unauthorized-domain') {
+      throw new Error(
+        'Domínio ainda não autorizado no Firebase Authentication. Adicione este endereço em Authentication → Settings → Authorized domains.'
+      );
+    }
+    throw err;
+  }
 }
 
 export async function loginWithEmailPassword(email: string, password: string): Promise<void> {
@@ -113,8 +137,18 @@ export async function createUserProfileDoc(params: {
   photoURL?: string;
 }): Promise<void> {
   const path = `users/${params.uid}`;
+  const ref = doc(db, 'users', params.uid);
   try {
-    await setDoc(doc(db, 'users', params.uid), {
+    const existingSnap = await getDoc(ref);
+    if (existingSnap.exists()) {
+      await updateDoc(ref, {
+        name: params.name.trim().slice(0, 100),
+        phone: params.phone.trim().slice(0, 25),
+        photoURL: (params.photoURL || '').slice(0, 500),
+      });
+      return;
+    }
+    await setDoc(ref, {
       uid: params.uid,
       name: params.name.trim().slice(0, 100),
       email: params.email.trim().slice(0, 150),
@@ -262,12 +296,14 @@ export async function createRideRequest(params: {
   origin: GeoPointData;
   destination: GeoPointData;
   distanceKm: number;
+  passengerCount?: number;
   estimatedPrice: number;
   paymentMethod: PaymentMethod;
   expirationSeconds: number;
 }): Promise<string> {
   const rideId = generateSafeId('ride');
   const path = `rides/${rideId}`;
+  const safePassengerCount = Math.max(1, Math.min(6, Math.round(params.passengerCount ?? 1)));
   try {
     await setDoc(doc(db, 'rides', rideId), {
       id: rideId,
@@ -285,6 +321,7 @@ export async function createRideRequest(params: {
         lng: params.destination.lng,
       },
       distanceKm: params.distanceKm,
+      passengerCount: safePassengerCount,
       estimatedPrice: params.estimatedPrice,
       paymentMethod: params.paymentMethod,
       paymentStatus: 'pending',
@@ -504,6 +541,10 @@ export async function saveTariffSettings(settings: TariffSettings): Promise<void
     await setDoc(doc(db, 'settings', 'default'), {
       baseFare: Number(settings.baseFare),
       pricePerKm: Number(settings.pricePerKm),
+      pricePerMinute: Number(settings.pricePerMinute ?? DEFAULT_TARIFF_SETTINGS.pricePerMinute),
+      extraPassengerFeePercent: Number(
+        settings.extraPassengerFeePercent ?? DEFAULT_TARIFF_SETTINGS.extraPassengerFeePercent
+      ),
       minimumFare: Number(settings.minimumFare),
       currency: settings.currency || 'BRL',
       searchRadius: Number(settings.searchRadius),
@@ -534,6 +575,10 @@ export function subscribeTariffSettings(cb: (settings: TariffSettings) => void):
         cb({
           baseFare: Number(d.baseFare ?? DEFAULT_TARIFF_SETTINGS.baseFare),
           pricePerKm: Number(d.pricePerKm ?? DEFAULT_TARIFF_SETTINGS.pricePerKm),
+          pricePerMinute: Number(d.pricePerMinute ?? DEFAULT_TARIFF_SETTINGS.pricePerMinute),
+          extraPassengerFeePercent: Number(
+            d.extraPassengerFeePercent ?? DEFAULT_TARIFF_SETTINGS.extraPassengerFeePercent
+          ),
           minimumFare: Number(d.minimumFare ?? DEFAULT_TARIFF_SETTINGS.minimumFare),
           currency: d.currency || 'BRL',
           searchRadius: Number(d.searchRadius ?? DEFAULT_TARIFF_SETTINGS.searchRadius),
@@ -566,6 +611,7 @@ function mapRideDoc(d: Record<string, unknown>): Ride {
     origin: d.origin as GeoPointData,
     destination: d.destination as GeoPointData,
     distanceKm: Number(d.distanceKm ?? 0),
+    passengerCount: d.passengerCount !== undefined ? Number(d.passengerCount) : 1,
     estimatedPrice: Number(d.estimatedPrice ?? 0),
     finalPrice: d.finalPrice !== undefined ? Number(d.finalPrice) : undefined,
     paymentMethod: (d.paymentMethod as PaymentMethod) || 'pix',

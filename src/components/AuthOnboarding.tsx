@@ -1,14 +1,12 @@
 import React, { useState } from 'react';
 import {
-  ArrowRight,
+  AlertCircle,
   Car,
+  CheckCircle2,
   Lock,
   Mail,
   Phone,
-  Shield,
   User,
-  AlertCircle,
-  CheckCircle2,
 } from 'lucide-react';
 import { BETA_COMPLIANCE_NOTICE, BRAND_ASSETS } from '../constants';
 import {
@@ -17,8 +15,10 @@ import {
   registerWithEmailPassword,
   sendPasswordRecovery,
 } from '../services/firestoreService';
+import { isMedianApp } from '../services/medianBridge';
 import type { UserRole, Vehicle } from '../types';
 import { isValidBrazilianPlate, isValidPhoneBR, normalizePlate } from '../utils/rideEngine';
+import { LegalDocumentPage, type LegalDocType } from './LegalDocumentModal';
 
 interface AuthOnboardingProps {
   onEnterSandbox: (role: UserRole) => void;
@@ -36,15 +36,23 @@ interface AuthOnboardingProps {
 type AuthTab = 'login' | 'register' | 'recovery';
 
 export function AuthOnboarding({
-  onEnterSandbox,
   onCompleteEmailRegistration,
-  firebaseConnected,
 }: AuthOnboardingProps) {
   const [selectedRole, setSelectedRole] = useState<'passenger' | 'driver'>('passenger');
   const [authTab, setAuthTab] = useState<AuthTab>('login');
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+
+  // Mandatory legal agreement for account creation
+  const [acceptedLegal, setAcceptedLegal] = useState(false);
+  const [openLegalDoc, setOpenLegalDoc] = useState<LegalDocType | null>(null);
+
+  const isStandaloneOrWebView =
+    typeof window !== 'undefined' &&
+    (isMedianApp() ||
+      window.matchMedia?.('(display-mode: standalone)')?.matches ||
+      (window.navigator as Navigator & { standalone?: boolean }).standalone === true);
 
   // Common auth fields
   const [name, setName] = useState('');
@@ -66,6 +74,10 @@ export function AuthOnboarding({
 
   const handleGoogleSignIn = async () => {
     clearFeedback();
+    if (authTab === 'register' && !acceptedLegal) {
+      setErrorMsg('Marque a opção de Termos de Uso e Política de Privacidade para criar sua conta.');
+      return;
+    }
     setLoading(true);
     try {
       await loginWithGoogle();
@@ -91,12 +103,8 @@ export function AuthOnboarding({
       try {
         await sendPasswordRecovery(email);
         setSuccessMsg('Enviamos um link de recuperação de senha para o seu e-mail.');
-      } catch (err: unknown) {
-        setErrorMsg(
-          err instanceof Error
-            ? err.message
-            : 'Não foi possível enviar o e-mail de recuperação. Verifique se o provedor E-mail/Senha está ativado no Firebase Console.'
-        );
+      } catch {
+        setErrorMsg('Não foi possível enviar o e-mail de recuperação. Confira o endereço digitado.');
       } finally {
         setLoading(false);
       }
@@ -112,12 +120,8 @@ export function AuthOnboarding({
       setLoading(true);
       try {
         await loginWithEmailPassword(email, password);
-      } catch (err: unknown) {
-        setErrorMsg(
-          err instanceof Error
-            ? `Erro no login: ${err.message}. Caso use E-mail/Senha pela primeira vez, ative esse provedor no Firebase Console ou entre com Google.`
-            : 'Falha ao entrar.'
-        );
+      } catch {
+        setErrorMsg('E-mail ou senha incorretos. Verifique seus dados e tente novamente.');
       } finally {
         setLoading(false);
       }
@@ -148,6 +152,10 @@ export function AuthOnboarding({
         return;
       }
     }
+    if (!acceptedLegal) {
+      setErrorMsg('Para criar sua conta, você precisa aceitar os Termos de Uso e a Política de Privacidade.');
+      return;
+    }
 
     setLoading(true);
     try {
@@ -169,165 +177,108 @@ export function AuthOnboarding({
               }
             : undefined,
       });
-      setSuccessMsg('Cadastro criado! Verifique seu e-mail para liberar todas as gravações.');
+      setSuccessMsg('Conta criada com sucesso! Entrando no PiraMobi...');
     } catch (err: unknown) {
-      setErrorMsg(
-        err instanceof Error
-          ? `Não foi possível concluir o cadastro: ${err.message}`
-          : 'Erro ao criar conta.'
-      );
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.includes('email-already-in-use')) {
+        setErrorMsg('Este e-mail já possui uma conta. Use a aba "Entrar" para acessar.');
+      } else {
+        setErrorMsg('Não foi possível concluir o cadastro. Verifique os dados e tente novamente.');
+      }
     } finally {
       setLoading(false);
     }
   };
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC] text-[#0A0D14] flex flex-col">
-      {/* Top Bar */}
-      <header className="w-full border-b border-slate-200 bg-white">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-6">
-          <div className="flex items-center gap-3 shrink-0">
-            <img
-              src={BRAND_ASSETS.appIcon}
-              alt="Logotipo PiraMobi Beta"
-              referrerPolicy="no-referrer"
-              className="w-9 h-9 rounded-xl object-cover border border-slate-200"
-            />
-            <span className="font-display text-lg font-bold tracking-tight text-[#0A0D14] whitespace-nowrap">
-              PiraMobi Beta
-            </span>
-          </div>
+    <div className="min-h-[100dvh] bg-[#0A0D14] flex flex-col justify-between safe-pt">
+      {/* Native App Dark Brand Header */}
+      <div className="px-6 pt-8 pb-6 text-center text-white space-y-2.5">
+        <div className="w-16 h-16 mx-auto rounded-2xl overflow-hidden border border-white/15 shadow-lg">
+          <img
+            src={BRAND_ASSETS.appIcon}
+            alt="PiraMobi"
+            referrerPolicy="no-referrer"
+            className="w-full h-full object-cover"
+          />
+        </div>
+        <div>
+          <h1 className="font-display text-2xl font-bold tracking-tight text-white">
+            PiraMobi
+          </h1>
+          <p className="text-xs text-slate-400 mt-0.5">
+            Pirapemas - MA e todo o Maranhão
+          </p>
+        </div>
+      </div>
 
-          <div className="flex items-center gap-4 text-xs text-slate-600">
-            <span className="hidden sm:inline whitespace-nowrap">
-              Motoristas de Pirapemas - MA · Destinos em todo o Maranhão
-            </span>
+      {/* Native Bottom-Sheet Style Auth Container */}
+      <main className="flex-1 bg-[#F8FAFC] rounded-t-[28px] px-5 pt-6 pb-8 safe-pb flex flex-col items-center">
+        <div className="w-full max-w-md space-y-5">
+          {/* Segmented Tabs: Entrar / Criar conta */}
+          <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-200/80 rounded-2xl">
             <button
               type="button"
-              onClick={() => onEnterSandbox('admin')}
-              className="min-h-[40px] px-3.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-[#0A0D14] hover:bg-slate-50 transition-colors whitespace-nowrap"
+              onClick={() => {
+                setAuthTab('login');
+                clearFeedback();
+              }}
+              className={`min-h-[44px] rounded-xl text-sm font-semibold transition-all active:scale-[0.98] ${
+                authTab === 'login'
+                  ? 'bg-white text-[#0A0D14] shadow-xs'
+                  : 'text-slate-600'
+              }`}
             >
-              Painel Admin
+              Entrar
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAuthTab('register');
+                clearFeedback();
+              }}
+              className={`min-h-[44px] rounded-xl text-sm font-semibold transition-all active:scale-[0.98] ${
+                authTab === 'register'
+                  ? 'bg-white text-[#0A0D14] shadow-xs'
+                  : 'text-slate-600'
+              }`}
+            >
+              Criar conta
             </button>
           </div>
-        </div>
-      </header>
 
-      {/* Main Split Content */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 lg:py-8 grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-10 items-stretch">
-        {/* Left Editorial Hero & Sandbox Quick Access */}
-        <section className="lg:col-span-7 flex flex-col justify-between gap-5">
-          <div className="space-y-3">
-            <p className="text-xs font-semibold text-[#2563EB]">
-              Motoristas de Pirapemas - MA · Destinos para todas as cidades do Maranhão
-            </p>
-            <h1 className="font-display text-3xl sm:text-4xl font-bold tracking-tight leading-[1.12] text-[#0A0D14] max-w-xl [text-wrap:balance]">
-              Transporte particular de Pirapemas - MA para todo o Maranhão.
-            </h1>
-            <p className="text-sm sm:text-base text-slate-600 max-w-xl leading-relaxed">
-              Solicite corridas particulares com motoristas exclusivamente de Pirapemas - MA para
-              viagens locais ou qualquer cidade do Estado do Maranhão, com estimativa em reais.
-            </p>
-          </div>
-
-          <div className="relative rounded-2xl overflow-hidden border border-slate-200 bg-[#0A0D14] h-[220px] sm:h-[260px]">
-            <img
-              src={BRAND_ASSETS.heroBanner}
-              alt="Veículo particular PiraMobi circulando em avenida urbana"
-              referrerPolicy="no-referrer"
-              className="w-full h-full object-cover"
-            />
-            <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/25 to-transparent flex flex-col justify-end p-5 sm:p-6">
-              <p className="text-white font-display font-semibold text-base sm:text-lg">
-                Arquitetura real com Firebase + OpenStreetMap
-              </p>
-              <p className="text-slate-200 text-xs sm:text-sm mt-1">
-                GPS nativo · Navegação externa Google Maps e Waze · Pagamento em Dinheiro ou Pix
-              </p>
+          {/* Feedback Banners */}
+          {errorMsg && (
+            <div
+              role="alert"
+              className="p-3.5 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-700 flex items-start gap-2 break-words"
+            >
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{errorMsg}</span>
             </div>
-          </div>
-
-          {/* Isolated Sandbox Environment Panel */}
-          <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-              <div>
-                <h2 className="font-display text-base font-bold text-[#0A0D14]">
-                  Ambiente de Testes (Sandbox Local)
-                </h2>
-                <p className="text-xs text-slate-600 mt-0.5">
-                  Dados de teste separados da produção para testar Passageiro, Motorista e Admin imediatamente.
-                </p>
-              </div>
-              <span className="text-xs font-mono text-slate-500 whitespace-nowrap">
-                {firebaseConnected ? 'Firebase pronto' : 'Verificando Firebase'}
-              </span>
+          )}
+          {successMsg && (
+            <div
+              role="status"
+              className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 flex items-start gap-2"
+            >
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{successMsg}</span>
             </div>
+          )}
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <button
-                type="button"
-                onClick={() => onEnterSandbox('passenger')}
-                className="min-h-[48px] px-4 py-3 rounded-xl bg-[#2563EB] text-white text-sm font-semibold flex items-center justify-between hover:bg-[#1D4ED8] transition-colors"
-              >
-                <span className="flex items-center gap-2">
-                  <User className="w-4 h-4" />
-                  Testar Passageiro
-                </span>
-                <ArrowRight className="w-4 h-4" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onEnterSandbox('driver')}
-                className="min-h-[48px] px-4 py-3 rounded-xl bg-[#0A0D14] text-white text-sm font-semibold flex items-center justify-between hover:bg-slate-800 transition-colors"
-              >
-                <span className="flex items-center gap-2">
-                  <Car className="w-4 h-4" />
-                  Testar Motorista
-                </span>
-                <ArrowRight className="w-4 h-4" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onEnterSandbox('admin')}
-                className="min-h-[48px] px-4 py-3 rounded-xl border border-slate-300 bg-white text-[#0A0D14] text-sm font-semibold flex items-center justify-between hover:bg-slate-50 transition-colors"
-              >
-                <span className="flex items-center gap-2">
-                  <Shield className="w-4 h-4 text-[#2563EB]" />
-                  Testar Admin
-                </span>
-                <ArrowRight className="w-4 h-4 text-slate-400" />
-              </button>
-            </div>
-          </div>
-        </section>
-
-        {/* Right Firebase Auth Card */}
-        <section className="lg:col-span-5 bg-white border border-slate-200 rounded-2xl p-6 sm:p-7 flex flex-col justify-between">
-          <div className="space-y-6">
-            <div>
-              <h2 className="font-display text-xl font-bold text-[#0A0D14]">
-                Acesso Firebase Produção
-              </h2>
-              <p className="text-sm text-slate-600 mt-1">
-                Entre com sua conta para sincronizar corridas reais no Firestore.
-              </p>
-            </div>
-
-            {/* Profile Selector */}
-            <div className="space-y-2">
-              <label className="text-xs font-semibold text-slate-700">
-                Qual perfil você deseja utilizar?
-              </label>
-              <div className="grid grid-cols-2 gap-2 p-1 bg-slate-100 rounded-xl">
+          {/* Profile Selector on Registration */}
+          {authTab === 'register' && (
+            <div className="space-y-1.5">
+              <p className="text-xs font-semibold text-slate-700">Como você vai usar o app?</p>
+              <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
                   onClick={() => setSelectedRole('passenger')}
-                  className={`min-h-[44px] rounded-lg text-sm font-semibold flex items-center justify-center gap-2 transition-colors ${
+                  className={`min-h-[48px] rounded-2xl border text-sm font-semibold flex items-center justify-center gap-2 transition-all active:scale-[0.98] ${
                     selectedRole === 'passenger'
-                      ? 'bg-white text-[#0A0D14] shadow-sm'
-                      : 'text-slate-600 hover:text-[#0A0D14]'
+                      ? 'bg-[#2563EB] border-[#2563EB] text-white'
+                      : 'bg-white border-slate-200 text-slate-700'
                   }`}
                 >
                   <User className="w-4 h-4" />
@@ -336,10 +287,10 @@ export function AuthOnboarding({
                 <button
                   type="button"
                   onClick={() => setSelectedRole('driver')}
-                  className={`min-h-[44px] rounded-lg text-sm font-semibold flex items-center justify-center gap-2 transition-colors ${
+                  className={`min-h-[48px] rounded-2xl border text-sm font-semibold flex items-center justify-center gap-2 transition-all active:scale-[0.98] ${
                     selectedRole === 'driver'
-                      ? 'bg-white text-[#0A0D14] shadow-sm'
-                      : 'text-slate-600 hover:text-[#0A0D14]'
+                      ? 'bg-[#0A0D14] border-[#0A0D14] text-white'
+                      : 'bg-white border-slate-200 text-slate-700'
                   }`}
                 >
                   <Car className="w-4 h-4" />
@@ -347,240 +298,271 @@ export function AuthOnboarding({
                 </button>
               </div>
             </div>
+          )}
 
-            {/* Primary Google Login */}
-            <button
-              type="button"
-              onClick={handleGoogleSignIn}
-              disabled={loading}
-              className="w-full min-h-[48px] px-4 rounded-xl bg-[#0A0D14] text-white text-sm font-semibold hover:bg-slate-800 disabled:opacity-60 transition-colors flex items-center justify-center gap-2.5"
-            >
-              <span>Continuar com Google (Firebase Auth)</span>
-            </button>
+          {/* Email / Password Form */}
+          <form onSubmit={handleEmailSubmit} className="space-y-3.5">
+            {authTab === 'register' && (
+              <>
+                <div>
+                  <label htmlFor="auth-name" className="block text-xs font-semibold text-slate-700 mb-1">
+                    Nome completo
+                  </label>
+                  <div className="relative">
+                    <User className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      id="auth-name"
+                      type="text"
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                      placeholder="Seu nome completo"
+                      className="w-full min-h-[48px] pl-10 pr-3.5 rounded-2xl border border-slate-300 bg-white text-sm focus:outline-none focus:border-[#2563EB]"
+                    />
+                  </div>
+                </div>
 
-            <div className="flex items-center gap-3 text-xs text-slate-400">
-              <div className="h-px flex-1 bg-slate-200" />
-              <span>ou use e-mail e senha</span>
-              <div className="h-px flex-1 bg-slate-200" />
+                <div>
+                  <label htmlFor="auth-phone" className="block text-xs font-semibold text-slate-700 mb-1">
+                    Telefone (WhatsApp com DDD)
+                  </label>
+                  <div className="relative">
+                    <Phone className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      id="auth-phone"
+                      type="tel"
+                      value={phone}
+                      onChange={(e) => setPhone(e.target.value)}
+                      placeholder="(98) 98888-8888"
+                      className="w-full min-h-[48px] pl-10 pr-3.5 rounded-2xl border border-slate-300 bg-white text-sm focus:outline-none focus:border-[#2563EB]"
+                    />
+                  </div>
+                </div>
+              </>
+            )}
+
+            <div>
+              <label htmlFor="auth-email" className="block text-xs font-semibold text-slate-700 mb-1">
+                E-mail
+              </label>
+              <div className="relative">
+                <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  id="auth-email"
+                  type="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="seuemail@exemplo.com"
+                  className="w-full min-h-[48px] pl-10 pr-3.5 rounded-2xl border border-slate-300 bg-white text-sm focus:outline-none focus:border-[#2563EB]"
+                />
+              </div>
             </div>
 
-            {/* Auth Mode Tabs */}
-            <div className="flex items-center gap-2 border-b border-slate-200 pb-2 text-sm">
+            {authTab !== 'recovery' && (
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label htmlFor="auth-password" className="block text-xs font-semibold text-slate-700">
+                    Senha
+                  </label>
+                  {authTab === 'login' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuthTab('recovery');
+                        clearFeedback();
+                      }}
+                      className="text-xs font-semibold text-[#2563EB]"
+                    >
+                      Esqueci a senha
+                    </button>
+                  )}
+                </div>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    id="auth-password"
+                    type="password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Mínimo 6 caracteres"
+                    className="w-full min-h-[48px] pl-10 pr-3.5 rounded-2xl border border-slate-300 bg-white text-sm focus:outline-none focus:border-[#2563EB]"
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* Driver Vehicle Section (CNH NOT required in Beta) */}
+            {authTab === 'register' && selectedRole === 'driver' && (
+              <div className="p-4 rounded-2xl bg-white border border-slate-200 space-y-3">
+                <p className="text-xs font-bold text-[#0A0D14]">Dados do veículo</p>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <input
+                    type="text"
+                    aria-label="Marca do veículo"
+                    value={brand}
+                    onChange={(e) => setBrand(e.target.value)}
+                    placeholder="Marca (ex: Fiat)"
+                    className="min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm focus:outline-none focus:border-[#2563EB]"
+                  />
+                  <input
+                    type="text"
+                    aria-label="Modelo do veículo"
+                    value={model}
+                    onChange={(e) => setModel(e.target.value)}
+                    placeholder="Modelo (ex: Argo)"
+                    className="min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm focus:outline-none focus:border-[#2563EB]"
+                  />
+                  <input
+                    type="text"
+                    aria-label="Cor do veículo"
+                    value={color}
+                    onChange={(e) => setColor(e.target.value)}
+                    placeholder="Cor (ex: Prata)"
+                    className="min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm focus:outline-none focus:border-[#2563EB]"
+                  />
+                  <input
+                    type="text"
+                    aria-label="Placa do veículo"
+                    value={plate}
+                    onChange={(e) => setPlate(e.target.value.toUpperCase())}
+                    placeholder="Placa (ABC1D23)"
+                    className="min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm font-mono uppercase focus:outline-none focus:border-[#2563EB]"
+                  />
+                </div>
+                <input
+                  type="number"
+                  aria-label="Ano do veículo"
+                  min={1995}
+                  max={2030}
+                  value={year}
+                  onChange={(e) => setYear(e.target.value)}
+                  placeholder="Ano"
+                  className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm font-mono focus:outline-none focus:border-[#2563EB]"
+                />
+                <p className="text-[11px] text-slate-600 leading-relaxed">
+                  {BETA_COMPLIANCE_NOTICE}
+                </p>
+              </div>
+            )}
+
+            {/* Mandatory Privacy Policy & Terms Checkbox on Registration */}
+            {authTab === 'register' && (
+              <label className="flex items-start gap-2.5 p-3 rounded-2xl bg-white border border-slate-200 cursor-pointer">
+                <input
+                  id="auth-accept-legal"
+                  type="checkbox"
+                  checked={acceptedLegal}
+                  onChange={(e) => {
+                    setAcceptedLegal(e.target.checked);
+                    if (e.target.checked) clearFeedback();
+                  }}
+                  className="mt-0.5 w-4 h-4 rounded border-slate-300 text-[#2563EB] focus:ring-[#2563EB] shrink-0"
+                />
+                <span className="text-xs text-slate-700 leading-relaxed">
+                  Li e concordo com os{' '}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      setOpenLegalDoc('terms');
+                    }}
+                    className="font-semibold text-[#2563EB] underline"
+                  >
+                    Termos de Uso
+                  </button>{' '}
+                  e a{' '}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      setOpenLegalDoc('privacy');
+                    }}
+                    className="font-semibold text-[#2563EB] underline"
+                  >
+                    Política de Privacidade
+                  </button>{' '}
+                  do PiraMobi.
+                </span>
+              </label>
+            )}
+
+            <button
+              type="submit"
+              disabled={loading}
+              className="w-full min-h-[50px] rounded-2xl bg-[#2563EB] text-white text-sm font-bold hover:bg-[#1D4ED8] disabled:opacity-60 active:scale-[0.98] transition-all shadow-sm"
+            >
+              {loading
+                ? 'Aguarde...'
+                : authTab === 'login'
+                  ? 'Entrar no app'
+                  : authTab === 'register'
+                    ? selectedRole === 'driver'
+                      ? 'Criar conta de Motorista'
+                      : 'Criar conta de Passageiro'
+                    : 'Enviar link de recuperação'}
+            </button>
+
+            {authTab === 'recovery' && (
               <button
                 type="button"
                 onClick={() => {
                   setAuthTab('login');
                   clearFeedback();
                 }}
-                className={`px-3 py-1.5 rounded-lg font-medium transition-colors ${
-                  authTab === 'login'
-                    ? 'bg-slate-900 text-white'
-                    : 'text-slate-600 hover:text-[#0A0D14]'
-                }`}
+                className="w-full min-h-[42px] text-xs font-semibold text-slate-600"
               >
-                Entrar
+                Voltar para Entrar
               </button>
+            )}
+          </form>
+
+          {/* Secondary Google Login (hidden if recovery) */}
+          {authTab !== 'recovery' && !isStandaloneOrWebView && (
+            <>
+              <div className="flex items-center gap-3 text-xs text-slate-400">
+                <div className="h-px flex-1 bg-slate-200" />
+                <span>ou</span>
+                <div className="h-px flex-1 bg-slate-200" />
+              </div>
+
               <button
                 type="button"
-                onClick={() => {
-                  setAuthTab('register');
-                  clearFeedback();
-                }}
-                className={`px-3 py-1.5 rounded-lg font-medium transition-colors ${
-                  authTab === 'register'
-                    ? 'bg-slate-900 text-white'
-                    : 'text-slate-600 hover:text-[#0A0D14]'
-                }`}
-              >
-                Criar conta
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setAuthTab('recovery');
-                  clearFeedback();
-                }}
-                className={`px-3 py-1.5 rounded-lg font-medium transition-colors ${
-                  authTab === 'recovery'
-                    ? 'bg-slate-900 text-white'
-                    : 'text-slate-600 hover:text-[#0A0D14]'
-                }`}
-              >
-                Recuperar senha
-              </button>
-            </div>
-
-            {errorMsg && (
-              <div
-                role="alert"
-                className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800 flex items-start gap-2"
-              >
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
-                <span>{errorMsg}</span>
-              </div>
-            )}
-
-            {successMsg && (
-              <div
-                role="status"
-                className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 flex items-start gap-2"
-              >
-                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
-                <span>{successMsg}</span>
-              </div>
-            )}
-
-            <form onSubmit={handleEmailSubmit} className="space-y-3.5" noValidate>
-              {authTab === 'register' && (
-                <>
-                  <div>
-                    <label htmlFor="auth-name" className="block text-xs font-semibold text-slate-700 mb-1">
-                      Nome completo
-                    </label>
-                    <div className="relative">
-                      <User className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                      <input
-                        id="auth-name"
-                        type="text"
-                        value={name}
-                        onChange={(e) => setName(e.target.value)}
-                        placeholder="Ex: João Pedro Santos"
-                        className="w-full min-h-[44px] pl-10 pr-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-[#2563EB]"
-                      />
-                    </div>
-                  </div>
-
-                  <div>
-                    <label htmlFor="auth-phone" className="block text-xs font-semibold text-slate-700 mb-1">
-                      Telefone (WhatsApp)
-                    </label>
-                    <div className="relative">
-                      <Phone className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                      <input
-                        id="auth-phone"
-                        type="tel"
-                        value={phone}
-                        onChange={(e) => setPhone(e.target.value)}
-                        placeholder="(98) 98888-8888"
-                        className="w-full min-h-[44px] pl-10 pr-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-[#2563EB]"
-                      />
-                    </div>
-                  </div>
-                </>
-              )}
-
-              <div>
-                <label htmlFor="auth-email" className="block text-xs font-semibold text-slate-700 mb-1">
-                  E-mail
-                </label>
-                <div className="relative">
-                  <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                  <input
-                    id="auth-email"
-                    type="email"
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="voce@exemplo.com.br"
-                    className="w-full min-h-[44px] pl-10 pr-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-[#2563EB]"
-                  />
-                </div>
-              </div>
-
-              {authTab !== 'recovery' && (
-                <div>
-                  <label htmlFor="auth-password" className="block text-xs font-semibold text-slate-700 mb-1">
-                    Senha
-                  </label>
-                  <div className="relative">
-                    <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                    <input
-                      id="auth-password"
-                      type="password"
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder="Mínimo 6 caracteres"
-                      className="w-full min-h-[44px] pl-10 pr-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-[#2563EB]"
-                    />
-                  </div>
-                </div>
-              )}
-
-              {authTab === 'register' && selectedRole === 'driver' && (
-                <div className="pt-2 border-t border-slate-200 space-y-3">
-                  <p className="text-xs font-semibold text-[#0A0D14]">
-                    Dados do veículo (Exclusivo para motoristas de Pirapemas - MA)
-                  </p>
-                  <div className="grid grid-cols-2 gap-2.5">
-                    <input
-                      aria-label="Marca do veículo"
-                      type="text"
-                      value={brand}
-                      onChange={(e) => setBrand(e.target.value)}
-                      placeholder="Marca (ex: Fiat)"
-                      className="min-h-[44px] px-3 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-[#2563EB]"
-                    />
-                    <input
-                      aria-label="Modelo do veículo"
-                      type="text"
-                      value={model}
-                      onChange={(e) => setModel(e.target.value)}
-                      placeholder="Modelo (ex: Cronos)"
-                      className="min-h-[44px] px-3 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-[#2563EB]"
-                    />
-                  </div>
-                  <div className="grid grid-cols-3 gap-2.5">
-                    <input
-                      aria-label="Cor do veículo"
-                      type="text"
-                      value={color}
-                      onChange={(e) => setColor(e.target.value)}
-                      placeholder="Cor"
-                      className="min-h-[44px] px-3 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-[#2563EB]"
-                    />
-                    <input
-                      aria-label="Placa do veículo"
-                      type="text"
-                      value={plate}
-                      onChange={(e) => setPlate(normalizePlate(e.target.value))}
-                      placeholder="ABC1D23"
-                      className="min-h-[44px] px-3 rounded-xl border border-slate-300 text-sm font-mono uppercase focus:outline-none focus:border-[#2563EB]"
-                    />
-                    <input
-                      aria-label="Ano do veículo"
-                      type="number"
-                      value={year}
-                      onChange={(e) => setYear(e.target.value)}
-                      placeholder="Ano"
-                      className="min-h-[44px] px-3 rounded-xl border border-slate-300 text-sm font-mono focus:outline-none focus:border-[#2563EB]"
-                    />
-                  </div>
-                  <p className="text-[11px] text-slate-600 leading-relaxed bg-slate-50 border border-slate-200 rounded-xl p-3">
-                    {BETA_COMPLIANCE_NOTICE}
-                  </p>
-                </div>
-              )}
-
-              <button
-                type="submit"
+                onClick={handleGoogleSignIn}
                 disabled={loading}
-                className="w-full min-h-[48px] rounded-xl bg-[#2563EB] text-white text-sm font-semibold hover:bg-[#1D4ED8] disabled:opacity-60 transition-colors"
+                className="w-full min-h-[48px] px-4 rounded-2xl bg-white border border-slate-300 text-[#0A0D14] text-sm font-semibold hover:bg-slate-50 disabled:opacity-60 active:scale-[0.98] transition-all flex items-center justify-center gap-2"
               >
-                {loading
-                  ? 'Processando...'
-                  : authTab === 'login'
-                    ? 'Entrar com e-mail'
-                    : authTab === 'register'
-                      ? `Cadastrar como ${selectedRole === 'driver' ? 'motorista' : 'passageiro'}`
-                      : 'Enviar link de recuperação'}
+                <span>Continuar com Google</span>
               </button>
-            </form>
-          </div>
+            </>
+          )}
 
-          <p className="text-[11px] text-slate-500 mt-6 pt-4 border-t border-slate-100">
-            PiraMobi Beta v1.0.0 · Exclusivo para corridas particulares.
-          </p>
-        </section>
+          {/* Clean Legal Footer Links */}
+          <div className="pt-3 flex items-center justify-center gap-4 text-xs text-slate-500">
+            <button
+              type="button"
+              onClick={() => setOpenLegalDoc('terms')}
+              className="hover:text-[#0A0D14] underline underline-offset-2"
+            >
+              Termos de Uso
+            </button>
+            <span aria-hidden="true">·</span>
+            <button
+              type="button"
+              onClick={() => setOpenLegalDoc('privacy')}
+              className="hover:text-[#0A0D14] underline underline-offset-2"
+            >
+              Política de Privacidade
+            </button>
+          </div>
+        </div>
       </main>
+
+      {openLegalDoc && (
+        <LegalDocumentPage
+          type={openLegalDoc}
+          onClose={() => setOpenLegalDoc(null)}
+          onSwitchType={setOpenLegalDoc}
+        />
+      )}
     </div>
   );
 }

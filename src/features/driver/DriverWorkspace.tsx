@@ -14,6 +14,7 @@ import {
   User,
   XCircle,
 } from 'lucide-react';
+import { LegalDocumentPage, type LegalDocType } from '../../components/LegalDocumentModal';
 import { OpenStreetMapView } from '../../components/OpenStreetMapView';
 import { PushNotificationPanel } from '../../components/PushNotificationPanel';
 import {
@@ -101,6 +102,7 @@ export function DriverWorkspace({
   onSendTestPush,
 }: DriverWorkspaceProps) {
   const [tab, setTab] = useState<DriverTab>('operation');
+  const [openLegalDoc, setOpenLegalDoc] = useState<LegalDocType | null>(null);
   const geo = useGeolocation(driver.online);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [actionMsg, setActionMsg] = useState<string | null>(null);
@@ -406,7 +408,10 @@ export function DriverWorkspace({
                 <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2 text-sm">
                   <p className="text-xs font-semibold text-slate-500">
                     Passageiro: <span className="text-[#0A0D14]">{activeRide.passengerName}</span> ·{' '}
-                    {activeRide.paymentMethod === 'pix' ? 'Pix' : 'Dinheiro'}
+                    {(activeRide.passengerCount ?? 1) === 1
+                      ? '1 pessoa'
+                      : `${activeRide.passengerCount} pessoas`}{' '}
+                    · {activeRide.paymentMethod === 'pix' ? 'Pix' : 'Dinheiro'}
                   </p>
                   <div className="flex items-start gap-2">
                     <MapPin className="w-4 h-4 text-[#0A0D14] shrink-0 mt-0.5" />
@@ -508,7 +513,10 @@ export function DriverWorkspace({
                               </p>
                               <p className="text-xs text-slate-500 tabular-nums">
                                 ~{ride.distanceKm.toFixed(1)} km ·{' '}
-                                {ride.paymentMethod === 'pix' ? 'Pix' : 'Dinheiro'}
+                                {(ride.passengerCount ?? 1) === 1
+                                  ? '1 pessoa'
+                                  : `${ride.passengerCount} pessoas`}{' '}
+                                · {ride.paymentMethod === 'pix' ? 'Pix' : 'Dinheiro'}
                               </p>
                             </div>
                             <div className="text-right">
@@ -813,10 +821,27 @@ export function DriverWorkspace({
           </div>
           <button
             type="submit"
-            className="w-full min-h-[44px] rounded-xl bg-[#0A0D14] text-white text-sm font-semibold hover:bg-slate-800"
+            className="w-full min-h-[44px] rounded-xl bg-[#0A0D14] text-white text-sm font-semibold hover:bg-slate-800 active:scale-[0.98] transition-all"
           >
             Salvar perfil
           </button>
+
+          <div className="pt-3 border-t border-slate-100 flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => setOpenLegalDoc('terms')}
+              className="min-h-[38px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-[#0A0D14] active:scale-[0.98] transition-all"
+            >
+              Termos de Uso
+            </button>
+            <button
+              type="button"
+              onClick={() => setOpenLegalDoc('privacy')}
+              className="min-h-[38px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-[#0A0D14] active:scale-[0.98] transition-all"
+            >
+              Política de Privacidade
+            </button>
+          </div>
         </form>
       )}
 
@@ -871,7 +896,7 @@ export function DriverWorkspace({
       {/* Mobile Fixed Bottom Tab Bar */}
       <nav
         aria-label="Navegação do motorista"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-5 h-16"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-5 min-h-16 pt-1 safe-pb"
       >
         {[
           { id: 'operation' as const, label: 'Ao vivo', icon: Navigation },
@@ -887,7 +912,7 @@ export function DriverWorkspace({
               key={item.id}
               type="button"
               onClick={() => setTab(item.id)}
-              className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold ${
+              className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold active:scale-95 transition-transform ${
                 active ? 'text-[#2563EB]' : 'text-slate-500'
               }`}
             >
@@ -897,6 +922,14 @@ export function DriverWorkspace({
           );
         })}
       </nav>
+
+      {openLegalDoc && (
+        <LegalDocumentPage
+          type={openLegalDoc}
+          onClose={() => setOpenLegalDoc(null)}
+          onSwitchType={setOpenLegalDoc}
+        />
+      )}
     </div>
   );
 }

@@ -96,6 +96,7 @@ export interface Ride {
   origin: GeoPointData;
   destination: GeoPointData;
   distanceKm: number;
+  passengerCount?: number;
   estimatedPrice: number;
   finalPrice?: number;
   paymentMethod: PaymentMethod;
@@ -154,6 +155,8 @@ export interface RatingRecord {
 export interface TariffSettings {
   baseFare: number;
   pricePerKm: number;
+  pricePerMinute: number;
+  extraPassengerFeePercent: number;
   minimumFare: number;
   currency: string;
   searchRadius: number;

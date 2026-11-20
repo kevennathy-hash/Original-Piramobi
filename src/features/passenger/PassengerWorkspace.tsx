@@ -14,8 +14,10 @@ import {
   Phone,
   Star,
   User,
+  Users,
   XCircle,
 } from 'lucide-react';
+import { LegalDocumentPage, type LegalDocType } from '../../components/LegalDocumentModal';
 import { OpenStreetMapView } from '../../components/OpenStreetMapView';
 import { PushNotificationPanel } from '../../components/PushNotificationPanel';
 import {
@@ -54,6 +56,7 @@ import {
   buildWazeNavigationUrl,
   calculateEstimatedFare,
   calculateHaversineKm,
+  estimateDurationMinutesFromKm,
   formatBRL,
   formatDateTimeBR,
   isActiveRideStatus,
@@ -72,6 +75,7 @@ interface PassengerWorkspaceProps {
     origin: GeoPointData;
     destination: GeoPointData;
     distanceKm: number;
+    passengerCount?: number;
     estimatedPrice: number;
     paymentMethod: PaymentMethod;
   }) => Promise<void>;
@@ -106,6 +110,7 @@ export function PassengerWorkspace({
   onSendTestPush,
 }: PassengerWorkspaceProps) {
   const [tab, setTab] = useState<PassengerTab>('home');
+  const [openLegalDoc, setOpenLegalDoc] = useState<LegalDocType | null>(null);
   const geo = useGeolocation(false);
 
   // Origin structured address (Pirapemas - MA) — starts blank for customer input
@@ -124,6 +129,7 @@ export function PassengerWorkspace({
   const [destNeighborhood, setDestNeighborhood] = useState('');
   const [destCoords, setDestCoords] = useState<{ lat: number; lng: number } | null>(null);
   const [geocodingDest, setGeocodingDest] = useState(false);
+  const [passengerCount, setPassengerCount] = useState(1);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('pix');
 
   const originAddress = useMemo(
@@ -290,10 +296,20 @@ export function PassengerWorkspace({
     return roadRoute?.distanceKm ?? calculateHaversineKm(originCoords, destCoords);
   }, [roadRoute, originCoords, destCoords]);
 
+  const estimatedDurationMinutes = useMemo(() => {
+    if (estimatedDistanceKm === null) return 0;
+    return roadRoute?.durationMinutes ?? estimateDurationMinutesFromKm(estimatedDistanceKm);
+  }, [roadRoute, estimatedDistanceKm]);
+
   const estimatedPrice = useMemo(() => {
     if (estimatedDistanceKm === null) return null;
-    return calculateEstimatedFare(estimatedDistanceKm, settings);
-  }, [estimatedDistanceKm, settings]);
+    return calculateEstimatedFare(
+      estimatedDistanceKm,
+      settings,
+      estimatedDurationMinutes,
+      passengerCount
+    );
+  }, [estimatedDistanceKm, estimatedDurationMinutes, passengerCount, settings]);
 
   const handleUseCurrentGpsAsOrigin = () => {
     geo.requestLocation();
@@ -324,6 +340,7 @@ export function PassengerWorkspace({
         origin: { address: originAddress.trim(), ...originCoords },
         destination: { address: destAddress.trim(), ...destCoords },
         distanceKm: estimatedDistanceKm,
+        passengerCount,
         estimatedPrice,
         paymentMethod,
       });
@@ -776,6 +793,37 @@ export function PassengerWorkspace({
                   </div>
                 </div>
 
+                {/* Passenger Count */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs font-semibold text-slate-700 flex items-center gap-1.5">
+                      <Users className="w-3.5 h-3.5 text-[#2563EB]" />
+                      Quantas pessoas vão na corrida?
+                    </p>
+                    {(settings.extraPassengerFeePercent ?? 0) > 0 && (
+                      <span className="text-[11px] font-medium text-slate-500">
+                        +{settings.extraPassengerFeePercent}% por pessoa extra
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-4 gap-2">
+                    {[1, 2, 3, 4].map((count) => (
+                      <button
+                        key={count}
+                        type="button"
+                        onClick={() => setPassengerCount(count)}
+                        className={`min-h-[42px] px-2 rounded-xl border text-xs font-bold flex items-center justify-center gap-1 transition-colors ${
+                          passengerCount === count
+                            ? 'border-[#2563EB] bg-blue-50 text-[#2563EB]'
+                            : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        {count} {count === 1 ? 'pessoa' : 'pessoas'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
                 {/* Payment Method */}
                 <div className="space-y-2">
                   <p className="text-xs font-semibold text-slate-700">
@@ -817,7 +865,7 @@ export function PassengerWorkspace({
                         ? 'Aguardando destino'
                         : routeLoading
                           ? 'Calculando rota pelas vias...'
-                          : 'Valor estimado'}
+                          : `Valor estimado (${passengerCount} ${passengerCount === 1 ? 'pessoa' : 'pessoas'})`}
                     </span>
                     <span className="font-mono text-2xl font-bold text-[#0A0D14] tabular-nums">
                       {estimatedPrice !== null ? formatBRL(estimatedPrice) : 'R$ —'}
@@ -838,13 +886,12 @@ export function PassengerWorkspace({
                     )}
                   </p>
                   <p className="text-[11px] text-slate-500 tabular-nums">
-                    Base {formatBRL(settings.baseFare)} + {formatBRL(settings.pricePerKm)}/km (mín.{' '}
-                    {formatBRL(settings.minimumFare)}) ·{' '}
-                    {!destCoords
-                      ? 'Traçado gratuito via OpenStreetMap / OSRM.'
-                      : roadRoute?.source === 'road'
-                        ? 'Traçado gratuito via OpenStreetMap / OSRM.'
-                        : 'Usando estimativa geográfica (rota pelas vias indisponível).'}
+                    Base {formatBRL(settings.baseFare)} + {formatBRL(settings.pricePerKm)}/km +{' '}
+                    {formatBRL(settings.pricePerMinute ?? 0)}/min (mín.{' '}
+                    {formatBRL(settings.minimumFare)})
+                    {passengerCount > 1 && (settings.extraPassengerFeePercent ?? 0) > 0
+                      ? ` · +${(passengerCount - 1) * (settings.extraPassengerFeePercent ?? 0)}% por ${passengerCount - 1} ${passengerCount - 1 === 1 ? 'pessoa extra' : 'pessoas extras'}`
+                      : ' · Valor base para 1 pessoa.'}
                   </p>
                 </div>
 
@@ -1056,12 +1103,28 @@ export function PassengerWorkspace({
                 Dinheiro ou Pix ao final da corrida. O PiraMobi Beta não armazena dados de cartão.
               </p>
               <p>
-                <strong>Privacidade:</strong> seu telefone e histórico são isolados pelas regras de
-                segurança do Firebase Firestore.
+                <strong>Privacidade:</strong> seu telefone e histórico são mantidos em sigilo e
+                protegidos conforme nossa Política de Privacidade.
               </p>
               <p>
                 <strong>Suporte:</strong> suporte@piramobi.app · Atendimento em horário comercial.
               </p>
+              <div className="pt-2 border-t border-slate-100 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => setOpenLegalDoc('terms')}
+                  className="min-h-[38px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-[#0A0D14] active:scale-[0.98] transition-all"
+                >
+                  Termos de Uso
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setOpenLegalDoc('privacy')}
+                  className="min-h-[38px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-[#0A0D14] active:scale-[0.98] transition-all"
+                >
+                  Política de Privacidade
+                </button>
+              </div>
             </div>
           </section>
         </div>
@@ -1193,7 +1256,7 @@ export function PassengerWorkspace({
       {/* Mobile Fixed Bottom Tab Bar */}
       <nav
         aria-label="Navegação do passageiro"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-4 h-16"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-4 min-h-16 pt-1 safe-pb"
       >
         {[
           { id: 'home' as const, label: 'Início', icon: Home },
@@ -1208,7 +1271,7 @@ export function PassengerWorkspace({
               key={item.id}
               type="button"
               onClick={() => setTab(item.id)}
-              className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold ${
+              className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold active:scale-95 transition-transform ${
                 active ? 'text-[#2563EB]' : 'text-slate-500'
               }`}
             >
@@ -1218,6 +1281,14 @@ export function PassengerWorkspace({
           );
         })}
       </nav>
+
+      {openLegalDoc && (
+        <LegalDocumentPage
+          type={openLegalDoc}
+          onClose={() => setOpenLegalDoc(null)}
+          onSwitchType={setOpenLegalDoc}
+        />
+      )}
     </div>
   );
 }

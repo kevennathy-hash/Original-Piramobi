@@ -120,7 +120,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'id', 'passengerId', 'passengerName', 'driverId', 'driverName', 'driverPhone', 'driverPhotoURL',
           'vehicleType', 'vehicleInfo', 'driverLocation', 'origin', 'destination', 'distanceKm',
-          'estimatedPrice', 'finalPrice', 'paymentMethod', 'paymentStatus', 'status',
+          'passengerCount', 'estimatedPrice', 'finalPrice', 'paymentMethod', 'paymentStatus', 'status',
           'cancelReason', 'cancelledBy', 'declinedBy', 'expiresAt', 'rated',
           'createdAt', 'acceptedAt', 'startedAt', 'completedAt', 'cancelledAt'
         ]) &&
@@ -138,6 +138,7 @@ service cloud.firestore {
         isValidGeoPointMap(data.origin) &&
         isValidGeoPointMap(data.destination) &&
         (!('distanceKm' in data) || (data.distanceKm is number && data.distanceKm >= 0 && data.distanceKm <= 1500)) &&
+        (!('passengerCount' in data) || (data.passengerCount is number && data.passengerCount >= 1 && data.passengerCount <= 6)) &&
         data.estimatedPrice is number && data.estimatedPrice >= 0 && data.estimatedPrice <= 25000 &&
         (!('finalPrice' in data) || (data.finalPrice is number && data.finalPrice >= 0 && data.finalPrice <= 25000)) &&
         data.paymentMethod in ['cash', 'pix'] &&
@@ -192,9 +193,11 @@ service cloud.firestore {
 
     function isValidSettings(data) {
       return data.keys().hasAll(['baseFare', 'pricePerKm', 'minimumFare', 'currency', 'searchRadius', 'requestExpirationSeconds']) &&
-        data.keys().hasOnly(['baseFare', 'pricePerKm', 'minimumFare', 'currency', 'searchRadius', 'requestExpirationSeconds', 'updatedAt']) &&
+        data.keys().hasOnly(['baseFare', 'pricePerKm', 'pricePerMinute', 'extraPassengerFeePercent', 'minimumFare', 'currency', 'searchRadius', 'requestExpirationSeconds', 'updatedAt']) &&
         data.baseFare is number && data.baseFare >= 0 && data.baseFare <= 500 &&
         data.pricePerKm is number && data.pricePerKm >= 0 && data.pricePerKm <= 100 &&
+        (!('pricePerMinute' in data) || (data.pricePerMinute is number && data.pricePerMinute >= 0 && data.pricePerMinute <= 50)) &&
+        (!('extraPassengerFeePercent' in data) || (data.extraPassengerFeePercent is number && data.extraPassengerFeePercent >= 0 && data.extraPassengerFeePercent <= 100)) &&
         data.minimumFare is number && data.minimumFare >= 0 && data.minimumFare <= 500 &&
         isValidString(data.currency, 2, 10) &&
         data.searchRadius is number && data.searchRadius >= 1 && data.searchRadius <= 100 &&
@@ -220,14 +223,14 @@ service cloud.firestore {
     match /users/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if isAdmin();
-      allow create: if isVerified() &&
+      allow create: if isSignedIn() &&
         isValidId(userId) &&
         isOwner(userId) &&
         isValidUser(incoming(), userId) &&
         incoming().role in ['passenger', 'driver'] &&
         incoming().active == true &&
         incoming().createdAt == request.time;
-      allow update: if isVerified() &&
+      allow update: if isSignedIn() &&
         isValidId(userId) &&
         isValidUser(incoming(), userId) &&
         incoming().uid == existing().uid &&
@@ -244,12 +247,12 @@ service cloud.firestore {
     match /drivers/{driverId} {
       allow get: if isValidId(driverId) && (isOwner(driverId) || isAdmin());
       allow list: if isAdmin();
-      allow create: if isVerified() &&
+      allow create: if isSignedIn() &&
         isValidId(driverId) &&
         isOwner(driverId) &&
         isValidDriver(incoming(), driverId) &&
         incoming().updatedAt == request.time;
-      allow update: if isVerified() &&
+      allow update: if isSignedIn() &&
         isValidId(driverId) &&
         isValidDriver(incoming(), driverId) &&
         incoming().uid == existing().uid &&
@@ -266,29 +269,29 @@ service cloud.firestore {
     match /activeDrivers/{driverId} {
       allow get: if isValidId(driverId) && isSignedIn();
       allow list: if isSignedIn();
-      allow create, update: if isVerified() &&
+      allow create, update: if isSignedIn() &&
         isValidId(driverId) &&
         isOwner(driverId) &&
         isValidActiveDriver(incoming(), driverId) &&
         incoming().updatedAt == request.time;
-      allow delete: if isAdmin() || (isVerified() && isValidId(driverId) && isOwner(driverId));
+      allow delete: if isAdmin() || (isSignedIn() && isValidId(driverId) && isOwner(driverId));
     }
 
     // Vehicles
     match /vehicles/{vehicleId} {
       allow get: if isValidId(vehicleId) && (isAdmin() || (isSignedIn() && existing().driverId == request.auth.uid));
       allow list: if isAdmin() || (isSignedIn() && resource.data.driverId == request.auth.uid);
-      allow create: if isVerified() &&
+      allow create: if isSignedIn() &&
         isValidId(vehicleId) &&
         isValidVehicle(incoming(), vehicleId) &&
         incoming().driverId == request.auth.uid;
-      allow update: if isVerified() &&
+      allow update: if isSignedIn() &&
         isValidId(vehicleId) &&
         isValidVehicle(incoming(), vehicleId) &&
         incoming().driverId == existing().driverId &&
         (isAdmin() || (existing().driverId == request.auth.uid &&
           incoming().diff(existing()).affectedKeys().hasOnly(['vehicleType', 'brand', 'model', 'color', 'plate', 'year'])));
-      allow delete: if isAdmin() || (isVerified() && isValidId(vehicleId) && existing().driverId == request.auth.uid);
+      allow delete: if isAdmin() || (isSignedIn() && isValidId(vehicleId) && existing().driverId == request.auth.uid);
     }
 
     // Rides (state machine + exclusive acceptance)
@@ -305,7 +308,7 @@ service cloud.firestore {
         resource.data.driverId == request.auth.uid ||
         resource.data.status in ['requested', 'searching_driver']
       );
-      allow create: if isVerified() &&
+      allow create: if isSignedIn() &&
         isValidId(rideId) &&
         isValidRide(incoming(), rideId) &&
         incoming().passengerId == request.auth.uid &&
@@ -313,7 +316,7 @@ service cloud.firestore {
         incoming().status in ['requested', 'searching_driver'] &&
         incoming().paymentStatus == 'pending' &&
         incoming().createdAt == request.time;
-      allow update: if isVerified() &&
+      allow update: if isSignedIn() &&
         isValidId(rideId) &&
         isValidRide(incoming(), rideId) &&
         incoming().id == existing().id &&
@@ -373,37 +376,37 @@ service cloud.firestore {
     match /notifications/{notificationId} {
       allow get: if isValidId(notificationId) && (isAdmin() || (isSignedIn() && existing().userId == request.auth.uid));
       allow list: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
-      allow create: if isVerified() &&
+      allow create: if isSignedIn() &&
         isValidId(notificationId) &&
         isValidNotification(incoming(), notificationId) &&
         incoming().read == false &&
         incoming().createdAt == request.time;
-      allow update: if isVerified() &&
+      allow update: if isSignedIn() &&
         isValidId(notificationId) &&
         isValidNotification(incoming(), notificationId) &&
         incoming().userId == existing().userId &&
         incoming().createdAt == existing().createdAt &&
         (isAdmin() || (existing().userId == request.auth.uid &&
           incoming().diff(existing()).affectedKeys().hasOnly(['read'])));
-      allow delete: if isAdmin() || (isVerified() && isValidId(notificationId) && existing().userId == request.auth.uid);
+      allow delete: if isAdmin() || (isSignedIn() && isValidId(notificationId) && existing().userId == request.auth.uid);
     }
 
     // Push Tokens
     match /pushTokens/{tokenId} {
       allow get: if isValidId(tokenId) && (isAdmin() || (isSignedIn() && existing().userId == request.auth.uid));
       allow list: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
-      allow create: if isVerified() &&
+      allow create: if isSignedIn() &&
         isValidId(tokenId) &&
         isValidPushToken(incoming(), tokenId) &&
         incoming().userId == request.auth.uid &&
         incoming().registeredAt == request.time;
-      allow update: if isVerified() &&
+      allow update: if isSignedIn() &&
         isValidId(tokenId) &&
         isValidPushToken(incoming(), tokenId) &&
         incoming().userId == existing().userId &&
         (isAdmin() || (existing().userId == request.auth.uid &&
           incoming().diff(existing()).affectedKeys().hasOnly(['token', 'active', 'registeredAt'])));
-      allow delete: if isAdmin() || (isVerified() && isValidId(tokenId) && existing().userId == request.auth.uid);
+      allow delete: if isAdmin() || (isSignedIn() && isValidId(tokenId) && existing().userId == request.auth.uid);
     }
 
     // Ratings
@@ -418,7 +421,7 @@ service cloud.firestore {
         resource.data.passengerId == request.auth.uid ||
         resource.data.driverId == request.auth.uid
       );
-      allow create: if isVerified() &&
+      allow create: if isSignedIn() &&
         isValidId(ratingId) &&
         isValidRating(incoming(), ratingId) &&
         incoming().passengerId == request.auth.uid &&

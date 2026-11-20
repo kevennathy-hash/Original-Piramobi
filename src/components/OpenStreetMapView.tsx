@@ -333,14 +333,14 @@ export function OpenStreetMapView({
 
   const statusBadgeText =
     viewportPlan.mode === 'same_city_pickup'
-      ? 'Zoom na cidade · Motorista próximo ao passageiro'
+      ? 'Motorista próximo ao embarque'
       : viewportPlan.mode === 'same_city_route'
         ? routeSource === 'road'
-          ? 'Zoom urbano · Rota pelas vias (OSRM)'
-          : 'Zoom urbano · OpenStreetMap gratuito'
+          ? 'Rota urbana calculada'
+          : 'Mapa urbano · Pirapemas - MA'
         : routeSource === 'road'
-          ? 'OpenStreetMap gratuito · Rota pelas vias (OSRM)'
-          : 'OpenStreetMap gratuito · Estimativa geográfica';
+          ? 'Rota calculada · Pirapemas - MA'
+          : 'Mapa em tempo real · Pirapemas - MA';
 
   return (
     <div

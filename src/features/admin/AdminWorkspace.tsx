@@ -20,7 +20,12 @@ import type {
   TariffSettings,
   UserProfile,
 } from '../../types';
-import { formatBRL, formatDateTimeBR, isActiveRideStatus } from '../../utils/rideEngine';
+import {
+  calculateEstimatedFare,
+  formatBRL,
+  formatDateTimeBR,
+  isActiveRideStatus,
+} from '../../utils/rideEngine';
 
 type AdminTab = 'overview' | 'rides' | 'users' | 'ratings' | 'push' | 'settings';
 
@@ -62,6 +67,10 @@ export function AdminWorkspace({
   // Settings form
   const [baseFare, setBaseFare] = useState(String(settings.baseFare));
   const [pricePerKm, setPricePerKm] = useState(String(settings.pricePerKm));
+  const [pricePerMinute, setPricePerMinute] = useState(String(settings.pricePerMinute ?? 0.42));
+  const [extraPassengerFeePercent, setExtraPassengerFeePercent] = useState(
+    String(settings.extraPassengerFeePercent ?? 15)
+  );
   const [minimumFare, setMinimumFare] = useState(String(settings.minimumFare));
   const [searchRadius, setSearchRadius] = useState(String(settings.searchRadius));
   const [expirationSec, setExpirationSec] = useState(String(settings.requestExpirationSeconds));
@@ -98,6 +107,8 @@ export function AdminWorkspace({
     await onUpdateSettings({
       baseFare: Number(baseFare),
       pricePerKm: Number(pricePerKm),
+      pricePerMinute: Number(pricePerMinute),
+      extraPassengerFeePercent: Number(extraPassengerFeePercent),
       minimumFare: Number(minimumFare),
       currency: 'BRL',
       searchRadius: Number(searchRadius),
@@ -398,7 +409,7 @@ export function AdminWorkspace({
                   Enviar Notificação Push
                 </h2>
                 <p className="text-xs text-slate-600">
-                  Disparo imediato via OneSignal para app Android e navegador/PWA.
+                  Disparo imediato de alertas para todos os aparelhos ativos.
                 </p>
               </div>
             </div>
@@ -504,7 +515,7 @@ export function AdminWorkspace({
               className="w-full min-h-[46px] rounded-xl bg-[#2563EB] text-white text-sm font-semibold hover:bg-[#1D4ED8] disabled:opacity-60 flex items-center justify-center gap-2 transition-colors"
             >
               <Send className="w-4 h-4" />
-              {pushSending ? 'Enviando via OneSignal...' : 'Enviar push agora'}
+              {pushSending ? 'Enviando comunicado...' : 'Enviar push agora'}
             </button>
           </form>
 
@@ -514,7 +525,7 @@ export function AdminWorkspace({
             </h2>
             <p className="text-xs text-slate-600 leading-relaxed">
               Além dos comunicados manuais acima, o PiraMobi dispara notificações push automaticamente
-              via OneSignal + Cloudflare Worker para cada etapa das corridas:
+              para cada etapa das corridas:
             </p>
             <div className="space-y-2.5 text-xs">
               {[
@@ -597,10 +608,39 @@ export function AdminWorkspace({
                 <input
                   id="s-km"
                   type="number"
-                  step="0.05"
+                  step="0.01"
                   min="0"
                   value={pricePerKm}
                   onChange={(e) => setPricePerKm(e.target.value)}
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 text-sm font-mono"
+                />
+              </div>
+              <div>
+                <label htmlFor="s-per-min" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Preço por minuto (R$)
+                </label>
+                <input
+                  id="s-per-min"
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  value={pricePerMinute}
+                  onChange={(e) => setPricePerMinute(e.target.value)}
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 text-sm font-mono"
+                />
+              </div>
+              <div>
+                <label htmlFor="s-extra-pax" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Acréscimo por pessoa extra (%)
+                </label>
+                <input
+                  id="s-extra-pax"
+                  type="number"
+                  step="1"
+                  min="0"
+                  max="100"
+                  value={extraPassengerFeePercent}
+                  onChange={(e) => setExtraPassengerFeePercent(e.target.value)}
                   className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 text-sm font-mono"
                 />
               </div>
@@ -647,6 +687,81 @@ export function AdminWorkspace({
                 />
               </div>
             </div>
+            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600 space-y-1">
+              <p className="font-semibold text-[#0A0D14]">Simulação automática com estes valores:</p>
+              <p className="tabular-nums">
+                Pirapemas → São Luís (1 pessoa):{' '}
+                <strong className="text-[#0A0D14]">
+                  {formatBRL(
+                    calculateEstimatedFare(
+                      169.5,
+                      {
+                        baseFare: Number(baseFare) || 0,
+                        pricePerKm: Number(pricePerKm) || 0,
+                        pricePerMinute: Number(pricePerMinute) || 0,
+                        extraPassengerFeePercent: Number(extraPassengerFeePercent) || 0,
+                        minimumFare: Number(minimumFare) || 0,
+                      },
+                      187,
+                      1
+                    )
+                  )}
+                </strong>{' '}
+                · (2 pessoas):{' '}
+                <strong className="text-[#0A0D14]">
+                  {formatBRL(
+                    calculateEstimatedFare(
+                      169.5,
+                      {
+                        baseFare: Number(baseFare) || 0,
+                        pricePerKm: Number(pricePerKm) || 0,
+                        pricePerMinute: Number(pricePerMinute) || 0,
+                        extraPassengerFeePercent: Number(extraPassengerFeePercent) || 0,
+                        minimumFare: Number(minimumFare) || 0,
+                      },
+                      187,
+                      2
+                    )
+                  )}
+                </strong>
+              </p>
+              <p className="tabular-nums">
+                Corrida local 2 km (1 pessoa):{' '}
+                <strong className="text-[#0A0D14]">
+                  {formatBRL(
+                    calculateEstimatedFare(
+                      2,
+                      {
+                        baseFare: Number(baseFare) || 0,
+                        pricePerKm: Number(pricePerKm) || 0,
+                        pricePerMinute: Number(pricePerMinute) || 0,
+                        extraPassengerFeePercent: Number(extraPassengerFeePercent) || 0,
+                        minimumFare: Number(minimumFare) || 0,
+                      },
+                      6,
+                      1
+                    )
+                  )}
+                </strong>{' '}
+                · (2 pessoas):{' '}
+                <strong className="text-[#0A0D14]">
+                  {formatBRL(
+                    calculateEstimatedFare(
+                      2,
+                      {
+                        baseFare: Number(baseFare) || 0,
+                        pricePerKm: Number(pricePerKm) || 0,
+                        pricePerMinute: Number(pricePerMinute) || 0,
+                        extraPassengerFeePercent: Number(extraPassengerFeePercent) || 0,
+                        minimumFare: Number(minimumFare) || 0,
+                      },
+                      6,
+                      2
+                    )
+                  )}
+                </strong>
+              </p>
+            </div>
             <button
               type="submit"
               className="w-full min-h-[46px] rounded-xl bg-[#2563EB] text-white text-sm font-semibold hover:bg-[#1D4ED8]"
@@ -659,27 +774,22 @@ export function AdminWorkspace({
             <div className="flex items-center gap-2">
               <Smartphone className="w-5 h-5 text-[#2563EB]" />
               <h2 className="font-display text-lg font-bold text-[#0A0D14]">
-                Configuração Android & EAS Build
+                Operação e Regras do Aplicativo
               </h2>
             </div>
             <div className="space-y-3 text-xs text-slate-600 leading-relaxed">
               <p>
-                Os arquivos <code className="font-mono text-[#0A0D14]">app.json</code> (pacote{' '}
-                <code className="font-mono text-[#0A0D14]">com.piramobi.app</code>) e{' '}
-                <code className="font-mono text-[#0A0D14]">eas.json</code> (perfil{' '}
-                <code className="font-mono text-[#0A0D14]">preview</code> para APK) já estão
-                configurados na raiz do projeto.
+                <strong>Área de cobertura:</strong> motoristas cadastrados em Pirapemas - MA com
+                atendimento local e corridas intermunicipais para todo o Maranhão.
               </p>
-              <div className="p-3.5 rounded-xl bg-[#0A0D14] text-slate-100 font-mono text-[11px] space-y-1">
-                <p>npm install -g eas-cli</p>
-                <p>eas login</p>
-                <p>eas build --platform android --profile preview</p>
-              </div>
               <p>
-                <strong>Notificações Push Android:</strong> envie notificações pelo backend seguro
-                (Firebase Cloud Functions ou servidor Node.js) usando os tokens salvos na coleção{' '}
-                <code className="font-mono text-[#0A0D14]">pushTokens</code>. Nunca inclua chaves
-                privadas no cliente.
+                <strong>Pagamento direto:</strong> todas as corridas da versão Beta são pagas
+                diretamente ao motorista em Pix ou Dinheiro ao final da viagem.
+              </p>
+              <p>
+                <strong>Alertas em tempo real:</strong> motoristas online recebem novas chamadas
+                automaticamente e você pode disparar comunicados gerais pela aba{' '}
+                <strong>Push (Todos)</strong>.
               </p>
             </div>
           </section>

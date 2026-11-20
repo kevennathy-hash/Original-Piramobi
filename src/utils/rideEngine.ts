@@ -25,16 +25,40 @@ export function calculateHaversineKm(
 }
 
 /**
- * Estimates ride fare in BRL using configurable tariff settings.
+ * Estimates driving duration in minutes from distance when road routing duration is not yet available.
+ * Uses an average ~55 km/h speed typical of Maranhão urban/intercity highways.
+ */
+export function estimateDurationMinutesFromKm(distanceKm: number): number {
+  const safeDist = Math.max(0, distanceKm);
+  if (safeDist <= 0) return 0;
+  return Math.max(3, Math.round((safeDist / 55) * 60));
+}
+
+/**
+ * Estimates ride fare in BRL using configurable tariff settings (base + km + minute, clamped to minimum)
+ * and applies an extra percentage surcharge per additional passenger beyond the 1st person.
  */
 export function calculateEstimatedFare(
   distanceKm: number,
-  settings: Pick<TariffSettings, 'baseFare' | 'pricePerKm' | 'minimumFare'>
+  settings: Pick<TariffSettings, 'baseFare' | 'pricePerKm' | 'minimumFare'> & {
+    pricePerMinute?: number;
+    extraPassengerFeePercent?: number;
+  },
+  durationMinutes = 0,
+  passengerCount = 1
 ): number {
   const safeDist = Math.max(0, distanceKm);
-  const raw = settings.baseFare + safeDist * settings.pricePerKm;
-  const clamped = Math.max(settings.minimumFare, raw);
-  return Number(clamped.toFixed(2));
+  const safeMin = Math.max(0, durationMinutes);
+  const perMin = settings.pricePerMinute ?? 0;
+  const raw = settings.baseFare + safeDist * settings.pricePerKm + safeMin * perMin;
+  const baseSinglePerson = Math.max(settings.minimumFare, raw);
+
+  const clampedPassengers = Math.max(1, Math.min(6, Math.round(passengerCount || 1)));
+  const extraPassengers = clampedPassengers - 1;
+  const extraFeePct = Math.max(0, settings.extraPassengerFeePercent ?? 0);
+  const multiplier = 1 + (extraPassengers * extraFeePct) / 100;
+
+  return Number((baseSinglePerson * multiplier).toFixed(2));
 }
 
 /**
