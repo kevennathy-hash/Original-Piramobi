@@ -16,6 +16,7 @@ import { useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { BETA_COMPLIANCE_NOTICE } from '../constants';
 import { usePiraMobi } from '../context/PiraMobiContext';
+import type { VehicleType } from '../types';
 import { isValidBrazilianPlate, normalizePlate } from '../utils/rideEngine';
 
 type AuthMode = 'login' | 'register' | 'recover';
@@ -36,6 +37,7 @@ export default function PiraMobiEntryScreen() {
   const [password, setPassword] = useState('');
 
   // Driver vehicle fields (beta: CNH not required)
+  const [vehicleType, setVehicleType] = useState<VehicleType>('car');
   const [brand, setBrand] = useState('');
   const [model, setModel] = useState('');
   const [color, setColor] = useState('');
@@ -114,6 +116,7 @@ export default function PiraMobiEntryScreen() {
           password,
           role: 'driver',
           vehicle: {
+            vehicleType,
             brand: brand.trim(),
             model: model.trim(),
             color: color.trim(),
@@ -241,7 +244,7 @@ export default function PiraMobiEntryScreen() {
                 <Text style={[styles.roleTitle, role === 'driver' && styles.roleTitleActive]}>
                   Motorista
                 </Text>
-                <Text style={styles.roleDesc}>Ficar online, aceitar corridas e acompanhar ganhos</Text>
+                <Text style={styles.roleDesc}>Carro ou Moto · ficar online e aceitar corridas</Text>
               </TouchableOpacity>
             </View>
           </View>
@@ -320,6 +323,46 @@ export default function PiraMobiEntryScreen() {
             {mode === 'register' && role === 'driver' && (
               <View style={styles.vehicleBox}>
                 <Text style={styles.vehicleHeading}>Dados do veículo</Text>
+                <Text style={styles.inputLabel}>Tipo de veículo</Text>
+                <View style={styles.rowGap}>
+                  <TouchableOpacity
+                    style={[styles.typeOption, vehicleType === 'car' && styles.typeOptionActive]}
+                    onPress={() => setVehicleType('car')}
+                  >
+                    <Ionicons
+                      name="car"
+                      size={18}
+                      color={vehicleType === 'car' ? '#047857' : '#64748B'}
+                    />
+                    <Text
+                      style={[
+                        styles.typeOptionText,
+                        vehicleType === 'car' && styles.typeOptionTextActive,
+                      ]}
+                    >
+                      Carro
+                    </Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={[styles.typeOption, vehicleType === 'moto' && styles.typeOptionActive]}
+                    onPress={() => setVehicleType('moto')}
+                  >
+                    <Ionicons
+                      name="bicycle"
+                      size={18}
+                      color={vehicleType === 'moto' ? '#047857' : '#64748B'}
+                    />
+                    <Text
+                      style={[
+                        styles.typeOptionText,
+                        vehicleType === 'moto' && styles.typeOptionTextActive,
+                      ]}
+                    >
+                      Moto
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+
                 <View style={styles.rowGap}>
                   <View style={styles.half}>
                     <Text style={styles.inputLabel}>Marca</Text>
@@ -327,7 +370,7 @@ export default function PiraMobiEntryScreen() {
                       style={styles.input}
                       value={brand}
                       onChangeText={setBrand}
-                      placeholder="Ex.: Fiat"
+                      placeholder={vehicleType === 'moto' ? 'Ex.: Honda' : 'Ex.: Fiat'}
                       placeholderTextColor="#94A3B8"
                     />
                   </View>
@@ -337,7 +380,7 @@ export default function PiraMobiEntryScreen() {
                       style={styles.input}
                       value={model}
                       onChangeText={setModel}
-                      placeholder="Ex.: Argo"
+                      placeholder={vehicleType === 'moto' ? 'Ex.: CG 160' : 'Ex.: Argo'}
                       placeholderTextColor="#94A3B8"
                     />
                   </View>
@@ -541,6 +584,21 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   vehicleHeading: { fontSize: 14, fontWeight: '700', color: '#0F172A' },
+  typeOption: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    borderWidth: 1.5,
+    borderColor: '#CBD5E1',
+    borderRadius: 10,
+    paddingVertical: 10,
+    backgroundColor: '#F8FAFC',
+  },
+  typeOptionActive: { borderColor: '#059669', backgroundColor: '#ECFDF5' },
+  typeOptionText: { fontSize: 13, fontWeight: '700', color: '#475569' },
+  typeOptionTextActive: { color: '#065F46' },
   rowGap: { flexDirection: 'row', gap: 10 },
   half: { flex: 1, gap: 4 },
   noticeBox: {

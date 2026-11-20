@@ -78,7 +78,7 @@ service cloud.firestore {
 
     function isValidActiveDriver(data, driverId) {
       return data.keys().hasAll(['uid', 'online', 'available', 'gpsActive', 'lat', 'lng', 'updatedAt']) &&
-        data.keys().hasOnly(['uid', 'online', 'available', 'gpsActive', 'lat', 'lng', 'vehicleLabel', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'online', 'available', 'gpsActive', 'lat', 'lng', 'vehicleType', 'vehicleLabel', 'updatedAt']) &&
         data.uid == driverId &&
         isValidId(data.uid) &&
         data.online is bool &&
@@ -86,16 +86,18 @@ service cloud.firestore {
         data.gpsActive is bool &&
         data.lat is number && data.lat >= -90 && data.lat <= 90 &&
         data.lng is number && data.lng >= -180 && data.lng <= 180 &&
+        (!('vehicleType' in data) || data.vehicleType in ['car', 'moto']) &&
         (!('vehicleLabel' in data) || (data.vehicleLabel is string && data.vehicleLabel.size() <= 80)) &&
         data.updatedAt is timestamp;
     }
 
     function isValidVehicle(data, vehicleId) {
       return data.keys().hasAll(['id', 'driverId', 'brand', 'model', 'color', 'plate', 'year']) &&
-        data.keys().hasOnly(['id', 'driverId', 'brand', 'model', 'color', 'plate', 'year']) &&
+        data.keys().hasOnly(['id', 'driverId', 'vehicleType', 'brand', 'model', 'color', 'plate', 'year']) &&
         data.id == vehicleId &&
         isValidId(data.id) &&
         isValidId(data.driverId) &&
+        (!('vehicleType' in data) || data.vehicleType in ['car', 'moto']) &&
         isValidString(data.brand, 2, 60) &&
         isValidString(data.model, 1, 60) &&
         isValidString(data.color, 2, 40) &&
@@ -117,7 +119,7 @@ service cloud.firestore {
       return data.keys().hasAll(['id', 'passengerId', 'origin', 'destination', 'estimatedPrice', 'paymentMethod', 'paymentStatus', 'status', 'createdAt']) &&
         data.keys().hasOnly([
           'id', 'passengerId', 'passengerName', 'driverId', 'driverName', 'driverPhone', 'driverPhotoURL',
-          'vehicleInfo', 'driverLocation', 'origin', 'destination', 'distanceKm',
+          'vehicleType', 'vehicleInfo', 'driverLocation', 'origin', 'destination', 'distanceKm',
           'estimatedPrice', 'finalPrice', 'paymentMethod', 'paymentStatus', 'status',
           'cancelReason', 'cancelledBy', 'declinedBy', 'expiresAt', 'rated',
           'createdAt', 'acceptedAt', 'startedAt', 'completedAt', 'cancelledAt'
@@ -130,7 +132,8 @@ service cloud.firestore {
         (!('driverName' in data) || (data.driverName is string && data.driverName.size() <= 100)) &&
         (!('driverPhone' in data) || (data.driverPhone is string && data.driverPhone.size() <= 25)) &&
         (!('driverPhotoURL' in data) || (data.driverPhotoURL is string && data.driverPhotoURL.size() <= 500)) &&
-        (!('vehicleInfo' in data) || (data.vehicleInfo is map && data.vehicleInfo.keys().hasOnly(['brand', 'model', 'color', 'plate', 'year']))) &&
+        (!('vehicleType' in data) || data.vehicleType in ['car', 'moto']) &&
+        (!('vehicleInfo' in data) || (data.vehicleInfo is map && data.vehicleInfo.keys().hasOnly(['vehicleType', 'brand', 'model', 'color', 'plate', 'year']))) &&
         (!('driverLocation' in data) || (data.driverLocation is map && data.driverLocation.keys().hasOnly(['lat', 'lng']))) &&
         isValidGeoPointMap(data.origin) &&
         isValidGeoPointMap(data.destination) &&
@@ -284,7 +287,7 @@ service cloud.firestore {
         isValidVehicle(incoming(), vehicleId) &&
         incoming().driverId == existing().driverId &&
         (isAdmin() || (existing().driverId == request.auth.uid &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['brand', 'model', 'color', 'plate', 'year'])));
+          incoming().diff(existing()).affectedKeys().hasOnly(['vehicleType', 'brand', 'model', 'color', 'plate', 'year'])));
       allow delete: if isAdmin() || (isVerified() && isValidId(vehicleId) && existing().driverId == request.auth.uid);
     }
 

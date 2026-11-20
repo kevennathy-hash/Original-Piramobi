@@ -13,6 +13,7 @@ export type RideStatus =
 
 export type PaymentMethod = 'cash' | 'pix';
 export type PaymentStatus = 'pending' | 'paid';
+export type VehicleType = 'car' | 'moto';
 
 export interface GeoPointData {
   address: string;
@@ -34,6 +35,7 @@ export interface UserProfile {
 export interface Vehicle {
   id: string;
   driverId: string;
+  vehicleType?: VehicleType;
   brand: string;
   model: string;
   color: string;
@@ -68,11 +70,13 @@ export interface OnlineDriverPresence {
   gpsActive: boolean;
   lat: number;
   lng: number;
+  vehicleType?: VehicleType;
   vehicleLabel?: string;
   updatedAt: string;
 }
 
 export interface RideVehicleInfo {
+  vehicleType?: VehicleType;
   brand: string;
   model: string;
   color: string;
@@ -88,6 +92,7 @@ export interface Ride {
   driverName?: string;
   driverPhone?: string;
   driverPhotoURL?: string;
+  vehicleType?: VehicleType;
   vehicleInfo?: RideVehicleInfo;
   driverLocation?: {
     lat: number;

@@ -1,5 +1,6 @@
 import type { GeoPointData } from '../types';
 import { calculateHaversineKm } from '../utils/rideEngine';
+import { CACHE_TTL, getCached, setCached } from './localCache';
 
 export interface RoadRouteResult {
   distanceKm: number;
@@ -76,6 +77,10 @@ export async function fetchRoadRoute(
   origin: Pick<GeoPointData, 'lat' | 'lng'>,
   destination: Pick<GeoPointData, 'lat' | 'lng'>
 ): Promise<RoadRouteResult> {
+  const cacheKey = `route_${origin.lat.toFixed(3)}_${origin.lng.toFixed(3)}_${destination.lat.toFixed(3)}_${destination.lng.toFixed(3)}`;
+  const cached = await getCached<RoadRouteResult>(cacheKey);
+  if (cached) return cached;
+
   const fallback: RoadRouteResult = {
     distanceKm: calculateHaversineKm(origin, destination),
     durationMinutes: null,
@@ -94,7 +99,7 @@ export async function fetchRoadRoute(
     if (json.code !== 'Ok' || !best || typeof best.distance !== 'number') {
       return fallback;
     }
-    return {
+    const result: RoadRouteResult = {
       distanceKm: Math.max(0.5, Number((best.distance / 1000).toFixed(1))),
       durationMinutes:
         typeof best.duration === 'number' && best.duration > 0
@@ -102,6 +107,8 @@ export async function fetchRoadRoute(
           : null,
       source: 'road',
     };
+    await setCached(cacheKey, result, CACHE_TTL.ROAD_ROUTE);
+    return result;
   } catch {
     return fallback;
   }
@@ -110,6 +117,11 @@ export async function fetchRoadRoute(
 export async function geocodeMaranhaoAddress(query: string): Promise<GeoPointData | null> {
   const trimmed = query.trim();
   if (trimmed.length < 3) return null;
+
+  const cacheKey = `geo_${normalizeSearchText(trimmed)}`;
+  const cached = await getCached<GeoPointData>(cacheKey);
+  if (cached) return { ...cached, address: trimmed };
+
   const searchQuery = /maranh[aã]o|\bma\b/i.test(trimmed)
     ? `${trimmed}, Brasil`
     : `${trimmed}, Maranhão, Brasil`;
@@ -125,7 +137,9 @@ export async function geocodeMaranhaoAddress(query: string): Promise<GeoPointDat
     const lat = Number(top.lat);
     const lng = Number(top.lon);
     if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
-    return { address: trimmed, lat, lng };
+    const point: GeoPointData = { address: trimmed, lat, lng };
+    await setCached(cacheKey, point, CACHE_TTL.GEOCODE);
+    return point;
   } catch {
     return null;
   }

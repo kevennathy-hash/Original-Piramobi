@@ -23,6 +23,7 @@ import {
   RIDE_STATUS_LABELS,
 } from '../constants';
 import { usePiraMobi } from '../context/PiraMobiContext';
+import type { VehicleType } from '../types';
 import {
   buildGoogleMapsDirectionsUrl,
   buildWazeNavigationUrl,
@@ -71,6 +72,7 @@ export default function DriverScreen() {
   const [cancelReason, setCancelReason] = useState(DRIVER_CANCEL_REASONS[0]);
 
   // Vehicle form
+  const [vehicleType, setVehicleType] = useState<VehicleType>(vehicle?.vehicleType || 'car');
   const [brand, setBrand] = useState(vehicle?.brand || '');
   const [model, setModel] = useState(vehicle?.model || '');
   const [color, setColor] = useState(vehicle?.color || '');
@@ -95,6 +97,7 @@ export default function DriverScreen() {
 
   useEffect(() => {
     if (vehicle) {
+      setVehicleType(vehicle.vehicleType || 'car');
       setBrand(vehicle.brand);
       setModel(vehicle.model);
       setColor(vehicle.color);
@@ -158,8 +161,11 @@ export default function DriverScreen() {
 
   const visibleOpenRides = useMemo(() => {
     if (!user || !driver?.online || activeRide) return [];
-    return openRides.filter((r) => !(r.declinedBy || []).includes(user.uid));
-  }, [openRides, user, driver?.online, activeRide]);
+    const myType: VehicleType = vehicle?.vehicleType || 'car';
+    return openRides.filter(
+      (r) => !(r.declinedBy || []).includes(user.uid) && (r.vehicleType || 'car') === myType
+    );
+  }, [openRides, user, driver?.online, activeRide, vehicle?.vehicleType]);
 
   const completedRides = useMemo(
     () => driverRides.filter((r) => r.status === 'completed'),
@@ -252,6 +258,7 @@ export default function DriverScreen() {
     setSavingVehicle(true);
     try {
       await saveVehicle({
+        vehicleType,
         brand: brand.trim(),
         model: model.trim(),
         color: color.trim(),
@@ -395,7 +402,8 @@ export default function DriverScreen() {
                       <Text style={styles.listAddr}>Embarque: {ride.origin.address}</Text>
                       <Text style={styles.listAddr}>Destino: {ride.destination.address}</Text>
                       <Text style={styles.listMeta}>
-                        {ride.distanceKm} km · {ride.paymentMethod === 'pix' ? 'Pix' : 'Dinheiro'}
+                        {ride.vehicleType === 'moto' ? 'Moto' : 'Carro'} · {ride.distanceKm} km ·{' '}
+                        {ride.paymentMethod === 'pix' ? 'Pix' : 'Dinheiro'}
                       </Text>
                       <View style={styles.rowGap}>
                         <TouchableOpacity
@@ -454,10 +462,55 @@ export default function DriverScreen() {
               <Ionicons name="information-circle" size={18} color="#92400E" />
               <Text style={styles.noticeText}>{BETA_COMPLIANCE_NOTICE}</Text>
             </View>
+            <Text style={styles.inputLabel}>Tipo de veículo</Text>
+            <View style={styles.rowGap}>
+              <TouchableOpacity
+                style={[styles.typeBtn, vehicleType === 'car' && styles.typeBtnActive]}
+                onPress={() => setVehicleType('car')}
+              >
+                <Ionicons
+                  name="car"
+                  size={18}
+                  color={vehicleType === 'car' ? '#047857' : '#64748B'}
+                />
+                <Text
+                  style={[styles.typeBtnText, vehicleType === 'car' && styles.typeBtnTextActive]}
+                >
+                  Carro
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.typeBtn, vehicleType === 'moto' && styles.typeBtnActive]}
+                onPress={() => setVehicleType('moto')}
+              >
+                <Ionicons
+                  name="bicycle"
+                  size={18}
+                  color={vehicleType === 'moto' ? '#047857' : '#64748B'}
+                />
+                <Text
+                  style={[styles.typeBtnText, vehicleType === 'moto' && styles.typeBtnTextActive]}
+                >
+                  Moto
+                </Text>
+              </TouchableOpacity>
+            </View>
             <Text style={styles.inputLabel}>Marca</Text>
-            <TextInput style={styles.input} value={brand} onChangeText={setBrand} />
+            <TextInput
+              style={styles.input}
+              value={brand}
+              onChangeText={setBrand}
+              placeholder={vehicleType === 'moto' ? 'Ex.: Honda' : 'Ex.: Fiat'}
+              placeholderTextColor="#94A3B8"
+            />
             <Text style={styles.inputLabel}>Modelo</Text>
-            <TextInput style={styles.input} value={model} onChangeText={setModel} />
+            <TextInput
+              style={styles.input}
+              value={model}
+              onChangeText={setModel}
+              placeholder={vehicleType === 'moto' ? 'Ex.: CG 160' : 'Ex.: Argo'}
+              placeholderTextColor="#94A3B8"
+            />
             <Text style={styles.inputLabel}>Cor</Text>
             <TextInput style={styles.input} value={color} onChangeText={setColor} />
             <Text style={styles.inputLabel}>Ano</Text>
@@ -689,6 +742,21 @@ const styles = StyleSheet.create({
     padding: 10,
   },
   noticeText: { flex: 1, fontSize: 12, color: '#92400E', lineHeight: 17 },
+  typeBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    borderWidth: 1.5,
+    borderColor: '#CBD5E1',
+    borderRadius: 10,
+    paddingVertical: 10,
+    backgroundColor: '#F8FAFC',
+  },
+  typeBtnActive: { borderColor: '#059669', backgroundColor: '#ECFDF5' },
+  typeBtnText: { fontSize: 13, fontWeight: '700', color: '#475569' },
+  typeBtnTextActive: { color: '#065F46' },
   inputLabel: { fontSize: 12, fontWeight: '600', color: '#334155' },
   input: {
     borderWidth: 1,

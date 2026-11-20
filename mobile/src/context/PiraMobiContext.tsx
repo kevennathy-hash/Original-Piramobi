@@ -1,6 +1,7 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
+import { AppState } from 'react-native';
 import { onAuthStateChanged } from 'firebase/auth';
-import { ADMIN_EMAIL, DEFAULT_TARIFF_SETTINGS } from '../constants';
+import { ADMIN_EMAIL, DEFAULT_TARIFF_SETTINGS, RIDE_STATUS_LABELS } from '../constants';
 import { auth, testFirestoreConnection } from '../firebase/config';
 import {
   acceptRideAtomic,
@@ -10,6 +11,7 @@ import {
   createRideRequest,
   createUserProfileDoc,
   declineRideRequest,
+  fetchTariffSettingsOnce,
   fetchUserProfile,
   loginWithEmailPassword,
   logoutFirebase,
@@ -27,7 +29,6 @@ import {
   subscribeOnlineDrivers,
   subscribeOpenRides,
   subscribePassengerRides,
-  subscribeTariffSettings,
   subscribeUserNotifications,
   subscribeUserPushTokens,
   syncActiveDriverPresence,
@@ -35,6 +36,7 @@ import {
   updateUserProfileDoc,
 } from '../services/firestoreService';
 import { registerAndroidExpoPush } from '../services/expoNotifications';
+import { CACHE_TTL, clearAppCache, getCached, setCached } from '../services/localCache';
 import type {
   AppNotification,
   DriverProfile,
@@ -48,8 +50,17 @@ import type {
   TariffSettings,
   UserProfile,
   Vehicle,
+  VehicleType,
 } from '../types';
-import { RIDE_STATUS_LABELS } from '../constants';
+
+function roughDistanceMeters(
+  a: { lat: number; lng: number },
+  b: { lat: number; lng: number }
+): number {
+  const dLat = (b.lat - a.lat) * 111320;
+  const dLng = (b.lng - a.lng) * 111320 * Math.cos((a.lat * Math.PI) / 180);
+  return Math.sqrt(dLat * dLat + dLng * dLng);
+}
 
 interface PiraMobiContextValue {
   ready: boolean;
@@ -84,6 +95,7 @@ interface PiraMobiContextValue {
     distanceKm: number;
     estimatedPrice: number;
     paymentMethod: PaymentMethod;
+    vehicleType: VehicleType;
   }) => Promise<void>;
   acceptRide: (
     rideId: string,
@@ -121,6 +133,7 @@ const PiraMobiContext = createContext<PiraMobiContextValue | null>(null);
 export function PiraMobiProvider({ children }: { children: React.ReactNode }) {
   const [ready, setReady] = useState(false);
   const [firebaseConnected, setFirebaseConnected] = useState(true);
+  const [isForeground, setIsForeground] = useState(AppState.currentState === 'active');
   const [user, setUser] = useState<UserProfile | null>(null);
   const [driver, setDriver] = useState<DriverProfile | null>(null);
   const [vehicle, setVehicle] = useState<Vehicle | null>(null);
@@ -135,13 +148,51 @@ export function PiraMobiProvider({ children }: { children: React.ReactNode }) {
   const [adminRides, setAdminRides] = useState<Ride[]>([]);
   const [adminRatings, setAdminRatings] = useState<RatingRecord[]>([]);
 
+  const lastGpsSyncRef = useRef<{ lat: number; lng: number; at: number } | null>(null);
+
+  // Pause non-essential Firestore listeners automatically when Android app is backgrounded
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (nextState) => {
+      setIsForeground(nextState === 'active');
+    });
+    return () => sub.remove();
+  }, []);
+
+  // Load cached tariffs once (6h TTL) instead of keeping an always-open listener
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      const cachedTariff = await getCached<TariffSettings>('tariff_settings');
+      if (cachedTariff && active) {
+        setSettings(cachedTariff);
+        return;
+      }
+      const fresh = await fetchTariffSettingsOnce();
+      if (active) {
+        setSettings(fresh);
+        await setCached('tariff_settings', fresh, CACHE_TTL.TARIFF_SETTINGS);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
   useEffect(() => {
     testFirestoreConnection().then(setFirebaseConnected);
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       if (fbUser) {
         try {
+          const cachedProfile = await getCached<UserProfile>(`user_profile_${fbUser.uid}`);
+          if (cachedProfile) {
+            setUser(cachedProfile);
+            setReady(true);
+          }
           const prof = await fetchUserProfile(fbUser.uid);
           setUser(prof);
+          if (prof) {
+            await setCached(`user_profile_${fbUser.uid}`, prof, CACHE_TTL.USER_PROFILE);
+          }
         } catch {
           setUser(null);
         }
@@ -153,21 +204,45 @@ export function PiraMobiProvider({ children }: { children: React.ReactNode }) {
     return () => unsub();
   }, []);
 
+  // Hydrate cached rides immediately so UI loads offline/instantly before Firestore snapshot arrives
   useEffect(() => {
     if (!user) return;
+    if (user.role === 'passenger') {
+      getCached<Ride[]>(`rides_passenger_${user.uid}`).then((cached) => {
+        if (cached && cached.length > 0) setPassengerRides(cached);
+      });
+    } else if (user.role === 'driver') {
+      getCached<Ride[]>(`rides_driver_${user.uid}`).then((cached) => {
+        if (cached && cached.length > 0) setDriverRides(cached);
+      });
+    }
+  }, [user]);
+
+  // Attach real-time Firestore listeners ONLY while the app is in foreground (saves battery & Firestore reads)
+  useEffect(() => {
+    if (!user || !isForeground) return;
     const unsubs: Array<() => void> = [
-      subscribeTariffSettings(setSettings),
       subscribeUserNotifications(user.uid, setNotifications),
       subscribeUserPushTokens(user.uid, setPushTokens),
       subscribeOnlineDrivers(setOnlineDrivers),
     ];
 
     if (user.role === 'passenger') {
-      unsubs.push(subscribePassengerRides(user.uid, setPassengerRides));
+      unsubs.push(
+        subscribePassengerRides(user.uid, (rides) => {
+          setPassengerRides(rides);
+          setCached(`rides_passenger_${user.uid}`, rides.slice(0, 15), CACHE_TTL.RIDES_SNAPSHOT);
+        })
+      );
     } else if (user.role === 'driver') {
       unsubs.push(subscribeDriverProfile(user.uid, setDriver));
       unsubs.push(subscribeDriverVehicle(user.uid, setVehicle));
-      unsubs.push(subscribeDriverRides(user.uid, setDriverRides));
+      unsubs.push(
+        subscribeDriverRides(user.uid, (rides) => {
+          setDriverRides(rides);
+          setCached(`rides_driver_${user.uid}`, rides.slice(0, 15), CACHE_TTL.RIDES_SNAPSHOT);
+        })
+      );
       unsubs.push(subscribeOpenRides(setOpenRides));
     } else if (user.role === 'admin' || user.email === ADMIN_EMAIL) {
       unsubs.push(
@@ -182,7 +257,7 @@ export function PiraMobiProvider({ children }: { children: React.ReactNode }) {
     return () => {
       unsubs.forEach((fn) => fn());
     };
-  }, [user]);
+  }, [user, isForeground]);
 
   const value: PiraMobiContextValue = {
     ready,
@@ -215,10 +290,14 @@ export function PiraMobiProvider({ children }: { children: React.ReactNode }) {
       }
       const fresh = await fetchUserProfile(uid);
       setUser(fresh);
+      if (fresh) {
+        await setCached(`user_profile_${uid}`, fresh, CACHE_TTL.USER_PROFILE);
+      }
     },
     recoverPassword: sendPasswordRecovery,
     logout: async () => {
       await logoutFirebase();
+      await clearAppCache();
       setUser(null);
     },
     requestRide: async (params) => {
@@ -231,6 +310,7 @@ export function PiraMobiProvider({ children }: { children: React.ReactNode }) {
         distanceKm: params.distanceKm,
         estimatedPrice: params.estimatedPrice,
         paymentMethod: params.paymentMethod,
+        vehicleType: params.vehicleType,
         expirationSeconds: settings.requestExpirationSeconds,
       });
     },
@@ -292,6 +372,7 @@ export function PiraMobiProvider({ children }: { children: React.ReactNode }) {
     },
     toggleDriverOnline: async (online, location, gpsActive) => {
       if (!user) return;
+      lastGpsSyncRef.current = { lat: location.lat, lng: location.lng, at: Date.now() };
       await setDriverOnlineStatus(user.uid, online, location);
       await syncActiveDriverPresence({
         uid: user.uid,
@@ -300,11 +381,20 @@ export function PiraMobiProvider({ children }: { children: React.ReactNode }) {
         gpsActive: online && gpsActive,
         lat: location.lat,
         lng: location.lng,
-        vehicleLabel: vehicle ? `${vehicle.brand} ${vehicle.model} · ${vehicle.color}` : 'Motorista PiraMobi',
+        vehicleType: vehicle?.vehicleType === 'moto' ? 'moto' : 'car',
+        vehicleLabel: vehicle
+          ? `${vehicle.vehicleType === 'moto' ? 'Moto' : 'Carro'} · ${vehicle.brand} ${vehicle.model} · ${vehicle.color}`
+          : 'Motorista PiraMobi',
       });
     },
     syncDriverGps: async (location, gpsActive) => {
       if (!user || !driver?.online) return;
+      const now = Date.now();
+      const prev = lastGpsSyncRef.current;
+      if (prev && now - prev.at < 20000 && roughDistanceMeters(prev, location) < 40) {
+        return; // Skip redundant write to save Firestore quota & mobile data
+      }
+      lastGpsSyncRef.current = { lat: location.lat, lng: location.lng, at: now };
       await syncActiveDriverPresence({
         uid: user.uid,
         online: true,
@@ -312,7 +402,10 @@ export function PiraMobiProvider({ children }: { children: React.ReactNode }) {
         gpsActive,
         lat: location.lat,
         lng: location.lng,
-        vehicleLabel: vehicle ? `${vehicle.brand} ${vehicle.model} · ${vehicle.color}` : 'Motorista PiraMobi',
+        vehicleType: vehicle?.vehicleType === 'moto' ? 'moto' : 'car',
+        vehicleLabel: vehicle
+          ? `${vehicle.vehicleType === 'moto' ? 'Moto' : 'Carro'} · ${vehicle.brand} ${vehicle.model} · ${vehicle.color}`
+          : 'Motorista PiraMobi',
       });
     },
     saveVehicle: async (v) => {
@@ -329,6 +422,9 @@ export function PiraMobiProvider({ children }: { children: React.ReactNode }) {
       await updateUserProfileDoc(user.uid, updates);
       const fresh = await fetchUserProfile(user.uid);
       setUser(fresh);
+      if (fresh) {
+        await setCached(`user_profile_${user.uid}`, fresh, CACHE_TTL.USER_PROFILE);
+      }
     },
     markRead: markNotificationRead,
     enablePush: async () => {
@@ -345,7 +441,11 @@ export function PiraMobiProvider({ children }: { children: React.ReactNode }) {
         comment: params.comment,
       });
     },
-    updateSettings: saveTariffSettings,
+    updateSettings: async (next) => {
+      await saveTariffSettings(next);
+      setSettings(next);
+      await setCached('tariff_settings', next, CACHE_TTL.TARIFF_SETTINGS);
+    },
     toggleUserActive: toggleUserActiveAdmin,
   };
 

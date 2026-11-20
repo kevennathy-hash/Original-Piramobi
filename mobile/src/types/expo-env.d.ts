@@ -20,6 +20,22 @@ declare module 'react-native' {
   export const KeyboardAvoidingView: React.ComponentType<{ style?: StyleProp<ViewStyle>; behavior?: 'height' | 'position' | 'padding'; children?: React.ReactNode }>;
   export const Modal: React.ComponentType<{ visible?: boolean; transparent?: boolean; animationType?: string; onRequestClose?: () => void; children?: React.ReactNode }>;
   export const Switch: React.ComponentType<{ value?: boolean; onValueChange?: (val: boolean) => void; disabled?: boolean; trackColor?: { false?: string; true?: string }; thumbColor?: string }>;
+  export type AppStateStatus = 'active' | 'background' | 'inactive' | 'unknown' | 'extension';
+  export const AppState: {
+    currentState: AppStateStatus;
+    addEventListener(type: 'change', listener: (state: AppStateStatus) => void): { remove(): void };
+  };
+}
+
+declare module '@react-native-async-storage/async-storage' {
+  const AsyncStorage: {
+    getItem(key: string): Promise<string | null>;
+    setItem(key: string, value: string): Promise<void>;
+    removeItem(key: string): Promise<void>;
+    getAllKeys(): Promise<readonly string[]>;
+    multiRemove(keys: readonly string[]): Promise<void>;
+  };
+  export default AsyncStorage;
 }
 
 declare module 'react-native-safe-area-context' {

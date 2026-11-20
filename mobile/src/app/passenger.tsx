@@ -31,7 +31,7 @@ import {
   formatFullAddressBR,
   geocodeMaranhaoAddress,
 } from '../services/routingService';
-import type { GeoPointData, PaymentMethod } from '../types';
+import type { GeoPointData, PaymentMethod, VehicleType } from '../types';
 import {
   buildGoogleMapsDirectionsUrl,
   buildWazeNavigationUrl,
@@ -77,6 +77,7 @@ export default function PassengerScreen() {
   const [destNeighborhood, setDestNeighborhood] = useState('');
   const [destCoords, setDestCoords] = useState<{ lat: number; lng: number } | null>(null);
 
+  const [vehicleType, setVehicleType] = useState<VehicleType>('car');
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('pix');
   const [routeDistanceKm, setRouteDistanceKm] = useState<number | null>(null);
   const [routeDurationMin, setRouteDurationMin] = useState<number | null>(null);
@@ -123,10 +124,27 @@ export default function PassengerScreen() {
     [notifications]
   );
 
-  const estimatedPrice = useMemo(() => {
+  const onlineCarsCount = useMemo(
+    () => onlineDrivers.filter((d) => (d.vehicleType || 'car') === 'car').length,
+    [onlineDrivers]
+  );
+
+  const onlineMotosCount = useMemo(
+    () => onlineDrivers.filter((d) => d.vehicleType === 'moto').length,
+    [onlineDrivers]
+  );
+
+  const estimatedCarPrice = useMemo(() => {
     if (routeDistanceKm === null) return null;
-    return calculateEstimatedFare(routeDistanceKm, settings);
+    return calculateEstimatedFare(routeDistanceKm, settings, 'car');
   }, [routeDistanceKm, settings]);
+
+  const estimatedMotoPrice = useMemo(() => {
+    if (routeDistanceKm === null) return null;
+    return calculateEstimatedFare(routeDistanceKm, settings, 'moto');
+  }, [routeDistanceKm, settings]);
+
+  const estimatedPrice = vehicleType === 'moto' ? estimatedMotoPrice : estimatedCarPrice;
 
   async function resolvePoint(
     city: string,
@@ -263,7 +281,7 @@ export default function PassengerScreen() {
       }
 
       const route = await fetchRoadRoute(originPoint, destPoint);
-      const fare = calculateEstimatedFare(route.distanceKm, settings);
+      const fare = calculateEstimatedFare(route.distanceKm, settings, vehicleType);
 
       setRouteDistanceKm(route.distanceKm);
       setRouteDurationMin(route.durationMinutes);
@@ -274,6 +292,7 @@ export default function PassengerScreen() {
         distanceKm: route.distanceKm,
         estimatedPrice: fare,
         paymentMethod,
+        vehicleType,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Erro ao solicitar corrida.';
@@ -373,8 +392,8 @@ export default function PassengerScreen() {
                   <Text style={[styles.routeLabel, { marginTop: 8 }]}>Destino</Text>
                   <Text style={styles.routeValue}>{activeRide.destination.address}</Text>
                   <Text style={styles.routeMeta}>
-                    {activeRide.distanceKm} km · Pagamento:{' '}
-                    {activeRide.paymentMethod === 'pix' ? 'Pix' : 'Dinheiro'}
+                    {activeRide.vehicleType === 'moto' ? 'Moto' : 'Carro'} · {activeRide.distanceKm}{' '}
+                    km · Pagamento: {activeRide.paymentMethod === 'pix' ? 'Pix' : 'Dinheiro'}
                   </Text>
                 </View>
 
@@ -574,9 +593,61 @@ export default function PassengerScreen() {
                   </ScrollView>
                 </View>
 
-                {/* Fare & Payment */}
+                {/* Category, Fare & Payment */}
                 <View style={styles.card}>
-                  <Text style={styles.cardTitle}>3. Estimativa e pagamento</Text>
+                  <Text style={styles.cardTitle}>3. Veículo, estimativa e pagamento</Text>
+
+                  <View style={styles.rowGap}>
+                    <TouchableOpacity
+                      style={[
+                        styles.payOption,
+                        vehicleType === 'car' && styles.payOptionActive,
+                      ]}
+                      onPress={() => setVehicleType('car')}
+                    >
+                      <Ionicons
+                        name="car"
+                        size={18}
+                        color={vehicleType === 'car' ? '#047857' : '#64748B'}
+                      />
+                      <Text
+                        style={[
+                          styles.payText,
+                          vehicleType === 'car' && styles.payTextActive,
+                        ]}
+                      >
+                        Carro ({onlineCarsCount})
+                      </Text>
+                      {estimatedCarPrice !== null && (
+                        <Text style={styles.catPrice}>{formatBRL(estimatedCarPrice)}</Text>
+                      )}
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                      style={[
+                        styles.payOption,
+                        vehicleType === 'moto' && styles.payOptionActive,
+                      ]}
+                      onPress={() => setVehicleType('moto')}
+                    >
+                      <Ionicons
+                        name="bicycle"
+                        size={18}
+                        color={vehicleType === 'moto' ? '#047857' : '#64748B'}
+                      />
+                      <Text
+                        style={[
+                          styles.payText,
+                          vehicleType === 'moto' && styles.payTextActive,
+                        ]}
+                      >
+                        Moto ({onlineMotosCount})
+                      </Text>
+                      {estimatedMotoPrice !== null && (
+                        <Text style={styles.catPrice}>{formatBRL(estimatedMotoPrice)}</Text>
+                      )}
+                    </TouchableOpacity>
+                  </View>
 
                   <View style={styles.rowGap}>
                     <TouchableOpacity
@@ -616,7 +687,9 @@ export default function PassengerScreen() {
                   {routeDistanceKm !== null && estimatedPrice !== null && (
                     <View style={styles.estimateBox}>
                       <View>
-                        <Text style={styles.estimateLabel}>Distância estimada</Text>
+                        <Text style={styles.estimateLabel}>
+                          {vehicleType === 'moto' ? 'Corrida de Moto' : 'Corrida de Carro'}
+                        </Text>
                         <Text style={styles.estimateValue}>
                           {routeDistanceKm} km · {formatDurationBR(routeDurationMin)}
                         </Text>
@@ -649,7 +722,9 @@ export default function PassengerScreen() {
                       {submittingRide ? (
                         <ActivityIndicator size="small" color="#FFFFFF" />
                       ) : (
-                        <Text style={styles.primaryBtnText}>Chamar motorista</Text>
+                        <Text style={styles.primaryBtnText}>
+                          {vehicleType === 'moto' ? 'Chamar Moto' : 'Chamar Carro'}
+                        </Text>
                       )}
                     </TouchableOpacity>
                   </View>
@@ -936,6 +1011,7 @@ const styles = StyleSheet.create({
   payOptionActive: { borderColor: '#059669', backgroundColor: '#ECFDF5' },
   payText: { fontSize: 13, fontWeight: '600', color: '#475569' },
   payTextActive: { color: '#065F46' },
+  catPrice: { fontSize: 12, fontWeight: '800', color: '#059669', marginTop: 2 },
   estimateBox: {
     flexDirection: 'row',
     justifyContent: 'space-between',

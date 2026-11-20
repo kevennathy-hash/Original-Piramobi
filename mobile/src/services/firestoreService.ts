@@ -11,6 +11,7 @@ import {
   collection,
   doc,
   getDoc,
+  limit,
   onSnapshot,
   query,
   runTransaction,
@@ -36,6 +37,7 @@ import type {
   UserProfile,
   UserRole,
   Vehicle,
+  VehicleType,
 } from '../types';
 import { canTransitionRideStatus, generateSafeId } from '../utils/rideEngine';
 
@@ -144,9 +146,11 @@ export async function saveDriverAndVehicle(params: {
 }): Promise<string> {
   const vehicleId = params.existingVehicleId || generateSafeId('veh');
   try {
+    const vehicleType: VehicleType = params.vehicle.vehicleType === 'moto' ? 'moto' : 'car';
     await setDoc(doc(db, 'vehicles', vehicleId), {
       id: vehicleId,
       driverId: params.uid,
+      vehicleType,
       brand: params.vehicle.brand.trim().slice(0, 60),
       model: params.vehicle.model.trim().slice(0, 60),
       color: params.vehicle.color.trim().slice(0, 40),
@@ -154,7 +158,8 @@ export async function saveDriverAndVehicle(params: {
       year: Number(params.vehicle.year),
     });
 
-    const summary = `${params.vehicle.brand} ${params.vehicle.model} · ${params.vehicle.color} · ${params.vehicle.plate.toUpperCase()}`.slice(
+    const typeLabel = vehicleType === 'moto' ? 'Moto' : 'Carro';
+    const summary = `${typeLabel} · ${params.vehicle.brand} ${params.vehicle.model} · ${params.vehicle.color} · ${params.vehicle.plate.toUpperCase()}`.slice(
       0,
       160
     );
@@ -220,6 +225,7 @@ export async function syncActiveDriverPresence(params: {
   gpsActive: boolean;
   lat: number;
   lng: number;
+  vehicleType?: VehicleType;
   vehicleLabel?: string;
 }): Promise<void> {
   const path = `activeDrivers/${params.uid}`;
@@ -231,6 +237,7 @@ export async function syncActiveDriverPresence(params: {
       gpsActive: params.gpsActive,
       lat: params.lat,
       lng: params.lng,
+      vehicleType: params.vehicleType === 'moto' ? 'moto' : 'car',
       vehicleLabel: (params.vehicleLabel || 'Motorista PiraMobi').slice(0, 80),
       updatedAt: serverTimestamp(),
     });
@@ -247,6 +254,7 @@ export async function createRideRequest(params: {
   distanceKm: number;
   estimatedPrice: number;
   paymentMethod: PaymentMethod;
+  vehicleType?: VehicleType;
   expirationSeconds: number;
 }): Promise<string> {
   const rideId = generateSafeId('ride');
@@ -257,6 +265,7 @@ export async function createRideRequest(params: {
       passengerId: params.passengerId,
       passengerName: params.passengerName.slice(0, 100),
       driverId: '',
+      vehicleType: params.vehicleType === 'moto' ? 'moto' : 'car',
       origin: {
         address: params.origin.address.slice(0, 240),
         lat: params.origin.lat,
@@ -315,6 +324,7 @@ export async function acceptRideAtomic(params: {
         driverPhone: params.driverPhone.slice(0, 25),
         driverPhotoURL: '',
         vehicleInfo: {
+          vehicleType: params.vehicle.vehicleType === 'moto' ? 'moto' : 'car',
           brand: params.vehicle.brand,
           model: params.vehicle.model,
           color: params.vehicle.color,
@@ -490,6 +500,7 @@ function mapRideDoc(d: Record<string, unknown>): Ride {
     driverId: d.driverId ? String(d.driverId) : undefined,
     driverName: d.driverName ? String(d.driverName) : undefined,
     driverPhone: d.driverPhone ? String(d.driverPhone) : undefined,
+    vehicleType: d.vehicleType === 'moto' ? 'moto' : 'car',
     vehicleInfo: d.vehicleInfo as Ride['vehicleInfo'],
     driverLocation: d.driverLocation as Ride['driverLocation'],
     origin: d.origin as GeoPointData,
@@ -507,6 +518,26 @@ function mapRideDoc(d: Record<string, unknown>): Ride {
     rated: Boolean(d.rated),
     createdAt: tsToIso(d.createdAt),
   };
+}
+
+export async function fetchTariffSettingsOnce(): Promise<TariffSettings> {
+  try {
+    const snap = await getDoc(doc(db, 'settings', 'default'));
+    if (!snap.exists()) return DEFAULT_TARIFF_SETTINGS;
+    const d = snap.data();
+    return {
+      baseFare: Number(d.baseFare ?? DEFAULT_TARIFF_SETTINGS.baseFare),
+      pricePerKm: Number(d.pricePerKm ?? DEFAULT_TARIFF_SETTINGS.pricePerKm),
+      minimumFare: Number(d.minimumFare ?? DEFAULT_TARIFF_SETTINGS.minimumFare),
+      currency: String(d.currency || 'BRL'),
+      searchRadius: Number(d.searchRadius ?? DEFAULT_TARIFF_SETTINGS.searchRadius),
+      requestExpirationSeconds: Number(
+        d.requestExpirationSeconds ?? DEFAULT_TARIFF_SETTINGS.requestExpirationSeconds
+      ),
+    };
+  } catch {
+    return DEFAULT_TARIFF_SETTINGS;
+  }
 }
 
 export function subscribeTariffSettings(cb: (settings: TariffSettings) => void): () => void {
@@ -537,7 +568,8 @@ export function subscribeOnlineDrivers(cb: (drivers: OnlineDriverPresence[]) => 
   const q = query(
     collection(db, 'activeDrivers'),
     where('online', '==', true),
-    where('gpsActive', '==', true)
+    where('gpsActive', '==', true),
+    limit(30)
   );
   return onSnapshot(
     q,
@@ -552,6 +584,7 @@ export function subscribeOnlineDrivers(cb: (drivers: OnlineDriverPresence[]) => 
             gpsActive: Boolean(d.gpsActive),
             lat: Number(d.lat),
             lng: Number(d.lng),
+            vehicleType: d.vehicleType === 'moto' ? 'moto' : 'car',
             vehicleLabel: d.vehicleLabel ? String(d.vehicleLabel) : undefined,
             updatedAt: tsToIso(d.updatedAt),
           };
@@ -563,7 +596,7 @@ export function subscribeOnlineDrivers(cb: (drivers: OnlineDriverPresence[]) => 
 }
 
 export function subscribePassengerRides(uid: string, cb: (rides: Ride[]) => void): () => void {
-  const q = query(collection(db, 'rides'), where('passengerId', '==', uid));
+  const q = query(collection(db, 'rides'), where('passengerId', '==', uid), limit(25));
   return onSnapshot(
     q,
     (snap) => {
@@ -578,7 +611,7 @@ export function subscribePassengerRides(uid: string, cb: (rides: Ride[]) => void
 }
 
 export function subscribeDriverRides(uid: string, cb: (rides: Ride[]) => void): () => void {
-  const q = query(collection(db, 'rides'), where('driverId', '==', uid));
+  const q = query(collection(db, 'rides'), where('driverId', '==', uid), limit(25));
   return onSnapshot(
     q,
     (snap) => {
@@ -593,7 +626,11 @@ export function subscribeDriverRides(uid: string, cb: (rides: Ride[]) => void): 
 }
 
 export function subscribeOpenRides(cb: (rides: Ride[]) => void): () => void {
-  const q = query(collection(db, 'rides'), where('status', 'in', ['requested', 'searching_driver']));
+  const q = query(
+    collection(db, 'rides'),
+    where('status', 'in', ['requested', 'searching_driver']),
+    limit(20)
+  );
   return onSnapshot(
     q,
     (snap) => {
@@ -611,7 +648,7 @@ export function subscribeUserNotifications(
   uid: string,
   cb: (notifications: AppNotification[]) => void
 ): () => void {
-  const q = query(collection(db, 'notifications'), where('userId', '==', uid));
+  const q = query(collection(db, 'notifications'), where('userId', '==', uid), limit(25));
   return onSnapshot(
     q,
     (snap) => {
@@ -676,6 +713,7 @@ export function subscribeDriverVehicle(uid: string, cb: (v: Vehicle | null) => v
         cb({
           id: String(d.id),
           driverId: String(d.driverId),
+          vehicleType: d.vehicleType === 'moto' ? 'moto' : 'car',
           brand: String(d.brand),
           model: String(d.model),
           color: String(d.color),
@@ -689,7 +727,7 @@ export function subscribeDriverVehicle(uid: string, cb: (v: Vehicle | null) => v
 }
 
 export function subscribeUserPushTokens(uid: string, cb: (t: PushTokenRecord[]) => void): () => void {
-  const q = query(collection(db, 'pushTokens'), where('userId', '==', uid));
+  const q = query(collection(db, 'pushTokens'), where('userId', '==', uid), limit(10));
   return onSnapshot(
     q,
     (snap) => {

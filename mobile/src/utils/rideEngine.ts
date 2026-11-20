@@ -1,4 +1,4 @@
-import type { GeoPointData, RideStatus, TariffSettings } from '../types';
+import type { GeoPointData, RideStatus, TariffSettings, VehicleType } from '../types';
 
 export function calculateHaversineKm(
   origin: Pick<GeoPointData, 'lat' | 'lng'>,
@@ -20,11 +20,14 @@ export function calculateHaversineKm(
 
 export function calculateEstimatedFare(
   distanceKm: number,
-  settings: Pick<TariffSettings, 'baseFare' | 'pricePerKm' | 'minimumFare'>
+  settings: Pick<TariffSettings, 'baseFare' | 'pricePerKm' | 'minimumFare'>,
+  vehicleType: VehicleType = 'car'
 ): number {
   const safeDist = Math.max(0, distanceKm);
-  const raw = settings.baseFare + safeDist * settings.pricePerKm;
-  return Number(Math.max(settings.minimumFare, raw).toFixed(2));
+  const multiplier = vehicleType === 'moto' ? 0.75 : 1;
+  const minFare = vehicleType === 'moto' ? Math.max(7, Number((settings.minimumFare * 0.7).toFixed(2))) : settings.minimumFare;
+  const raw = (settings.baseFare + safeDist * settings.pricePerKm) * multiplier;
+  return Number(Math.max(minFare, raw).toFixed(2));
 }
 
 export function formatBRL(value: number): string {
