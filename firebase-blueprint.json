@@ -30,6 +30,7 @@
         "currentLocation": { "type": "object" },
         "vehicleId": { "type": "string", "maxLength": 128 },
         "vehicleSummary": { "type": "string", "maxLength": 160 },
+        "pixKey": { "type": "string", "maxLength": 140 },
         "rating": { "type": "number" },
         "totalRides": { "type": "number" },
         "totalEarnings": { "type": "number" },
@@ -48,6 +49,7 @@
         "gpsActive": { "type": "boolean" },
         "lat": { "type": "number" },
         "lng": { "type": "number" },
+        "vehicleType": { "type": "string", "enum": ["car", "moto"] },
         "vehicleLabel": { "type": "string", "maxLength": 80 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -60,6 +62,7 @@
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "driverId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "vehicleType": { "type": "string", "enum": ["car", "moto"] },
         "brand": { "type": "string", "minLength": 2, "maxLength": 60 },
         "model": { "type": "string", "minLength": 1, "maxLength": 60 },
         "color": { "type": "string", "minLength": 2, "maxLength": 40 },
@@ -80,11 +83,14 @@
         "driverName": { "type": "string", "maxLength": 100 },
         "driverPhone": { "type": "string", "maxLength": 25 },
         "driverPhotoURL": { "type": "string", "maxLength": 500 },
+        "driverPixKey": { "type": "string", "maxLength": 140 },
+        "vehicleType": { "type": "string", "enum": ["car", "moto"] },
         "vehicleInfo": { "type": "object" },
         "driverLocation": { "type": "object" },
         "origin": { "type": "object" },
         "destination": { "type": "object" },
         "distanceKm": { "type": "number" },
+        "passengerCount": { "type": "number" },
         "estimatedPrice": { "type": "number" },
         "finalPrice": { "type": "number" },
         "paymentMethod": { "type": "string", "enum": ["cash", "pix"] },
@@ -112,7 +118,8 @@
         "acceptedAt": { "type": "string", "format": "date-time" },
         "startedAt": { "type": "string", "format": "date-time" },
         "completedAt": { "type": "string", "format": "date-time" },
-        "cancelledAt": { "type": "string", "format": "date-time" }
+        "cancelledAt": { "type": "string", "format": "date-time" },
+        "historyExpiresAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "passengerId", "origin", "destination", "estimatedPrice", "paymentMethod", "paymentStatus", "status", "createdAt"]
     },
@@ -128,7 +135,8 @@
         "type": { "type": "string", "maxLength": 60 },
         "rideId": { "type": "string", "maxLength": 128 },
         "read": { "type": "boolean" },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "createdAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "userId", "title", "body", "type", "read", "createdAt"]
     },
@@ -168,13 +176,36 @@
       "properties": {
         "baseFare": { "type": "number" },
         "pricePerKm": { "type": "number" },
+        "pricePerMinute": { "type": "number" },
+        "extraPassengerFeePercent": { "type": "number" },
         "minimumFare": { "type": "number" },
+        "motoBaseFare": { "type": "number" },
+        "motoPricePerKm": { "type": "number" },
+        "motoPricePerMinute": { "type": "number" },
+        "motoMinimumFare": { "type": "number" },
         "currency": { "type": "string", "maxLength": 10 },
         "searchRadius": { "type": "number" },
         "requestExpirationSeconds": { "type": "number" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["baseFare", "pricePerKm", "minimumFare", "currency", "searchRadius", "requestExpirationSeconds"]
+    },
+    "RideChatMessage": {
+      "title": "RideChatMessage",
+      "description": "Mensagem temporária de chat entre passageiro e motorista durante corrida aceita ou em andamento.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "rideId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "passengerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "driverId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "senderRole": { "type": "string", "enum": ["passenger", "driver"] },
+        "text": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "rideId", "passengerId", "driverId", "senderId", "senderName", "senderRole", "text", "createdAt"]
     }
   },
   "firestore": {
@@ -197,6 +228,10 @@
     "/rides/{rideId}": {
       "schema": { "$ref": "#/entities/Ride" },
       "description": "Corridas particulares e máquina de estados em tempo real."
+    },
+    "/rides/{rideId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/RideChatMessage" },
+      "description": "Mensagens temporárias de chat vinculadas a uma corrida aceita ou em andamento."
     },
     "/notifications/{notificationId}": {
       "schema": { "$ref": "#/entities/Notification" },

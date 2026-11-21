@@ -1,9 +1,11 @@
 import React, { useState } from 'react';
-import { Car, User } from 'lucide-react';
+import { Bike, Car, User } from 'lucide-react';
 import { BETA_COMPLIANCE_NOTICE, BRAND_ASSETS } from '../constants';
-import type { Vehicle } from '../types';
+import type { Vehicle, VehicleCategory } from '../types';
 import { isValidBrazilianPlate, isValidPhoneBR, normalizePlate } from '../utils/rideEngine';
+import type { AppTheme } from '../utils/theme';
 import { LegalDocumentPage, type LegalDocType } from './LegalDocumentModal';
+import { ThemeToggleButton } from './ThemeToggleButton';
 
 interface CompleteProfileModalProps {
   defaultName: string;
@@ -15,6 +17,8 @@ interface CompleteProfileModalProps {
     vehicle?: Omit<Vehicle, 'id' | 'driverId'>;
   }) => Promise<void>;
   onLogout: () => Promise<void>;
+  theme?: AppTheme;
+  onToggleTheme?: () => void;
 }
 
 export function CompleteProfileModal({
@@ -22,10 +26,13 @@ export function CompleteProfileModal({
   email,
   onComplete,
   onLogout,
+  theme,
+  onToggleTheme,
 }: CompleteProfileModalProps) {
   const [role, setRole] = useState<'passenger' | 'driver'>('passenger');
   const [name, setName] = useState(defaultName);
   const [phone, setPhone] = useState('');
+  const [vehicleType, setVehicleType] = useState<VehicleCategory>('car');
   const [brand, setBrand] = useState('');
   const [model, setModel] = useState('');
   const [color, setColor] = useState('');
@@ -70,6 +77,7 @@ export function CompleteProfileModal({
         vehicle:
           role === 'driver'
             ? {
+                vehicleType,
                 brand: brand.trim(),
                 model: model.trim(),
                 color: color.trim(),
@@ -91,10 +99,10 @@ export function CompleteProfileModal({
   };
 
   return (
-    <div className="min-h-[100dvh] bg-[#F8FAFC] flex items-center justify-center p-4 safe-pt safe-pb">
+    <div className="min-h-[100dvh] pm-canvas flex items-center justify-center p-4 safe-pt safe-pb">
       <form
         onSubmit={handleSubmit}
-        className="max-w-md w-full bg-white border border-slate-200 rounded-3xl p-6 space-y-5 shadow-xs"
+        className="max-w-md w-full pm-card border rounded-3xl p-6 space-y-5 shadow-lg"
       >
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-3 min-w-0">
@@ -102,30 +110,35 @@ export function CompleteProfileModal({
               src={BRAND_ASSETS.appIcon}
               alt="PiraMobi"
               referrerPolicy="no-referrer"
-              className="w-10 h-10 rounded-xl object-cover shrink-0"
+              className="w-10 h-10 rounded-xl object-cover shrink-0 border pm-divider"
             />
             <div className="min-w-0">
-              <h1 className="font-display text-lg font-bold text-[#0A0D14]">
+              <h1 className="font-display text-lg font-bold">
                 Conclua seu cadastro
               </h1>
-              <p className="text-xs text-slate-500 truncate">{email}</p>
+              <p className="text-xs pm-text-muted truncate">{email}</p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onLogout}
-            className="text-xs font-semibold text-slate-500 hover:text-[#0A0D14] shrink-0"
-          >
-            Sair
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {theme && onToggleTheme && (
+              <ThemeToggleButton theme={theme} onToggle={onToggleTheme} compact variant="surface" />
+            )}
+            <button
+              type="button"
+              onClick={onLogout}
+              className="text-xs font-semibold pm-text-muted hover:opacity-80 shrink-0"
+            >
+              Sair
+            </button>
+          </div>
         </div>
 
-        <div className="grid grid-cols-2 gap-2 p-1 bg-slate-100 rounded-2xl">
+        <div className="grid grid-cols-2 gap-2 p-1 pm-muted-well border rounded-2xl">
           <button
             type="button"
             onClick={() => setRole('passenger')}
             className={`min-h-[44px] rounded-xl text-sm font-semibold flex items-center justify-center gap-2 transition-all active:scale-[0.98] ${
-              role === 'passenger' ? 'bg-white text-[#0A0D14] shadow-xs' : 'text-slate-600'
+              role === 'passenger' ? 'pm-subcard shadow-xs' : 'pm-text-muted'
             }`}
           >
             <User className="w-4 h-4" />
@@ -135,7 +148,7 @@ export function CompleteProfileModal({
             type="button"
             onClick={() => setRole('driver')}
             className={`min-h-[44px] rounded-xl text-sm font-semibold flex items-center justify-center gap-2 transition-all active:scale-[0.98] ${
-              role === 'driver' ? 'bg-white text-[#0A0D14] shadow-xs' : 'text-slate-600'
+              role === 'driver' ? 'pm-subcard shadow-xs' : 'pm-text-muted'
             }`}
           >
             <Car className="w-4 h-4" />
@@ -146,7 +159,7 @@ export function CompleteProfileModal({
         {error && (
           <p
             role="alert"
-            className="p-3 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-700 break-words overflow-hidden"
+            className="p-3 rounded-2xl bg-red-500/10 border border-red-500/30 text-xs text-red-600 dark:text-red-300 break-words overflow-hidden"
           >
             {error}
           </p>
@@ -154,7 +167,7 @@ export function CompleteProfileModal({
 
         <div className="space-y-3">
           <div>
-            <label htmlFor="cp-name" className="block text-xs font-semibold text-slate-700 mb-1">
+            <label htmlFor="cp-name" className="block text-xs font-semibold pm-text-muted mb-1">
               Nome completo
             </label>
             <input
@@ -162,11 +175,11 @@ export function CompleteProfileModal({
               type="text"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              className="w-full min-h-[46px] px-3.5 rounded-2xl border border-slate-300 text-sm focus:outline-none focus:border-[#2563EB]"
+              className="w-full min-h-[46px] px-3.5 rounded-2xl border pm-input text-sm focus:outline-none focus:border-[#2563EB]"
             />
           </div>
           <div>
-            <label htmlFor="cp-phone" className="block text-xs font-semibold text-slate-700 mb-1">
+            <label htmlFor="cp-phone" className="block text-xs font-semibold pm-text-muted mb-1">
               Telefone (com DDD)
             </label>
             <input
@@ -175,13 +188,39 @@ export function CompleteProfileModal({
               value={phone}
               onChange={(e) => setPhone(e.target.value)}
               placeholder="(98) 98888-8888"
-              className="w-full min-h-[46px] px-3.5 rounded-2xl border border-slate-300 text-sm focus:outline-none focus:border-[#2563EB]"
+              className="w-full min-h-[46px] px-3.5 rounded-2xl border pm-input text-sm focus:outline-none focus:border-[#2563EB]"
             />
           </div>
 
           {role === 'driver' && (
-            <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3">
-              <p className="text-xs font-bold text-[#0A0D14]">Dados do veículo</p>
+            <div className="p-4 rounded-2xl pm-subcard border space-y-3">
+              <p className="text-xs font-bold">Categoria e dados do veículo</p>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setVehicleType('car')}
+                  className={`min-h-[40px] rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
+                    vehicleType === 'car'
+                      ? 'border-[#2563EB] bg-[#2563EB]/15 text-[#2563EB] dark:text-blue-300'
+                      : 'pm-card pm-text-muted'
+                  }`}
+                >
+                  <Car className="w-4 h-4" />
+                  Carro
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setVehicleType('moto')}
+                  className={`min-h-[40px] rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
+                    vehicleType === 'moto'
+                      ? 'border-[#2563EB] bg-[#2563EB]/15 text-[#2563EB] dark:text-blue-300'
+                      : 'pm-card pm-text-muted'
+                  }`}
+                >
+                  <Bike className="w-4 h-4" />
+                  Moto (Mototáxi)
+                </button>
+              </div>
               <div className="grid grid-cols-2 gap-2.5">
                 <input
                   type="text"
@@ -189,7 +228,7 @@ export function CompleteProfileModal({
                   value={brand}
                   onChange={(e) => setBrand(e.target.value)}
                   placeholder="Marca"
-                  className="min-h-[42px] px-3 rounded-xl border border-slate-300 bg-white text-sm"
+                  className="min-h-[42px] px-3 rounded-xl border pm-input text-sm"
                 />
                 <input
                   type="text"
@@ -197,7 +236,7 @@ export function CompleteProfileModal({
                   value={model}
                   onChange={(e) => setModel(e.target.value)}
                   placeholder="Modelo"
-                  className="min-h-[42px] px-3 rounded-xl border border-slate-300 bg-white text-sm"
+                  className="min-h-[42px] px-3 rounded-xl border pm-input text-sm"
                 />
                 <input
                   type="text"
@@ -205,7 +244,7 @@ export function CompleteProfileModal({
                   value={color}
                   onChange={(e) => setColor(e.target.value)}
                   placeholder="Cor"
-                  className="min-h-[42px] px-3 rounded-xl border border-slate-300 bg-white text-sm"
+                  className="min-h-[42px] px-3 rounded-xl border pm-input text-sm"
                 />
                 <input
                   type="text"
@@ -213,7 +252,7 @@ export function CompleteProfileModal({
                   value={plate}
                   onChange={(e) => setPlate(e.target.value.toUpperCase())}
                   placeholder="Placa"
-                  className="min-h-[42px] px-3 rounded-xl border border-slate-300 bg-white text-sm font-mono uppercase"
+                  className="min-h-[42px] px-3 rounded-xl border pm-input text-sm font-mono uppercase"
                 />
               </div>
               <input
@@ -223,14 +262,14 @@ export function CompleteProfileModal({
                 max={2030}
                 value={year}
                 onChange={(e) => setYear(e.target.value)}
-                className="w-full min-h-[42px] px-3 rounded-xl border border-slate-300 bg-white text-sm font-mono"
+                className="w-full min-h-[42px] px-3 rounded-xl border pm-input text-sm font-mono"
               />
-              <p className="text-[11px] text-slate-600 leading-relaxed">{BETA_COMPLIANCE_NOTICE}</p>
+              <p className="text-[11px] pm-text-muted leading-relaxed">{BETA_COMPLIANCE_NOTICE}</p>
             </div>
           )}
 
           {/* Mandatory Terms & Privacy Checkbox */}
-          <label className="flex items-start gap-2.5 p-3 rounded-2xl bg-slate-50 border border-slate-200 cursor-pointer">
+          <label className="flex items-start gap-2.5 p-3 rounded-2xl pm-subcard border cursor-pointer">
             <input
               id="cp-accept-legal"
               type="checkbox"
@@ -239,9 +278,9 @@ export function CompleteProfileModal({
                 setAcceptedLegal(e.target.checked);
                 if (e.target.checked) setError(null);
               }}
-              className="mt-0.5 w-4 h-4 rounded border-slate-300 text-[#2563EB] focus:ring-[#2563EB] shrink-0"
+              className="mt-0.5 w-4 h-4 rounded border-[var(--pm-border-strong)] text-[#2563EB] focus:ring-[#2563EB] shrink-0"
             />
-            <span className="text-xs text-slate-700 leading-relaxed">
+            <span className="text-xs pm-text-muted leading-relaxed">
               Li e concordo com os{' '}
               <button
                 type="button"
@@ -249,7 +288,7 @@ export function CompleteProfileModal({
                   e.preventDefault();
                   setOpenLegalDoc('terms');
                 }}
-                className="font-semibold text-[#2563EB] underline"
+                className="font-semibold text-[#2563EB] dark:text-blue-400 underline"
               >
                 Termos de Uso
               </button>{' '}
@@ -260,7 +299,7 @@ export function CompleteProfileModal({
                   e.preventDefault();
                   setOpenLegalDoc('privacy');
                 }}
-                className="font-semibold text-[#2563EB] underline"
+                className="font-semibold text-[#2563EB] dark:text-blue-400 underline"
               >
                 Política de Privacidade
               </button>{' '}

@@ -1,10 +1,37 @@
 @import "tailwindcss";
 @import "leaflet/dist/leaflet.css";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
   --font-display: "Plus Jakarta Sans", system-ui, sans-serif;
   --font-sans: "DM Sans", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  color-scheme: light;
+  --pm-bg: #DCE3EE;
+  --pm-surface: #EEF2F8;
+  --pm-surface-elevated: #F8FAFC;
+  --pm-surface-muted: #D3DCEB;
+  --pm-header: #0F172A;
+  --pm-border: #C1CDE0;
+  --pm-border-strong: #9FB0CA;
+  --pm-text: #0B1120;
+  --pm-text-muted: #475569;
+}
+
+html.dark {
+  color-scheme: dark;
+  --pm-bg: #070B12;
+  --pm-surface: #0F1724;
+  --pm-surface-elevated: #162133;
+  --pm-surface-muted: #1D293F;
+  --pm-header: #0B111C;
+  --pm-border: #25344E;
+  --pm-border-strong: #334769;
+  --pm-text: #F1F5F9;
+  --pm-text-muted: #94A3B8;
 }
 
 @layer base {
@@ -20,13 +47,14 @@
   html,
   body {
     font-family: var(--font-sans);
-    color: #0A0D14;
-    background-color: #F8FAFC;
+    color: var(--pm-text);
+    background-color: var(--pm-bg);
     user-select: none;
     -webkit-user-select: none;
     -webkit-touch-callout: none;
     -webkit-tap-highlight-color: transparent;
     touch-action: manipulation;
+    transition: background-color 180ms ease, color 180ms ease;
   }
 
   input,
@@ -40,6 +68,46 @@
   h1, h2, h3, h4, .font-display {
     font-family: var(--font-display);
   }
+}
+
+.pm-canvas {
+  background-color: var(--pm-bg);
+  color: var(--pm-text);
+}
+
+.pm-card {
+  background-color: var(--pm-surface);
+  border-color: var(--pm-border);
+  color: var(--pm-text);
+}
+
+.pm-subcard {
+  background-color: var(--pm-surface-elevated);
+  border-color: var(--pm-border);
+  color: var(--pm-text);
+}
+
+.pm-muted-well {
+  background-color: var(--pm-surface-muted);
+  border-color: var(--pm-border);
+}
+
+.pm-input {
+  background-color: var(--pm-surface-elevated);
+  border-color: var(--pm-border-strong);
+  color: var(--pm-text);
+}
+
+.pm-input::placeholder {
+  color: var(--pm-text-muted);
+}
+
+.pm-text-muted {
+  color: var(--pm-text-muted);
+}
+
+.pm-divider {
+  border-color: var(--pm-border);
 }
 
 .tabular-nums {
@@ -58,6 +126,65 @@
 .leaflet-container {
   font-family: var(--font-sans);
   z-index: 1;
+}
+
+.leaflet-bar {
+  border: 1px solid var(--pm-border-strong) !important;
+  border-radius: 12px !important;
+  overflow: hidden;
+  box-shadow: 0 4px 12px rgba(2, 6, 23, 0.16) !important;
+}
+
+.leaflet-bar a {
+  background-color: var(--pm-surface-elevated) !important;
+  color: var(--pm-text) !important;
+  border-bottom-color: var(--pm-border) !important;
+  width: 34px !important;
+  height: 34px !important;
+  line-height: 34px !important;
+}
+
+.leaflet-bar a:hover {
+  background-color: var(--pm-surface-muted) !important;
+}
+
+.leaflet-control-attribution {
+  background-color: rgba(238, 242, 248, 0.85) !important;
+  color: #475569 !important;
+  font-size: 10px !important;
+  border-top-left-radius: 8px;
+}
+
+html.dark .leaflet-container {
+  background-color: #0b111c;
+}
+
+html.dark .leaflet-tile-pane {
+  filter: brightness(0.76) invert(1) contrast(1.06) hue-rotate(200deg) saturate(0.48);
+}
+
+html.dark .leaflet-bar {
+  border-color: #334769 !important;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45) !important;
+}
+
+html.dark .leaflet-bar a {
+  background-color: #0f172a !important;
+  color: #f1f5f9 !important;
+  border-bottom-color: #25344e !important;
+}
+
+html.dark .leaflet-bar a:hover {
+  background-color: #162133 !important;
+}
+
+html.dark .leaflet-control-attribution {
+  background-color: rgba(15, 23, 42, 0.82) !important;
+  color: #94a3b8 !important;
+}
+
+html.dark .leaflet-control-attribution a {
+  color: #60a5fa !important;
 }
 
 .leaflet-pane {

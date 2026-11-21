@@ -11,8 +11,10 @@ import {
 import {
   arrayUnion,
   collection,
+  deleteDoc,
   doc,
   getDoc,
+  getDocs,
   onSnapshot,
   query,
   runTransaction,
@@ -21,6 +23,7 @@ import {
   Timestamp,
   updateDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import { ADMIN_EMAIL, DEFAULT_TARIFF_SETTINGS } from '../constants';
 import { auth, db, handleFirestoreError, OperationType } from '../firebase/config';
@@ -33,13 +36,19 @@ import type {
   PushTokenRecord,
   RatingRecord,
   Ride,
+  RideChatMessage,
   RideStatus,
   TariffSettings,
   UserProfile,
   UserRole,
   Vehicle,
+  VehicleCategory,
 } from '../types';
-import { canTransitionRideStatus, generateSafeId } from '../utils/rideEngine';
+import { canTransitionRideStatus, generateSafeId, sanitizePixKey } from '../utils/rideEngine';
+import {
+  NOTIFICATION_RETENTION_MS,
+  RIDE_HISTORY_RETENTION_MS,
+} from '../utils/rideHistoryRetention';
 
 function tsToIso(val: unknown): string {
   if (!val) return new Date().toISOString();
@@ -189,10 +198,12 @@ export async function saveDriverAndVehicle(params: {
   const vehicleId = params.existingVehicleId || generateSafeId('veh');
   const vehiclePath = `vehicles/${vehicleId}`;
   const driverPath = `drivers/${params.uid}`;
+  const vehicleType: VehicleCategory = params.vehicle.vehicleType === 'moto' ? 'moto' : 'car';
   try {
     await setDoc(doc(db, 'vehicles', vehicleId), {
       id: vehicleId,
       driverId: params.uid,
+      vehicleType,
       brand: params.vehicle.brand.trim().slice(0, 60),
       model: params.vehicle.model.trim().slice(0, 60),
       color: params.vehicle.color.trim().slice(0, 40),
@@ -204,7 +215,8 @@ export async function saveDriverAndVehicle(params: {
   }
 
   try {
-    const summary = `${params.vehicle.brand} ${params.vehicle.model} · ${params.vehicle.color} · ${params.vehicle.plate.toUpperCase()}`.slice(
+    const categoryLabel = vehicleType === 'moto' ? 'Moto' : 'Carro';
+    const summary = `${categoryLabel} · ${params.vehicle.brand} ${params.vehicle.model} · ${params.vehicle.color} · ${params.vehicle.plate.toUpperCase()}`.slice(
       0,
       160
     );
@@ -236,6 +248,19 @@ export async function saveDriverAndVehicle(params: {
     return vehicleId;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, driverPath);
+  }
+}
+
+export async function updateDriverPixKey(uid: string, pixKey: string): Promise<void> {
+  const path = `drivers/${uid}`;
+  const cleanKey = sanitizePixKey(pixKey);
+  try {
+    await updateDoc(doc(db, 'drivers', uid), {
+      pixKey: cleanKey,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 
@@ -271,6 +296,7 @@ export async function syncActiveDriverPresence(params: {
   gpsActive: boolean;
   lat: number;
   lng: number;
+  vehicleType?: VehicleCategory;
   vehicleLabel?: string;
 }): Promise<void> {
   const path = `activeDrivers/${params.uid}`;
@@ -282,6 +308,7 @@ export async function syncActiveDriverPresence(params: {
       gpsActive: params.gpsActive,
       lat: params.lat,
       lng: params.lng,
+      vehicleType: params.vehicleType === 'moto' ? 'moto' : 'car',
       vehicleLabel: (params.vehicleLabel || 'Motorista PiraMobi').slice(0, 80),
       updatedAt: serverTimestamp(),
     });
@@ -297,19 +324,23 @@ export async function createRideRequest(params: {
   destination: GeoPointData;
   distanceKm: number;
   passengerCount?: number;
+  vehicleType?: VehicleCategory;
   estimatedPrice: number;
   paymentMethod: PaymentMethod;
   expirationSeconds: number;
 }): Promise<string> {
   const rideId = generateSafeId('ride');
   const path = `rides/${rideId}`;
-  const safePassengerCount = Math.max(1, Math.min(6, Math.round(params.passengerCount ?? 1)));
+  const vehicleType: VehicleCategory = params.vehicleType === 'moto' ? 'moto' : 'car';
+  const safePassengerCount =
+    vehicleType === 'moto' ? 1 : Math.max(1, Math.min(6, Math.round(params.passengerCount ?? 1)));
   try {
     await setDoc(doc(db, 'rides', rideId), {
       id: rideId,
       passengerId: params.passengerId,
       passengerName: params.passengerName.slice(0, 100),
       driverId: '',
+      vehicleType,
       origin: {
         address: params.origin.address.slice(0, 240),
         lat: params.origin.lat,
@@ -347,6 +378,7 @@ export async function acceptRideAtomic(params: {
   driverName: string;
   driverPhone: string;
   driverPhotoURL?: string;
+  driverPixKey?: string;
   vehicle: Vehicle;
   driverLocation?: { lat: number; lng: number };
 }): Promise<{ accepted: boolean; reason?: string }> {
@@ -368,12 +400,15 @@ export async function acceptRideAtomic(params: {
           reason: 'Outro motorista já aceitou esta corrida ou ela não está mais disponível.',
         };
       }
+      const vehicleType: VehicleCategory = params.vehicle.vehicleType === 'moto' ? 'moto' : 'car';
       tx.update(rideRef, {
         driverId: params.driverId,
         driverName: params.driverName.slice(0, 100),
         driverPhone: params.driverPhone.slice(0, 25),
         driverPhotoURL: (params.driverPhotoURL || '').slice(0, 500),
+        driverPixKey: sanitizePixKey(params.driverPixKey || ''),
         vehicleInfo: {
+          vehicleType,
           brand: params.vehicle.brand,
           model: params.vehicle.model,
           color: params.vehicle.color,
@@ -419,6 +454,7 @@ export async function advanceRideStatus(params: {
     if (params.nextStatus === 'in_progress') payload.startedAt = serverTimestamp();
     if (params.nextStatus === 'completed') {
       payload.completedAt = serverTimestamp();
+      payload.historyExpiresAt = Timestamp.fromMillis(Date.now() + RIDE_HISTORY_RETENTION_MS);
       if (typeof params.finalPrice === 'number') payload.finalPrice = params.finalPrice;
       payload.paymentStatus = 'paid';
     }
@@ -440,6 +476,7 @@ export async function cancelRideRequest(params: {
       cancelledBy: params.cancelledBy,
       cancelReason: params.reason.trim().slice(0, 240),
       cancelledAt: serverTimestamp(),
+      historyExpiresAt: Timestamp.fromMillis(Date.now() + RIDE_HISTORY_RETENTION_MS),
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
@@ -449,7 +486,10 @@ export async function cancelRideRequest(params: {
 export async function expireRideRequest(rideId: string): Promise<void> {
   const path = `rides/${rideId}`;
   try {
-    await updateDoc(doc(db, 'rides', rideId), { status: 'expired' });
+    await updateDoc(doc(db, 'rides', rideId), {
+      status: 'expired',
+      historyExpiresAt: Timestamp.fromMillis(Date.now() + RIDE_HISTORY_RETENTION_MS),
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -474,6 +514,7 @@ export async function createNotificationRecord(params: {
       rideId: params.rideId || '',
       read: false,
       createdAt: serverTimestamp(),
+      expiresAt: Timestamp.fromMillis(Date.now() + NOTIFICATION_RETENTION_MS),
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
@@ -546,6 +587,12 @@ export async function saveTariffSettings(settings: TariffSettings): Promise<void
         settings.extraPassengerFeePercent ?? DEFAULT_TARIFF_SETTINGS.extraPassengerFeePercent
       ),
       minimumFare: Number(settings.minimumFare),
+      motoBaseFare: Number(settings.motoBaseFare ?? DEFAULT_TARIFF_SETTINGS.motoBaseFare),
+      motoPricePerKm: Number(settings.motoPricePerKm ?? DEFAULT_TARIFF_SETTINGS.motoPricePerKm),
+      motoPricePerMinute: Number(
+        settings.motoPricePerMinute ?? DEFAULT_TARIFF_SETTINGS.motoPricePerMinute
+      ),
+      motoMinimumFare: Number(settings.motoMinimumFare ?? DEFAULT_TARIFF_SETTINGS.motoMinimumFare),
       currency: settings.currency || 'BRL',
       searchRadius: Number(settings.searchRadius),
       requestExpirationSeconds: Number(settings.requestExpirationSeconds),
@@ -580,6 +627,12 @@ export function subscribeTariffSettings(cb: (settings: TariffSettings) => void):
             d.extraPassengerFeePercent ?? DEFAULT_TARIFF_SETTINGS.extraPassengerFeePercent
           ),
           minimumFare: Number(d.minimumFare ?? DEFAULT_TARIFF_SETTINGS.minimumFare),
+          motoBaseFare: Number(d.motoBaseFare ?? DEFAULT_TARIFF_SETTINGS.motoBaseFare),
+          motoPricePerKm: Number(d.motoPricePerKm ?? DEFAULT_TARIFF_SETTINGS.motoPricePerKm),
+          motoPricePerMinute: Number(
+            d.motoPricePerMinute ?? DEFAULT_TARIFF_SETTINGS.motoPricePerMinute
+          ),
+          motoMinimumFare: Number(d.motoMinimumFare ?? DEFAULT_TARIFF_SETTINGS.motoMinimumFare),
           currency: d.currency || 'BRL',
           searchRadius: Number(d.searchRadius ?? DEFAULT_TARIFF_SETTINGS.searchRadius),
           requestExpirationSeconds: Number(
@@ -606,6 +659,8 @@ function mapRideDoc(d: Record<string, unknown>): Ride {
     driverName: d.driverName ? String(d.driverName) : undefined,
     driverPhone: d.driverPhone ? String(d.driverPhone) : undefined,
     driverPhotoURL: d.driverPhotoURL ? String(d.driverPhotoURL) : undefined,
+    driverPixKey: d.driverPixKey ? String(d.driverPixKey) : undefined,
+    vehicleType: d.vehicleType === 'moto' ? 'moto' : 'car',
     vehicleInfo: d.vehicleInfo as Ride['vehicleInfo'],
     driverLocation: d.driverLocation as Ride['driverLocation'],
     origin: d.origin as GeoPointData,
@@ -627,6 +682,7 @@ function mapRideDoc(d: Record<string, unknown>): Ride {
     startedAt: d.startedAt ? tsToIso(d.startedAt) : undefined,
     completedAt: d.completedAt ? tsToIso(d.completedAt) : undefined,
     cancelledAt: d.cancelledAt ? tsToIso(d.cancelledAt) : undefined,
+    historyExpiresAt: d.historyExpiresAt ? tsToIso(d.historyExpiresAt) : undefined,
   };
 }
 
@@ -696,6 +752,7 @@ export function subscribeUserNotifications(
             rideId: d.rideId ? String(d.rideId) : undefined,
             read: Boolean(d.read),
             createdAt: tsToIso(d.createdAt),
+            expiresAt: d.expiresAt ? tsToIso(d.expiresAt) : undefined,
           };
         })
         .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
@@ -718,6 +775,7 @@ export function subscribeDriverVehicle(uid: string, cb: (vehicle: Vehicle | null
         cb({
           id: String(d.id),
           driverId: String(d.driverId),
+          vehicleType: d.vehicleType === 'moto' ? 'moto' : 'car',
           brand: String(d.brand),
           model: String(d.model),
           color: String(d.color),
@@ -746,6 +804,7 @@ export function subscribeDriverProfile(
           uid: String(d.uid),
           name: String(d.name || 'Motorista'),
           photoURL: d.photoURL ? String(d.photoURL) : undefined,
+          pixKey: d.pixKey ? String(d.pixKey) : undefined,
           online: Boolean(d.online),
           available: Boolean(d.available),
           currentLocation: d.currentLocation,
@@ -784,6 +843,7 @@ export function subscribeOnlineDrivers(
             gpsActive: Boolean(d.gpsActive),
             lat: Number(d.lat),
             lng: Number(d.lng),
+            vehicleType: d.vehicleType === 'moto' ? 'moto' : 'car',
             vehicleLabel: d.vehicleLabel ? String(d.vehicleLabel) : undefined,
             updatedAt: tsToIso(d.updatedAt),
           };
@@ -859,6 +919,7 @@ export function subscribeAdminAllCollections(callbacks: {
             uid: String(d.uid),
             name: String(d.name || 'Motorista'),
             photoURL: d.photoURL,
+            pixKey: d.pixKey ? String(d.pixKey) : undefined,
             online: Boolean(d.online),
             available: Boolean(d.available),
             currentLocation: d.currentLocation,
@@ -917,3 +978,116 @@ export function subscribeAdminAllCollections(callbacks: {
     unsubRatings();
   };
 }
+
+export function subscribeRideChatMessages(params: {
+  rideId: string;
+  role: 'passenger' | 'driver';
+  uid: string;
+  cb: (messages: RideChatMessage[]) => void;
+}): () => void {
+  const path = `rides/${params.rideId}/messages`;
+  const filterField = params.role === 'driver' ? 'driverId' : 'passengerId';
+  const q = query(
+    collection(db, 'rides', params.rideId, 'messages'),
+    where(filterField, '==', params.uid)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs
+        .map((docSnap) => {
+          const d = docSnap.data();
+          return {
+            id: String(d.id),
+            rideId: String(d.rideId),
+            passengerId: String(d.passengerId),
+            driverId: String(d.driverId),
+            senderId: String(d.senderId),
+            senderName: String(d.senderName || 'Usuário'),
+            senderRole: (d.senderRole === 'driver' ? 'driver' : 'passenger') as
+              | 'passenger'
+              | 'driver',
+            text: String(d.text || ''),
+            createdAt: tsToIso(d.createdAt),
+          };
+        })
+        .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+      params.cb(items);
+    },
+    (error) => handleFirestoreError(error, OperationType.LIST, path)
+  );
+}
+
+export async function sendRideChatMessage(params: {
+  rideId: string;
+  passengerId: string;
+  driverId: string;
+  senderId: string;
+  senderName: string;
+  senderRole: 'passenger' | 'driver';
+  text: string;
+}): Promise<string> {
+  const messageId = generateSafeId('msg');
+  const path = `rides/${params.rideId}/messages/${messageId}`;
+  try {
+    await setDoc(doc(db, 'rides', params.rideId, 'messages', messageId), {
+      id: messageId,
+      rideId: params.rideId,
+      passengerId: params.passengerId,
+      driverId: params.driverId,
+      senderId: params.senderId,
+      senderName: params.senderName.trim().slice(0, 100),
+      senderRole: params.senderRole,
+      text: params.text.trim().slice(0, 400),
+      createdAt: serverTimestamp(),
+    });
+    return messageId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function deleteRideChatMessages(params: {
+  rideId: string;
+  role: 'passenger' | 'driver';
+  uid: string;
+}): Promise<void> {
+  const filterField = params.role === 'driver' ? 'driverId' : 'passengerId';
+  try {
+    const q = query(
+      collection(db, 'rides', params.rideId, 'messages'),
+      where(filterField, '==', params.uid)
+    );
+    const snap = await getDocs(q);
+    if (snap.empty) return;
+    const batch = writeBatch(db);
+    snap.docs.forEach((docSnap) => {
+      batch.delete(docSnap.ref);
+    });
+    await batch.commit();
+  } catch {
+    // Cleanup errors after terminal state must not block ride completion/cancellation UX
+  }
+}
+
+export async function deleteExpiredRideRecord(params: {
+  rideId: string;
+  role: 'passenger' | 'driver';
+  uid: string;
+}): Promise<void> {
+  await deleteRideChatMessages(params);
+  try {
+    await deleteDoc(doc(db, 'rides', params.rideId));
+  } catch {
+    // Ignore benign races if the other participant already deleted the expired ride
+  }
+}
+
+export async function deleteExpiredNotificationRecord(notificationId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'notifications', notificationId));
+  } catch {
+    // Ignore benign not-found/race errors during 24h notification cleanup
+  }
+}
+

@@ -9,16 +9,24 @@ import type {
   PushTokenRecord,
   RatingRecord,
   Ride,
+  RideChatMessage,
   TariffSettings,
   UserProfile,
   Vehicle,
 } from '../types';
+import {
+  computeNotificationExpiresAtIso,
+  computeRideHistoryExpiresAtIso,
+  partitionNotificationsByRetention,
+  partitionRidesByRetention,
+} from '../utils/rideHistoryRetention';
 
 export interface SandboxState {
   users: UserProfile[];
   drivers: DriverProfile[];
   vehicles: Vehicle[];
   rides: Ride[];
+  rideMessages: RideChatMessage[];
   notifications: AppNotification[];
   pushTokens: PushTokenRecord[];
   ratings: RatingRecord[];
@@ -29,7 +37,8 @@ const STORAGE_KEY = 'piramobi_beta_sandbox_ma_v3';
 
 export function createInitialSandboxState(): SandboxState {
   const now = new Date();
-  const oneHourAgo = new Date(now.getTime() - 60 * 60 * 1000).toISOString();
+  const oneHourAgoMs = now.getTime() - 60 * 60 * 1000;
+  const oneHourAgo = new Date(oneHourAgoMs).toISOString();
   const twoHoursAgo = new Date(now.getTime() - 2 * 60 * 60 * 1000).toISOString();
   const yesterday = new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString();
 
@@ -67,6 +76,7 @@ export function createInitialSandboxState(): SandboxState {
       {
         uid: 'sandbox_driver_1',
         name: 'Carlos Eduardo Lima',
+        pixKey: '(98) 98744-8821',
         online: true,
         available: true,
         currentLocation: {
@@ -75,7 +85,7 @@ export function createInitialSandboxState(): SandboxState {
           updatedAt: now.toISOString(),
         },
         vehicleId: 'sandbox_veh_1',
-        vehicleSummary: 'Chevrolet Onix Plus · Preto · PIR2B45 · Pirapemas - MA',
+        vehicleSummary: 'Carro · Chevrolet Onix Plus · Preto · PIR2B45 · Pirapemas - MA',
         rating: 4.9,
         totalRides: 18,
         totalEarnings: 845.5,
@@ -84,6 +94,7 @@ export function createInitialSandboxState(): SandboxState {
       {
         uid: 'sandbox_driver_2',
         name: 'João Paulo Sousa',
+        pixKey: 'joaopaulo.moto@piramobi.app',
         online: true,
         available: true,
         currentLocation: {
@@ -92,7 +103,7 @@ export function createInitialSandboxState(): SandboxState {
           updatedAt: now.toISOString(),
         },
         vehicleId: 'sandbox_veh_2',
-        vehicleSummary: 'Volkswagen Polo · Prata · Pirapemas - MA',
+        vehicleSummary: 'Moto · Honda CG 160 Titan · Vermelha · Pirapemas - MA',
         rating: 4.8,
         totalRides: 11,
         totalEarnings: 520.0,
@@ -101,6 +112,7 @@ export function createInitialSandboxState(): SandboxState {
       {
         uid: 'sandbox_driver_3',
         name: 'Francisco Almeida',
+        pixKey: 'francisco.pirapemas@piramobi.app',
         online: true,
         available: true,
         currentLocation: {
@@ -109,7 +121,7 @@ export function createInitialSandboxState(): SandboxState {
           updatedAt: now.toISOString(),
         },
         vehicleId: 'sandbox_veh_3',
-        vehicleSummary: 'Fiat Argo · Branco · Pirapemas - MA',
+        vehicleSummary: 'Carro · Fiat Argo · Branco · Pirapemas - MA',
         rating: 5.0,
         totalRides: 24,
         totalEarnings: 1120.0,
@@ -120,11 +132,32 @@ export function createInitialSandboxState(): SandboxState {
       {
         id: 'sandbox_veh_1',
         driverId: 'sandbox_driver_1',
+        vehicleType: 'car',
         brand: 'Chevrolet',
         model: 'Onix Plus',
         color: 'Preto',
         plate: 'PIR2B45',
         year: 2023,
+      },
+      {
+        id: 'sandbox_veh_2',
+        driverId: 'sandbox_driver_2',
+        vehicleType: 'moto',
+        brand: 'Honda',
+        model: 'CG 160 Titan',
+        color: 'Vermelha',
+        plate: 'PIM4C88',
+        year: 2024,
+      },
+      {
+        id: 'sandbox_veh_3',
+        driverId: 'sandbox_driver_3',
+        vehicleType: 'car',
+        brand: 'Fiat',
+        model: 'Argo',
+        color: 'Branco',
+        plate: 'PIR9A12',
+        year: 2022,
       },
     ],
     rides: [
@@ -135,7 +168,10 @@ export function createInitialSandboxState(): SandboxState {
         driverId: 'sandbox_driver_1',
         driverName: 'Carlos Eduardo Lima',
         driverPhone: '(98) 98744-8821',
+        driverPixKey: '(98) 98744-8821',
+        vehicleType: 'car',
         vehicleInfo: {
+          vehicleType: 'car',
           brand: 'Chevrolet',
           model: 'Onix Plus',
           color: 'Preto',
@@ -156,8 +192,10 @@ export function createInitialSandboxState(): SandboxState {
         acceptedAt: twoHoursAgo,
         startedAt: twoHoursAgo,
         completedAt: oneHourAgo,
+        historyExpiresAt: computeRideHistoryExpiresAtIso(oneHourAgoMs),
       },
     ],
+    rideMessages: [],
     notifications: [
       {
         id: 'notif_seed_1',
@@ -168,6 +206,7 @@ export function createInitialSandboxState(): SandboxState {
         rideId: 'ride_seed_001',
         read: true,
         createdAt: oneHourAgo,
+        expiresAt: computeNotificationExpiresAtIso(oneHourAgoMs),
       },
       {
         id: 'notif_seed_2',
@@ -177,6 +216,7 @@ export function createInitialSandboxState(): SandboxState {
         type: 'system',
         read: false,
         createdAt: oneHourAgo,
+        expiresAt: computeNotificationExpiresAtIso(oneHourAgoMs),
       },
     ],
     pushTokens: [
@@ -212,6 +252,30 @@ export function createInitialSandboxState(): SandboxState {
   };
 }
 
+export function purgeExpiredSandboxData(
+  state: SandboxState,
+  nowMs = Date.now()
+): SandboxState {
+  const { kept: keptRides, expired: expiredRides } = partitionRidesByRetention(
+    state.rides,
+    nowMs
+  );
+  const { kept: keptNotifications, expired: expiredNotifications } =
+    partitionNotificationsByRetention(state.notifications, nowMs);
+
+  if (expiredRides.length === 0 && expiredNotifications.length === 0) {
+    return state;
+  }
+
+  const expiredIds = new Set(expiredRides.map((r) => r.id));
+  return {
+    ...state,
+    rides: keptRides,
+    rideMessages: state.rideMessages.filter((m) => !expiredIds.has(m.rideId)),
+    notifications: keptNotifications,
+  };
+}
+
 export function loadSandboxState(): SandboxState {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -220,7 +284,11 @@ export function loadSandboxState(): SandboxState {
     if (!parsed || !Array.isArray(parsed.rides) || !parsed.settings) {
       return createInitialSandboxState();
     }
-    return parsed;
+    const normalized: SandboxState = {
+      ...parsed,
+      rideMessages: Array.isArray(parsed.rideMessages) ? parsed.rideMessages : [],
+    };
+    return purgeExpiredSandboxData(normalized);
   } catch {
     return createInitialSandboxState();
   }

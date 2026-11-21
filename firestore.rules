@@ -60,7 +60,7 @@ service cloud.firestore {
 
     function isValidDriver(data, driverId) {
       return data.keys().hasAll(['uid', 'online', 'available', 'rating', 'totalRides', 'updatedAt']) &&
-        data.keys().hasOnly(['uid', 'name', 'photoURL', 'online', 'available', 'currentLocation', 'vehicleId', 'vehicleSummary', 'rating', 'totalRides', 'totalEarnings', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'name', 'photoURL', 'online', 'available', 'currentLocation', 'vehicleId', 'vehicleSummary', 'pixKey', 'rating', 'totalRides', 'totalEarnings', 'updatedAt']) &&
         data.uid == driverId &&
         isValidId(data.uid) &&
         (!('name' in data) || isValidString(data.name, 2, 100)) &&
@@ -69,6 +69,7 @@ service cloud.firestore {
         data.available is bool &&
         (!('vehicleId' in data) || (data.vehicleId is string && data.vehicleId.size() <= 128)) &&
         (!('vehicleSummary' in data) || (data.vehicleSummary is string && data.vehicleSummary.size() <= 160)) &&
+        (!('pixKey' in data) || (data.pixKey is string && data.pixKey.size() <= 140)) &&
         data.rating is number && data.rating >= 0 && data.rating <= 5 &&
         data.totalRides is number && data.totalRides >= 0 &&
         (!('totalEarnings' in data) || (data.totalEarnings is number && data.totalEarnings >= 0)) &&
@@ -118,11 +119,11 @@ service cloud.firestore {
     function isValidRide(data, rideId) {
       return data.keys().hasAll(['id', 'passengerId', 'origin', 'destination', 'estimatedPrice', 'paymentMethod', 'paymentStatus', 'status', 'createdAt']) &&
         data.keys().hasOnly([
-          'id', 'passengerId', 'passengerName', 'driverId', 'driverName', 'driverPhone', 'driverPhotoURL',
+          'id', 'passengerId', 'passengerName', 'driverId', 'driverName', 'driverPhone', 'driverPhotoURL', 'driverPixKey',
           'vehicleType', 'vehicleInfo', 'driverLocation', 'origin', 'destination', 'distanceKm',
           'passengerCount', 'estimatedPrice', 'finalPrice', 'paymentMethod', 'paymentStatus', 'status',
           'cancelReason', 'cancelledBy', 'declinedBy', 'expiresAt', 'rated',
-          'createdAt', 'acceptedAt', 'startedAt', 'completedAt', 'cancelledAt'
+          'createdAt', 'acceptedAt', 'startedAt', 'completedAt', 'cancelledAt', 'historyExpiresAt'
         ]) &&
         data.id == rideId &&
         isValidId(data.id) &&
@@ -132,6 +133,7 @@ service cloud.firestore {
         (!('driverName' in data) || (data.driverName is string && data.driverName.size() <= 100)) &&
         (!('driverPhone' in data) || (data.driverPhone is string && data.driverPhone.size() <= 25)) &&
         (!('driverPhotoURL' in data) || (data.driverPhotoURL is string && data.driverPhotoURL.size() <= 500)) &&
+        (!('driverPixKey' in data) || (data.driverPixKey is string && data.driverPixKey.size() <= 140)) &&
         (!('vehicleType' in data) || data.vehicleType in ['car', 'moto']) &&
         (!('vehicleInfo' in data) || (data.vehicleInfo is map && data.vehicleInfo.keys().hasOnly(['vehicleType', 'brand', 'model', 'color', 'plate', 'year']))) &&
         (!('driverLocation' in data) || (data.driverLocation is map && data.driverLocation.keys().hasOnly(['lat', 'lng']))) &&
@@ -149,12 +151,13 @@ service cloud.firestore {
         (!('declinedBy' in data) || (data.declinedBy is list && data.declinedBy.size() <= 50 && (data.declinedBy.size() == 0 || data.declinedBy[0] is string))) &&
         (!('expiresAt' in data) || data.expiresAt is number) &&
         (!('rated' in data) || data.rated is bool) &&
+        (!('historyExpiresAt' in data) || data.historyExpiresAt is timestamp) &&
         data.createdAt is timestamp;
     }
 
     function isValidNotification(data, notifId) {
       return data.keys().hasAll(['id', 'userId', 'title', 'body', 'type', 'read', 'createdAt']) &&
-        data.keys().hasOnly(['id', 'userId', 'title', 'body', 'type', 'rideId', 'read', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'userId', 'title', 'body', 'type', 'rideId', 'read', 'createdAt', 'expiresAt']) &&
         data.id == notifId &&
         isValidId(data.id) &&
         isValidId(data.userId) &&
@@ -163,6 +166,7 @@ service cloud.firestore {
         isValidString(data.type, 1, 60) &&
         (!('rideId' in data) || (data.rideId is string && data.rideId.size() <= 128)) &&
         data.read is bool &&
+        (!('expiresAt' in data) || data.expiresAt is timestamp) &&
         data.createdAt is timestamp;
     }
 
@@ -193,15 +197,39 @@ service cloud.firestore {
 
     function isValidSettings(data) {
       return data.keys().hasAll(['baseFare', 'pricePerKm', 'minimumFare', 'currency', 'searchRadius', 'requestExpirationSeconds']) &&
-        data.keys().hasOnly(['baseFare', 'pricePerKm', 'pricePerMinute', 'extraPassengerFeePercent', 'minimumFare', 'currency', 'searchRadius', 'requestExpirationSeconds', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'baseFare', 'pricePerKm', 'pricePerMinute', 'extraPassengerFeePercent', 'minimumFare',
+          'motoBaseFare', 'motoPricePerKm', 'motoPricePerMinute', 'motoMinimumFare',
+          'currency', 'searchRadius', 'requestExpirationSeconds', 'updatedAt'
+        ]) &&
         data.baseFare is number && data.baseFare >= 0 && data.baseFare <= 500 &&
         data.pricePerKm is number && data.pricePerKm >= 0 && data.pricePerKm <= 100 &&
         (!('pricePerMinute' in data) || (data.pricePerMinute is number && data.pricePerMinute >= 0 && data.pricePerMinute <= 50)) &&
         (!('extraPassengerFeePercent' in data) || (data.extraPassengerFeePercent is number && data.extraPassengerFeePercent >= 0 && data.extraPassengerFeePercent <= 100)) &&
         data.minimumFare is number && data.minimumFare >= 0 && data.minimumFare <= 500 &&
+        (!('motoBaseFare' in data) || (data.motoBaseFare is number && data.motoBaseFare >= 0 && data.motoBaseFare <= 500)) &&
+        (!('motoPricePerKm' in data) || (data.motoPricePerKm is number && data.motoPricePerKm >= 0 && data.motoPricePerKm <= 100)) &&
+        (!('motoPricePerMinute' in data) || (data.motoPricePerMinute is number && data.motoPricePerMinute >= 0 && data.motoPricePerMinute <= 50)) &&
+        (!('motoMinimumFare' in data) || (data.motoMinimumFare is number && data.motoMinimumFare >= 0 && data.motoMinimumFare <= 500)) &&
         isValidString(data.currency, 2, 10) &&
         data.searchRadius is number && data.searchRadius >= 1 && data.searchRadius <= 100 &&
         data.requestExpirationSeconds is number && data.requestExpirationSeconds >= 10 && data.requestExpirationSeconds <= 300;
+    }
+
+    function isValidRideChatMessage(data, rideId, messageId) {
+      return data.keys().hasAll(['id', 'rideId', 'passengerId', 'driverId', 'senderId', 'senderName', 'senderRole', 'text', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'rideId', 'passengerId', 'driverId', 'senderId', 'senderName', 'senderRole', 'text', 'createdAt']) &&
+        data.id == messageId &&
+        data.rideId == rideId &&
+        isValidId(data.id) &&
+        isValidId(data.rideId) &&
+        isValidId(data.passengerId) &&
+        isValidId(data.driverId) &&
+        isValidId(data.senderId) &&
+        isValidString(data.senderName, 1, 100) &&
+        data.senderRole in ['passenger', 'driver'] &&
+        isValidString(data.text, 1, 400) &&
+        data.createdAt is timestamp;
     }
 
     function isValidDriverTransition(fromStatus, toStatus) {
@@ -259,7 +287,7 @@ service cloud.firestore {
         incoming().updatedAt == request.time && (
           isAdmin() ||
           (isOwner(driverId) && incoming().diff(existing()).affectedKeys().hasOnly([
-            'name', 'photoURL', 'online', 'available', 'currentLocation', 'vehicleId', 'vehicleSummary', 'totalRides', 'totalEarnings', 'updatedAt'
+            'name', 'photoURL', 'online', 'available', 'currentLocation', 'vehicleId', 'vehicleSummary', 'pixKey', 'totalRides', 'totalEarnings', 'updatedAt'
           ]))
         );
       allow delete: if false;
@@ -339,7 +367,7 @@ service cloud.firestore {
               incoming().status == 'accepted' &&
               incoming().acceptedAt == request.time &&
               incoming().diff(existing()).affectedKeys().hasOnly([
-                'driverId', 'driverName', 'driverPhone', 'driverPhotoURL', 'vehicleInfo', 'driverLocation', 'status', 'acceptedAt'
+                'driverId', 'driverName', 'driverPhone', 'driverPhotoURL', 'driverPixKey', 'vehicleInfo', 'driverLocation', 'status', 'acceptedAt'
               ])) ||
             // Action: Driver Declines Open Ride
             (existing().status in ['requested', 'searching_driver'] &&
@@ -350,7 +378,7 @@ service cloud.firestore {
               incoming().driverId == existing().driverId &&
               isValidDriverTransition(existing().status, incoming().status) &&
               incoming().diff(existing()).affectedKeys().hasOnly([
-                'status', 'driverLocation', 'startedAt', 'completedAt', 'finalPrice', 'paymentStatus'
+                'status', 'driverLocation', 'startedAt', 'completedAt', 'finalPrice', 'paymentStatus', 'historyExpiresAt'
               ])) ||
             // Action: Assigned Driver Updates Location
             (existing().driverId == request.auth.uid &&
@@ -361,15 +389,65 @@ service cloud.firestore {
             ((existing().passengerId == request.auth.uid || existing().driverId == request.auth.uid) &&
               incoming().status == 'cancelled' &&
               incoming().cancelledAt == request.time &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cancelReason', 'cancelledBy', 'cancelledAt'])) ||
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cancelReason', 'cancelledBy', 'cancelledAt', 'historyExpiresAt'])) ||
             // Action: Ride Expiration
             (existing().passengerId == request.auth.uid &&
               existing().status in ['requested', 'searching_driver'] &&
               incoming().status == 'expired' &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['status']))
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'historyExpiresAt']))
           ))
         );
-      allow delete: if false;
+      allow delete: if isValidId(rideId) && isSignedIn() && (
+        isAdmin() ||
+        (
+          (existing().passengerId == request.auth.uid || existing().driverId == request.auth.uid) &&
+          existing().status in ['completed', 'cancelled', 'expired'] &&
+          (
+            ('historyExpiresAt' in existing() && existing().historyExpiresAt is timestamp && request.time >= existing().historyExpiresAt) ||
+            ('completedAt' in existing() && existing().completedAt is timestamp && request.time >= existing().completedAt + duration.value(24, 'h')) ||
+            ('cancelledAt' in existing() && existing().cancelledAt is timestamp && request.time >= existing().cancelledAt + duration.value(24, 'h')) ||
+            (request.time >= existing().createdAt + duration.value(24, 'h'))
+          )
+        )
+      );
+
+      // Temporary in-ride chat messages (active only while ride is accepted or in progress)
+      match /messages/{messageId} {
+        allow get: if isValidId(rideId) &&
+          isValidId(messageId) &&
+          isSignedIn() && (
+            isAdmin() ||
+            existing().passengerId == request.auth.uid ||
+            existing().driverId == request.auth.uid
+          );
+        allow list: if isSignedIn() && (
+          isAdmin() ||
+          resource.data.passengerId == request.auth.uid ||
+          resource.data.driverId == request.auth.uid
+        );
+        allow create: if isSignedIn() &&
+          isValidId(rideId) &&
+          isValidId(messageId) &&
+          isValidRideChatMessage(incoming(), rideId, messageId) &&
+          incoming().senderId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          exists(/databases/$(database)/documents/rides/$(rideId)) &&
+          get(/databases/$(database)/documents/rides/$(rideId)).data.status in ['accepted', 'driver_arriving', 'driver_arrived', 'in_progress'] &&
+          get(/databases/$(database)/documents/rides/$(rideId)).data.passengerId == incoming().passengerId &&
+          get(/databases/$(database)/documents/rides/$(rideId)).data.driverId == incoming().driverId &&
+          (
+            (incoming().senderRole == 'passenger' && request.auth.uid == incoming().passengerId) ||
+            (incoming().senderRole == 'driver' && request.auth.uid == incoming().driverId)
+          );
+        allow update: if false;
+        allow delete: if isValidId(rideId) &&
+          isValidId(messageId) &&
+          isSignedIn() && (
+            isAdmin() ||
+            existing().passengerId == request.auth.uid ||
+            existing().driverId == request.auth.uid
+          );
+      }
     }
 
     // Notifications
@@ -380,7 +458,11 @@ service cloud.firestore {
         isValidId(notificationId) &&
         isValidNotification(incoming(), notificationId) &&
         incoming().read == false &&
-        incoming().createdAt == request.time;
+        incoming().createdAt == request.time &&
+        (!('expiresAt' in incoming()) || (
+          incoming().expiresAt >= request.time &&
+          incoming().expiresAt <= request.time + duration.value(25, 'h')
+        ));
       allow update: if isSignedIn() &&
         isValidId(notificationId) &&
         isValidNotification(incoming(), notificationId) &&

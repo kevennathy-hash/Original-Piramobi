@@ -9,6 +9,10 @@
 6. **Temporal Integrity**: `createdAt` on create and `updatedAt` on driver/settings updates must equal `request.time` (server timestamp).
 7. **Rating Consistency**: A rating can only be created by the passenger for an existing ride (`exists(/databases/$(database)/documents/rides/$(rideId))`) with score between 1 and 5.
 8. **Admin-Only Settings**: Tariff configuration (`/settings/{id}`) is readable by authenticated users but writable strictly by verified admins.
+9. **Temporary Ride Chat Isolation**: Messages under `/rides/{rideId}/messages/{messageId}` can only be created when the parent ride status is `accepted`, `driver_arriving`, `driver_arrived`, or `in_progress`, and only by the ride's assigned `passengerId` or `driverId`.
+10. **24-Hour Ride History Retention**: Terminal rides (`completed`, `cancelled`, `expired`) expire 24 hours after termination (`historyExpiresAt`) and may only be deleted by the ride's passenger, driver, or admin after the 24-hour period has elapsed.
+11. **24-Hour Notification Retention**: Notifications under `/notifications/{notificationId}` include an `expiresAt` timestamp within 25 hours of server creation time and are automatically purged after 24 hours by their owner or admin.
+12. **Driver Pix Key & Category Integrity**: Driver `pixKey` (`<= 140` chars) on `/drivers/{driverId}` is writable solely by that driver or admin and snapshotted into `ride.driverPixKey` exclusively upon atomic driver acceptance (`searching_driver` -> `accepted`). `vehicleType` across `/vehicles`, `/activeDrivers`, and `/rides` is strictly restricted to `'car' | 'moto'`.
 
 ## 2. The "Dirty Dozen" Adversarial Payloads
 1. **Self-Admin Escalation**: `POST /users/u1` with `{ role: "admin", active: true }` -> `PERMISSION_DENIED`.
@@ -23,3 +27,9 @@
 10. **Passenger Price Tampering**: Passenger tries to update `finalPrice: 0` on active ride -> `PERMISSION_DENIED`.
 11. **Non-Admin Tariff Override**: Regular user tries `PATCH /settings/default` with `{ baseFare: 0 }` -> `PERMISSION_DENIED`.
 12. **Unverified Email Spoofing**: Admin email claim with `email_verified: false` -> `PERMISSION_DENIED`.
+13. **Post-Completion Chat Injection**: Participant sends message to `/rides/r1/messages/m1` when ride status is `completed` or `searching_driver` -> `PERMISSION_DENIED`.
+14. **Third-Party Chat Snooping**: Unrelated signed-in user tries to read or send `/rides/r1/messages/m1` -> `PERMISSION_DENIED`.
+15. **Premature Ride History Deletion**: Passenger or driver tries to `DELETE /rides/r1` while active or before 24 hours after completion/cancellation -> `PERMISSION_DENIED`.
+16. **Spoofed Notification Expiration**: Client tries to `POST /notifications/n1` with an invalid or far-future `expiresAt` beyond 25h -> `PERMISSION_DENIED`.
+17. **Driver Pix Key Tampering**: Passenger or unrelated driver tries to overwrite `driverPixKey` during an active or completed ride -> `PERMISSION_DENIED`.
+18. **Invalid Vehicle Category Injection**: Client submits `vehicleType: "helicopter"` on `/rides`, `/vehicles`, or `/activeDrivers` -> `PERMISSION_DENIED`.

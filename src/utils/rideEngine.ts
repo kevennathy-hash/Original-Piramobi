@@ -1,4 +1,4 @@
-import type { GeoPointData, RideStatus, TariffSettings } from '../types';
+import type { GeoPointData, RideStatus, TariffSettings, VehicleCategory } from '../types';
 
 /**
  * Computes straight-line distance in kilometers between two coordinates using Haversine formula.
@@ -35,23 +35,40 @@ export function estimateDurationMinutesFromKm(distanceKm: number): number {
 }
 
 /**
- * Estimates ride fare in BRL using configurable tariff settings (base + km + minute, clamped to minimum)
- * and applies an extra percentage surcharge per additional passenger beyond the 1st person.
+ * Estimates ride fare in BRL using configurable tariff settings (Car or Moto)
+ * and applies an extra percentage surcharge per additional passenger beyond the 1st person (Car only).
  */
 export function calculateEstimatedFare(
   distanceKm: number,
   settings: Pick<TariffSettings, 'baseFare' | 'pricePerKm' | 'minimumFare'> & {
     pricePerMinute?: number;
     extraPassengerFeePercent?: number;
+    motoBaseFare?: number;
+    motoPricePerKm?: number;
+    motoPricePerMinute?: number;
+    motoMinimumFare?: number;
   },
   durationMinutes = 0,
-  passengerCount = 1
+  passengerCount = 1,
+  vehicleCategory: VehicleCategory = 'car'
 ): number {
   const safeDist = Math.max(0, distanceKm);
   const safeMin = Math.max(0, durationMinutes);
-  const perMin = settings.pricePerMinute ?? 0;
-  const raw = settings.baseFare + safeDist * settings.pricePerKm + safeMin * perMin;
-  const baseSinglePerson = Math.max(settings.minimumFare, raw);
+
+  const isMoto = vehicleCategory === 'moto';
+  const baseFare = isMoto ? (settings.motoBaseFare ?? 4.0) : settings.baseFare;
+  const pricePerKm = isMoto ? (settings.motoPricePerKm ?? 1.45) : settings.pricePerKm;
+  const perMin = isMoto
+    ? (settings.motoPricePerMinute ?? 0.25)
+    : (settings.pricePerMinute ?? 0);
+  const minimumFare = isMoto ? (settings.motoMinimumFare ?? 7.0) : settings.minimumFare;
+
+  const raw = baseFare + safeDist * pricePerKm + safeMin * perMin;
+  const baseSinglePerson = Math.max(minimumFare, raw);
+
+  if (isMoto) {
+    return Number(baseSinglePerson.toFixed(2));
+  }
 
   const clampedPassengers = Math.max(1, Math.min(6, Math.round(passengerCount || 1)));
   const extraPassengers = clampedPassengers - 1;
@@ -59,6 +76,39 @@ export function calculateEstimatedFare(
   const multiplier = 1 + (extraPassengers * extraFeePct) / 100;
 
   return Number((baseSinglePerson * multiplier).toFixed(2));
+}
+
+export function doesRideMatchDriverVehicle(
+  rideVehicleType?: VehicleCategory,
+  driverVehicleType?: VehicleCategory
+): boolean {
+  return (rideVehicleType || 'car') === (driverVehicleType || 'car');
+}
+
+export function sanitizePixKey(input: string): string {
+  return input.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 140);
+}
+
+export function isValidPixKey(input: string): boolean {
+  const cleaned = sanitizePixKey(input);
+  if (cleaned.length === 0) return true; // Optional: driver may clear their Pix key
+  return cleaned.length >= 5 && cleaned.length <= 140;
+}
+
+export function detectPixKeyLabel(pixKey: string): string {
+  const cleaned = sanitizePixKey(pixKey);
+  if (!cleaned) return 'Não cadastrada';
+  if (cleaned.includes('@')) return 'E-mail';
+  const digitsOnly = cleaned.replace(/\D/g, '');
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleaned)) {
+    return 'Chave aleatória';
+  }
+  if (digitsOnly.length === 14) return 'CNPJ';
+  if (digitsOnly.length === 11 && !cleaned.startsWith('(') && !cleaned.startsWith('+')) {
+    return 'CPF ou Celular';
+  }
+  if (digitsOnly.length >= 10 && digitsOnly.length <= 13) return 'Telefone';
+  return 'Chave Pix';
 }
 
 /**

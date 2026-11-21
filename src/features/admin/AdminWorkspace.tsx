@@ -72,6 +72,14 @@ export function AdminWorkspace({
     String(settings.extraPassengerFeePercent ?? 15)
   );
   const [minimumFare, setMinimumFare] = useState(String(settings.minimumFare));
+  const [motoBaseFare, setMotoBaseFare] = useState(String(settings.motoBaseFare ?? 4.0));
+  const [motoPricePerKm, setMotoPricePerKm] = useState(String(settings.motoPricePerKm ?? 1.45));
+  const [motoPricePerMinute, setMotoPricePerMinute] = useState(
+    String(settings.motoPricePerMinute ?? 0.25)
+  );
+  const [motoMinimumFare, setMotoMinimumFare] = useState(
+    String(settings.motoMinimumFare ?? 7.0)
+  );
   const [searchRadius, setSearchRadius] = useState(String(settings.searchRadius));
   const [expirationSec, setExpirationSec] = useState(String(settings.requestExpirationSeconds));
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
@@ -110,11 +118,15 @@ export function AdminWorkspace({
       pricePerMinute: Number(pricePerMinute),
       extraPassengerFeePercent: Number(extraPassengerFeePercent),
       minimumFare: Number(minimumFare),
+      motoBaseFare: Number(motoBaseFare),
+      motoPricePerKm: Number(motoPricePerKm),
+      motoPricePerMinute: Number(motoPricePerMinute),
+      motoMinimumFare: Number(motoMinimumFare),
       currency: 'BRL',
       searchRadius: Number(searchRadius),
       requestExpirationSeconds: Number(expirationSec),
     });
-    setSavedNotice('Configurações de tarifas e expiração atualizadas com sucesso.');
+    setSavedNotice('Configurações de tarifas (Carro e Moto) e expiração atualizadas com sucesso.');
   };
 
   const handleBroadcastSubmit = async (e: React.FormEvent) => {
@@ -146,7 +158,7 @@ export function AdminWorkspace({
   return (
     <div className="space-y-6 pb-12">
       {/* Admin Sub-Nav */}
-      <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-3">
+      <div className="flex flex-wrap items-center gap-2 border-b pm-divider pb-3">
         {[
           { id: 'overview' as const, label: 'Visão Geral', icon: Shield },
           { id: 'rides' as const, label: `Corridas (${rides.length})`, icon: Car },
@@ -164,8 +176,8 @@ export function AdminWorkspace({
               onClick={() => setTab(item.id)}
               className={`min-h-[40px] px-4 rounded-xl text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap ${
                 active
-                  ? 'bg-[#0A0D14] text-white'
-                  : 'text-slate-600 hover:text-[#0A0D14] hover:bg-slate-100'
+                  ? 'bg-[#2563EB] text-white shadow-xs'
+                  : 'pm-text-muted hover:opacity-90 pm-card border border-transparent hover:border-[var(--pm-border)]'
               }`}
             >
               <Icon className="w-4 h-4" />
@@ -179,43 +191,43 @@ export function AdminWorkspace({
       {tab === 'overview' && (
         <div className="space-y-6">
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="bg-white border border-slate-200 rounded-2xl p-5">
-              <p className="text-xs text-slate-500">Corridas em andamento</p>
-              <p className="font-mono text-2xl font-bold text-[#2563EB] tabular-nums mt-1">
+            <div className="pm-card border rounded-2xl p-5">
+              <p className="text-xs pm-text-muted">Corridas em andamento</p>
+              <p className="font-mono text-2xl font-bold text-[#2563EB] dark:text-blue-400 tabular-nums mt-1">
                 {metrics.active}
               </p>
             </div>
-            <div className="bg-white border border-slate-200 rounded-2xl p-5">
-              <p className="text-xs text-slate-500">Corridas finalizadas</p>
-              <p className="font-mono text-2xl font-bold text-[#0A0D14] tabular-nums mt-1">
+            <div className="pm-card border rounded-2xl p-5">
+              <p className="text-xs pm-text-muted">Corridas finalizadas</p>
+              <p className="font-mono text-2xl font-bold tabular-nums mt-1">
                 {metrics.completedCount}
               </p>
             </div>
-            <div className="bg-white border border-slate-200 rounded-2xl p-5">
-              <p className="text-xs text-slate-500">Volume transacionado</p>
-              <p className="font-mono text-2xl font-bold text-[#0A0D14] tabular-nums mt-1">
+            <div className="pm-card border rounded-2xl p-5">
+              <p className="text-xs pm-text-muted">Volume transacionado</p>
+              <p className="font-mono text-2xl font-bold tabular-nums mt-1">
                 {formatBRL(metrics.gmv)}
               </p>
             </div>
-            <div className="bg-white border border-slate-200 rounded-2xl p-5">
-              <p className="text-xs text-slate-500">Motoristas online</p>
-              <p className="font-mono text-2xl font-bold text-emerald-700 tabular-nums mt-1">
+            <div className="pm-card border rounded-2xl p-5">
+              <p className="text-xs pm-text-muted">Motoristas online</p>
+              <p className="font-mono text-2xl font-bold text-emerald-600 dark:text-emerald-400 tabular-nums mt-1">
                 {metrics.onlineDrivers} / {drivers.length}
               </p>
             </div>
           </div>
 
-          <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4">
-            <h2 className="font-display text-base font-bold text-[#0A0D14]">
+          <section className="pm-card border rounded-2xl p-5 sm:p-6 space-y-4">
+            <h2 className="font-display text-base font-bold">
               Corridas recentes
             </h2>
             {rides.length === 0 ? (
-              <p className="text-sm text-slate-500 py-4">Nenhuma corrida registrada.</p>
+              <p className="text-sm pm-text-muted py-4">Nenhuma corrida registrada.</p>
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-sm">
                   <thead>
-                    <tr className="border-b border-slate-200 text-xs text-slate-500">
+                    <tr className="border-b pm-divider text-xs pm-text-muted">
                       <th className="py-2.5 pr-4 font-semibold">ID</th>
                       <th className="py-2.5 pr-4 font-semibold">Status</th>
                       <th className="py-2.5 pr-4 font-semibold">Passageiro</th>
@@ -224,18 +236,18 @@ export function AdminWorkspace({
                       <th className="py-2.5 text-right font-semibold">Valor</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-100">
+                  <tbody className="divide-y divide-[var(--pm-border)]">
                     {rides.slice(0, 8).map((r) => (
                       <tr key={r.id}>
-                        <td className="py-3 pr-4 font-mono text-xs text-slate-500">
+                        <td className="py-3 pr-4 font-mono text-xs pm-text-muted">
                           {r.id.slice(-6)}
                         </td>
-                        <td className="py-3 pr-4 font-semibold text-xs text-[#0A0D14]">
+                        <td className="py-3 pr-4 font-semibold text-xs">
                           {RIDE_STATUS_LABELS[r.status]}
                         </td>
-                        <td className="py-3 pr-4 text-slate-700">{r.passengerName}</td>
-                        <td className="py-3 pr-4 text-slate-700">{r.driverName || '—'}</td>
-                        <td className="py-3 pr-4 text-slate-600 max-w-xs truncate">
+                        <td className="py-3 pr-4 pm-text-muted">{r.passengerName}</td>
+                        <td className="py-3 pr-4 pm-text-muted">{r.driverName || '—'}</td>
+                        <td className="py-3 pr-4 pm-text-muted max-w-xs truncate">
                           {r.destination.address}
                         </td>
                         <td className="py-3 text-right font-mono font-semibold tabular-nums">
@@ -253,12 +265,12 @@ export function AdminWorkspace({
 
       {/* RIDES */}
       {tab === 'rides' && (
-        <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4">
+        <section className="pm-card border rounded-2xl p-5 sm:p-6 space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <h2 className="font-display text-lg font-bold text-[#0A0D14]">
+            <h2 className="font-display text-lg font-bold">
               Monitoramento de corridas e cancelamentos
             </h2>
-            <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl">
+            <div className="flex items-center gap-1 p-1 pm-muted-well border rounded-xl overflow-x-auto">
               {[
                 { id: 'all' as const, label: 'Todas' },
                 { id: 'active' as const, label: 'Em andamento' },
@@ -271,8 +283,8 @@ export function AdminWorkspace({
                   onClick={() => setRideFilter(f.id)}
                   className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
                     rideFilter === f.id
-                      ? 'bg-white text-[#0A0D14] shadow-xs'
-                      : 'text-slate-600 hover:text-[#0A0D14]'
+                      ? 'pm-subcard shadow-xs'
+                      : 'pm-text-muted hover:opacity-90'
                   }`}
                 >
                   {f.label}
@@ -281,36 +293,36 @@ export function AdminWorkspace({
             </div>
           </div>
 
-          <div className="divide-y divide-slate-100">
+          <div className="divide-y divide-[var(--pm-border)]">
             {filteredRides.map((r) => (
               <div
                 key={r.id}
                 className="py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
               >
                 <div className="space-y-1">
-                  <p className="text-xs text-slate-500">
-                    <strong className="text-[#0A0D14]">{RIDE_STATUS_LABELS[r.status]}</strong> ·{' '}
+                  <p className="text-xs pm-text-muted">
+                    <strong className="text-[var(--pm-text)]">{RIDE_STATUS_LABELS[r.status]}</strong> ·{' '}
                     {formatDateTimeBR(r.createdAt)} · {r.paymentMethod === 'pix' ? 'Pix' : 'Dinheiro'}
                   </p>
-                  <p className="text-sm font-semibold text-[#0A0D14]">
+                  <p className="text-sm font-semibold">
                     {r.origin.address} → {r.destination.address}
                   </p>
-                  <p className="text-xs text-slate-600">
+                  <p className="text-xs pm-text-muted">
                     Passageiro: {r.passengerName} · Motorista: {r.driverName || 'Aguardando'}
                   </p>
                   {r.cancelReason && (
-                    <p className="text-xs text-red-600">
+                    <p className="text-xs text-red-600 dark:text-red-400">
                       Cancelado por {r.cancelledBy}: {r.cancelReason}
                     </p>
                   )}
                 </div>
-                <span className="font-mono text-base font-bold text-[#0A0D14] tabular-nums">
+                <span className="font-mono text-base font-bold tabular-nums">
                   {formatBRL(r.finalPrice ?? r.estimatedPrice)}
                 </span>
               </div>
             ))}
             {filteredRides.length === 0 && (
-              <p className="text-sm text-slate-500 py-8 text-center">
+              <p className="text-sm pm-text-muted py-8 text-center">
                 Nenhuma corrida encontrada para este filtro.
               </p>
             )}
@@ -320,27 +332,27 @@ export function AdminWorkspace({
 
       {/* USERS & DRIVERS */}
       {tab === 'users' && (
-        <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4">
-          <h2 className="font-display text-lg font-bold text-[#0A0D14]">
+        <section className="pm-card border rounded-2xl p-5 sm:p-6 space-y-4">
+          <h2 className="font-display text-lg font-bold">
             Usuários e motoristas cadastrados
           </h2>
-          <div className="divide-y divide-slate-100">
+          <div className="divide-y divide-[var(--pm-border)]">
             {users.map((u) => (
               <div
                 key={u.uid}
                 className="py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
               >
                 <div className="space-y-0.5">
-                  <p className="text-sm font-bold text-[#0A0D14]">
+                  <p className="text-sm font-bold">
                     {u.name}{' '}
-                    <span className="text-xs font-normal text-slate-500">
+                    <span className="text-xs font-normal pm-text-muted">
                       · {u.role === 'driver' ? 'Motorista' : u.role === 'admin' ? 'Administrador' : 'Passageiro'}
                     </span>
                   </p>
-                  <p className="text-xs text-slate-600">
+                  <p className="text-xs pm-text-muted">
                     {u.email} · {u.phone}
                   </p>
-                  <p className="text-[11px] text-slate-500">
+                  <p className="text-[11px] pm-text-muted">
                     Status: {u.active ? 'Ativo' : 'Bloqueado'} · Cadastro em{' '}
                     {formatDateTimeBR(u.createdAt)}
                   </p>
@@ -351,8 +363,8 @@ export function AdminWorkspace({
                     onClick={() => onToggleUserActive(u.uid, !u.active)}
                     className={`min-h-[40px] px-4 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap ${
                       u.active
-                        ? 'border border-red-200 bg-red-50 text-red-700 hover:bg-red-100'
-                        : 'border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                        ? 'border border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-300 hover:bg-red-500/15'
+                        : 'border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/15'
                     }`}
                   >
                     {u.active ? <Ban className="w-3.5 h-3.5" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
@@ -367,25 +379,25 @@ export function AdminWorkspace({
 
       {/* RATINGS */}
       {tab === 'ratings' && (
-        <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4">
-          <h2 className="font-display text-lg font-bold text-[#0A0D14]">Avaliações de corridas</h2>
+        <section className="pm-card border rounded-2xl p-5 sm:p-6 space-y-4">
+          <h2 className="font-display text-lg font-bold">Avaliações de corridas</h2>
           {ratings.length === 0 ? (
-            <p className="text-sm text-slate-500 py-8 text-center">Nenhuma avaliação registrada.</p>
+            <p className="text-sm pm-text-muted py-8 text-center">Nenhuma avaliação registrada.</p>
           ) : (
-            <div className="divide-y divide-slate-100">
+            <div className="divide-y divide-[var(--pm-border)]">
               {ratings.map((r) => (
                 <div key={r.id} className="py-4 space-y-1">
                   <div className="flex items-center justify-between">
-                    <span className="font-mono text-sm font-bold text-[#0A0D14] flex items-center gap-1">
+                    <span className="font-mono text-sm font-bold flex items-center gap-1">
                       <Star className="w-4 h-4 fill-amber-400 text-amber-400" />
                       {r.score.toFixed(1)}
                     </span>
-                    <span className="text-xs text-slate-500">{formatDateTimeBR(r.createdAt)}</span>
+                    <span className="text-xs pm-text-muted">{formatDateTimeBR(r.createdAt)}</span>
                   </div>
-                  <p className="text-sm text-slate-700">
+                  <p className="text-sm pm-text-muted">
                     {r.comment || 'Sem comentário adicional.'}
                   </p>
-                  <p className="text-[11px] font-mono text-slate-500">Corrida: {r.rideId}</p>
+                  <p className="text-[11px] font-mono pm-text-muted">Corrida: {r.rideId}</p>
                 </div>
               ))}
             </div>
@@ -398,17 +410,17 @@ export function AdminWorkspace({
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           <form
             onSubmit={handleBroadcastSubmit}
-            className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4"
+            className="pm-card border rounded-2xl p-5 sm:p-6 space-y-4"
           >
             <div className="flex items-center gap-2.5">
-              <div className="w-9 h-9 rounded-xl bg-[#0A0D14] text-white flex items-center justify-center shrink-0">
-                <BellRing className="w-4 h-4 text-blue-400" />
+              <div className="w-9 h-9 rounded-xl bg-[#2563EB] text-white flex items-center justify-center shrink-0">
+                <BellRing className="w-4 h-4" />
               </div>
               <div>
-                <h2 className="font-display text-lg font-bold text-[#0A0D14]">
+                <h2 className="font-display text-lg font-bold">
                   Enviar Notificação Push
                 </h2>
-                <p className="text-xs text-slate-600">
+                <p className="text-xs pm-text-muted">
                   Disparo imediato de alertas para todos os aparelhos ativos.
                 </p>
               </div>
@@ -419,8 +431,8 @@ export function AdminWorkspace({
                 role="status"
                 className={`p-3 rounded-xl text-xs border ${
                   pushResult.ok
-                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                    : 'bg-red-50 border-red-200 text-red-700'
+                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-red-500/10 border-red-500/30 text-red-600 dark:text-red-300'
                 }`}
               >
                 {pushResult.text}
@@ -428,14 +440,14 @@ export function AdminWorkspace({
             )}
 
             <div>
-              <label htmlFor="push-audience" className="block text-xs font-semibold text-slate-700 mb-1">
+              <label htmlFor="push-audience" className="block text-xs font-semibold pm-text-muted mb-1">
                 Público destinatário
               </label>
               <select
                 id="push-audience"
                 value={pushAudience}
                 onChange={(e) => setPushAudience(e.target.value as PushTargetAudience)}
-                className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm font-medium text-[#0A0D14]"
+                className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm font-medium"
               >
                 <option value="all">Todos os usuários inscritos (Passageiros + Motoristas)</option>
                 <option value="passenger">Apenas Passageiros</option>
@@ -445,7 +457,7 @@ export function AdminWorkspace({
             </div>
 
             <div>
-              <label htmlFor="push-title" className="block text-xs font-semibold text-slate-700 mb-1">
+              <label htmlFor="push-title" className="block text-xs font-semibold pm-text-muted mb-1">
                 Título da notificação
               </label>
               <input
@@ -455,12 +467,12 @@ export function AdminWorkspace({
                 value={pushTitle}
                 onChange={(e) => setPushTitle(e.target.value)}
                 placeholder="Ex.: PiraMobi ativo em Pirapemas!"
-                className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-[#2563EB]"
+                className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm focus:outline-none focus:border-[#2563EB]"
               />
             </div>
 
             <div>
-              <label htmlFor="push-body" className="block text-xs font-semibold text-slate-700 mb-1">
+              <label htmlFor="push-body" className="block text-xs font-semibold pm-text-muted mb-1">
                 Mensagem
               </label>
               <textarea
@@ -470,12 +482,12 @@ export function AdminWorkspace({
                 value={pushBody}
                 onChange={(e) => setPushBody(e.target.value)}
                 placeholder="Digite o aviso que aparecerá na tela do celular dos usuários..."
-                className="w-full p-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-[#2563EB]"
+                className="w-full p-3.5 rounded-xl border pm-input text-sm focus:outline-none focus:border-[#2563EB]"
               />
             </div>
 
             <div className="space-y-1.5">
-              <p className="text-[11px] font-semibold text-slate-500">Modelos rápidos:</p>
+              <p className="text-[11px] font-semibold pm-text-muted">Modelos rápidos:</p>
               <div className="flex flex-wrap gap-1.5">
                 {[
                   {
@@ -501,7 +513,7 @@ export function AdminWorkspace({
                       setPushTitle(tpl.title);
                       setPushBody(tpl.body);
                     }}
-                    className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 transition-colors"
+                    className="px-2.5 py-1.5 rounded-lg border pm-subcard text-[11px] font-semibold hover:opacity-90 transition-opacity"
                   >
                     {tpl.label}
                   </button>
@@ -519,11 +531,11 @@ export function AdminWorkspace({
             </button>
           </form>
 
-          <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4">
-            <h2 className="font-display text-lg font-bold text-[#0A0D14]">
+          <section className="pm-card border rounded-2xl p-5 sm:p-6 space-y-4">
+            <h2 className="font-display text-lg font-bold">
               Fluxo automático de alertas no app
             </h2>
-            <p className="text-xs text-slate-600 leading-relaxed">
+            <p className="text-xs pm-text-muted leading-relaxed">
               Além dos comunicados manuais acima, o PiraMobi dispara notificações push automaticamente
               para cada etapa das corridas:
             </p>
@@ -557,13 +569,15 @@ export function AdminWorkspace({
               ].map((item) => (
                 <div
                   key={item.event}
-                  className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-0.5"
+                  className="p-3 rounded-xl pm-subcard border space-y-0.5"
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-[#0A0D14]">{item.event}</span>
-                    <span className="text-[11px] font-semibold text-[#2563EB]">{item.target}</span>
+                    <span className="font-semibold">{item.event}</span>
+                    <span className="text-[11px] font-semibold text-[#2563EB] dark:text-blue-400">
+                      {item.target}
+                    </span>
                   </div>
-                  <p className="text-slate-600">{item.desc}</p>
+                  <p className="pm-text-muted">{item.desc}</p>
                 </div>
               ))}
             </div>
@@ -576,19 +590,19 @@ export function AdminWorkspace({
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           <form
             onSubmit={handleSaveSettings}
-            className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4"
+            className="pm-card border rounded-2xl p-5 sm:p-6 space-y-4"
           >
-            <h2 className="font-display text-lg font-bold text-[#0A0D14]">
+            <h2 className="font-display text-lg font-bold">
               Configuração de tarifas e expiração
             </h2>
             {savedNotice && (
-              <p className="text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-xl p-3">
+              <p className="text-xs text-emerald-700 dark:text-emerald-300 bg-emerald-500/10 border border-emerald-500/30 rounded-xl p-3">
                 {savedNotice}
               </p>
             )}
             <div className="grid grid-cols-2 gap-3.5">
               <div>
-                <label htmlFor="s-base" className="block text-xs font-semibold text-slate-700 mb-1">
+                <label htmlFor="s-base" className="block text-xs font-semibold pm-text-muted mb-1">
                   Tarifa base (R$)
                 </label>
                 <input
@@ -598,11 +612,11 @@ export function AdminWorkspace({
                   min="0"
                   value={baseFare}
                   onChange={(e) => setBaseFare(e.target.value)}
-                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 text-sm font-mono"
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm font-mono"
                 />
               </div>
               <div>
-                <label htmlFor="s-km" className="block text-xs font-semibold text-slate-700 mb-1">
+                <label htmlFor="s-km" className="block text-xs font-semibold pm-text-muted mb-1">
                   Preço por km (R$)
                 </label>
                 <input
@@ -612,11 +626,11 @@ export function AdminWorkspace({
                   min="0"
                   value={pricePerKm}
                   onChange={(e) => setPricePerKm(e.target.value)}
-                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 text-sm font-mono"
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm font-mono"
                 />
               </div>
               <div>
-                <label htmlFor="s-per-min" className="block text-xs font-semibold text-slate-700 mb-1">
+                <label htmlFor="s-per-min" className="block text-xs font-semibold pm-text-muted mb-1">
                   Preço por minuto (R$)
                 </label>
                 <input
@@ -626,11 +640,11 @@ export function AdminWorkspace({
                   min="0"
                   value={pricePerMinute}
                   onChange={(e) => setPricePerMinute(e.target.value)}
-                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 text-sm font-mono"
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm font-mono"
                 />
               </div>
               <div>
-                <label htmlFor="s-extra-pax" className="block text-xs font-semibold text-slate-700 mb-1">
+                <label htmlFor="s-extra-pax" className="block text-xs font-semibold pm-text-muted mb-1">
                   Acréscimo por pessoa extra (%)
                 </label>
                 <input
@@ -641,11 +655,11 @@ export function AdminWorkspace({
                   max="100"
                   value={extraPassengerFeePercent}
                   onChange={(e) => setExtraPassengerFeePercent(e.target.value)}
-                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 text-sm font-mono"
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm font-mono"
                 />
               </div>
               <div>
-                <label htmlFor="s-min" className="block text-xs font-semibold text-slate-700 mb-1">
+                <label htmlFor="s-min" className="block text-xs font-semibold pm-text-muted mb-1">
                   Tarifa mínima (R$)
                 </label>
                 <input
@@ -655,11 +669,11 @@ export function AdminWorkspace({
                   min="0"
                   value={minimumFare}
                   onChange={(e) => setMinimumFare(e.target.value)}
-                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 text-sm font-mono"
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm font-mono"
                 />
               </div>
               <div>
-                <label htmlFor="s-exp" className="block text-xs font-semibold text-slate-700 mb-1">
+                <label htmlFor="s-exp" className="block text-xs font-semibold pm-text-muted mb-1">
                   Expiração (segundos)
                 </label>
                 <input
@@ -669,11 +683,11 @@ export function AdminWorkspace({
                   max="300"
                   value={expirationSec}
                   onChange={(e) => setExpirationSec(e.target.value)}
-                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 text-sm font-mono"
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm font-mono"
                 />
               </div>
               <div>
-                <label htmlFor="s-rad" className="block text-xs font-semibold text-slate-700 mb-1">
+                <label htmlFor="s-rad" className="block text-xs font-semibold pm-text-muted mb-1">
                   Raio de busca (km)
                 </label>
                 <input
@@ -683,15 +697,71 @@ export function AdminWorkspace({
                   max="100"
                   value={searchRadius}
                   onChange={(e) => setSearchRadius(e.target.value)}
-                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 text-sm font-mono"
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm font-mono"
+                />
+              </div>
+              <div>
+                <label htmlFor="s-moto-base" className="block text-xs font-semibold pm-text-muted mb-1">
+                  Tarifa base Moto (R$)
+                </label>
+                <input
+                  id="s-moto-base"
+                  type="number"
+                  step="0.1"
+                  min="0"
+                  value={motoBaseFare}
+                  onChange={(e) => setMotoBaseFare(e.target.value)}
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm font-mono"
+                />
+              </div>
+              <div>
+                <label htmlFor="s-moto-km" className="block text-xs font-semibold pm-text-muted mb-1">
+                  Preço/km Moto (R$)
+                </label>
+                <input
+                  id="s-moto-km"
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  value={motoPricePerKm}
+                  onChange={(e) => setMotoPricePerKm(e.target.value)}
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm font-mono"
+                />
+              </div>
+              <div>
+                <label htmlFor="s-moto-min-time" className="block text-xs font-semibold pm-text-muted mb-1">
+                  Preço/min Moto (R$)
+                </label>
+                <input
+                  id="s-moto-min-time"
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  value={motoPricePerMinute}
+                  onChange={(e) => setMotoPricePerMinute(e.target.value)}
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm font-mono"
+                />
+              </div>
+              <div>
+                <label htmlFor="s-moto-min" className="block text-xs font-semibold pm-text-muted mb-1">
+                  Tarifa mínima Moto (R$)
+                </label>
+                <input
+                  id="s-moto-min"
+                  type="number"
+                  step="0.5"
+                  min="0"
+                  value={motoMinimumFare}
+                  onChange={(e) => setMotoMinimumFare(e.target.value)}
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm font-mono"
                 />
               </div>
             </div>
-            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600 space-y-1">
-              <p className="font-semibold text-[#0A0D14]">Simulação automática com estes valores:</p>
+            <div className="p-3.5 rounded-xl pm-subcard border text-xs pm-text-muted space-y-1">
+              <p className="font-semibold text-[var(--pm-text)]">Simulação automática com estes valores:</p>
               <p className="tabular-nums">
-                Pirapemas → São Luís (1 pessoa):{' '}
-                <strong className="text-[#0A0D14]">
+                Pirapemas → São Luís (Carro · 1 pessoa):{' '}
+                <strong className="text-[var(--pm-text)]">
                   {formatBRL(
                     calculateEstimatedFare(
                       169.5,
@@ -703,12 +773,13 @@ export function AdminWorkspace({
                         minimumFare: Number(minimumFare) || 0,
                       },
                       187,
-                      1
+                      1,
+                      'car'
                     )
                   )}
                 </strong>{' '}
                 · (2 pessoas):{' '}
-                <strong className="text-[#0A0D14]">
+                <strong className="text-[var(--pm-text)]">
                   {formatBRL(
                     calculateEstimatedFare(
                       169.5,
@@ -720,14 +791,15 @@ export function AdminWorkspace({
                         minimumFare: Number(minimumFare) || 0,
                       },
                       187,
-                      2
+                      2,
+                      'car'
                     )
                   )}
                 </strong>
               </p>
               <p className="tabular-nums">
-                Corrida local 2 km (1 pessoa):{' '}
-                <strong className="text-[#0A0D14]">
+                Corrida local 2 km (Carro 1 pessoa):{' '}
+                <strong className="text-[var(--pm-text)]">
                   {formatBRL(
                     calculateEstimatedFare(
                       2,
@@ -739,12 +811,13 @@ export function AdminWorkspace({
                         minimumFare: Number(minimumFare) || 0,
                       },
                       6,
-                      1
+                      1,
+                      'car'
                     )
                   )}
                 </strong>{' '}
-                · (2 pessoas):{' '}
-                <strong className="text-[#0A0D14]">
+                · (Mototáxi 2 km):{' '}
+                <strong className="text-emerald-600 dark:text-emerald-400">
                   {formatBRL(
                     calculateEstimatedFare(
                       2,
@@ -754,9 +827,14 @@ export function AdminWorkspace({
                         pricePerMinute: Number(pricePerMinute) || 0,
                         extraPassengerFeePercent: Number(extraPassengerFeePercent) || 0,
                         minimumFare: Number(minimumFare) || 0,
+                        motoBaseFare: Number(motoBaseFare) || 0,
+                        motoPricePerKm: Number(motoPricePerKm) || 0,
+                        motoPricePerMinute: Number(motoPricePerMinute) || 0,
+                        motoMinimumFare: Number(motoMinimumFare) || 0,
                       },
                       6,
-                      2
+                      1,
+                      'moto'
                     )
                   )}
                 </strong>
@@ -770,26 +848,26 @@ export function AdminWorkspace({
             </button>
           </form>
 
-          <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4">
+          <section className="pm-card border rounded-2xl p-5 sm:p-6 space-y-4">
             <div className="flex items-center gap-2">
-              <Smartphone className="w-5 h-5 text-[#2563EB]" />
-              <h2 className="font-display text-lg font-bold text-[#0A0D14]">
+              <Smartphone className="w-5 h-5 text-[#2563EB] dark:text-blue-400" />
+              <h2 className="font-display text-lg font-bold">
                 Operação e Regras do Aplicativo
               </h2>
             </div>
-            <div className="space-y-3 text-xs text-slate-600 leading-relaxed">
+            <div className="space-y-3 text-xs pm-text-muted leading-relaxed">
               <p>
-                <strong>Área de cobertura:</strong> motoristas cadastrados em Pirapemas - MA com
+                <strong className="text-[var(--pm-text)]">Área de cobertura:</strong> motoristas cadastrados em Pirapemas - MA com
                 atendimento local e corridas intermunicipais para todo o Maranhão.
               </p>
               <p>
-                <strong>Pagamento direto:</strong> todas as corridas da versão Beta são pagas
+                <strong className="text-[var(--pm-text)]">Pagamento direto:</strong> todas as corridas da versão Beta são pagas
                 diretamente ao motorista em Pix ou Dinheiro ao final da viagem.
               </p>
               <p>
-                <strong>Alertas em tempo real:</strong> motoristas online recebem novas chamadas
+                <strong className="text-[var(--pm-text)]">Alertas em tempo real:</strong> motoristas online recebem novas chamadas
                 automaticamente e você pode disparar comunicados gerais pela aba{' '}
-                <strong>Push (Todos)</strong>.
+                <strong className="text-[var(--pm-text)]">Push (Todos)</strong>.
               </p>
             </div>
           </section>

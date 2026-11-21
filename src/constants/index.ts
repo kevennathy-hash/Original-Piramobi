@@ -1,4 +1,4 @@
-import type { GeoPointData, RideStatus, TariffSettings } from '../types';
+import type { GeoPointData, RideStatus, TariffSettings, VehicleCategory } from '../types';
 
 export const BRAND_ASSETS = {
   appIcon: '/src/assets/images/piramobi_app_icon_1795139417942.jpg',
@@ -9,12 +9,21 @@ export const ADMIN_EMAIL = 'topjogosc@gmail.com';
 
 export const DRIVER_OPERATING_CITY = 'Pirapemas - MA';
 
+export const VEHICLE_CATEGORY_LABELS: Record<VehicleCategory, string> = {
+  car: 'Carro',
+  moto: 'Moto (Mototáxi)',
+};
+
 export const DEFAULT_TARIFF_SETTINGS: TariffSettings = {
   baseFare: 6.0,
   pricePerKm: 2.45,
   pricePerMinute: 0.42,
   extraPassengerFeePercent: 15,
   minimumFare: 12.0,
+  motoBaseFare: 4.0,
+  motoPricePerKm: 1.45,
+  motoPricePerMinute: 0.25,
+  motoMinimumFare: 7.0,
   currency: 'BRL',
   searchRadius: 25,
   requestExpirationSeconds: 45,

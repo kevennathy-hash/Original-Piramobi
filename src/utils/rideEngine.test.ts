@@ -12,6 +12,10 @@ import {
   isValidPhoneBR,
   isActiveRideStatus,
   isTerminalRideStatus,
+  doesRideMatchDriverVehicle,
+  sanitizePixKey,
+  isValidPixKey,
+  detectPixKeyLabel,
 } from './rideEngine';
 
 test('calculateHaversineKm computes positive realistic distance between Pirapemas-MA and Itapecuru Mirim-MA', () => {
@@ -98,4 +102,47 @@ test('Brazilian plate and phone validators accept valid formats and reject junk'
 
   assert.equal(isValidPhoneBR('(19) 99876-5432'), true);
   assert.equal(isValidPhoneBR('123'), false);
+});
+
+test('calculateEstimatedFare applies cheaper Moto tariffs and forces 1 passenger capacity', () => {
+  const tariff = {
+    baseFare: 6.0,
+    pricePerKm: 2.45,
+    pricePerMinute: 0.42,
+    extraPassengerFeePercent: 15,
+    minimumFare: 12.0,
+    motoBaseFare: 4.0,
+    motoPricePerKm: 1.45,
+    motoPricePerMinute: 0.25,
+    motoMinimumFare: 7.0,
+  };
+  // Short 1 km urban moto ride hits moto minimum R$ 7.00 (4 + 1.45 + 0.75 = 6.20 -> 7.00)
+  assert.equal(calculateEstimatedFare(1.0, tariff, 3, 1, 'moto'), 7.0);
+  // Moto enforces 1 passenger even if passengerCount > 1 is passed
+  assert.equal(calculateEstimatedFare(1.0, tariff, 3, 3, 'moto'), 7.0);
+  // Longer 10 km moto ride (12 min): 4 + 14.5 + 3 = 21.50 (significantly cheaper than Car R$ 35.54)
+  const motoFare = calculateEstimatedFare(10, tariff, 12, 1, 'moto');
+  const carFare = calculateEstimatedFare(10, tariff, 12, 1, 'car');
+  assert.equal(motoFare, 21.5);
+  assert.ok(motoFare < carFare, `Expected motoFare (${motoFare}) < carFare (${carFare})`);
+});
+
+test('doesRideMatchDriverVehicle filters Car vs Moto rides cleanly with car fallback', () => {
+  assert.equal(doesRideMatchDriverVehicle('car', 'car'), true);
+  assert.equal(doesRideMatchDriverVehicle('moto', 'moto'), true);
+  assert.equal(doesRideMatchDriverVehicle('moto', 'car'), false);
+  assert.equal(doesRideMatchDriverVehicle('car', 'moto'), false);
+  // Legacy rides/vehicles without vehicleType default to car
+  assert.equal(doesRideMatchDriverVehicle(undefined, undefined), true);
+  assert.equal(doesRideMatchDriverVehicle(undefined, 'moto'), false);
+});
+
+test('Pix key helpers sanitize, validate, and classify keys accurately', () => {
+  assert.equal(sanitizePixKey('  carlos@piramobi.app\n '), 'carlos@piramobi.app');
+  assert.equal(isValidPixKey(''), true);
+  assert.equal(isValidPixKey('abc'), false);
+  assert.equal(isValidPixKey('(98) 98744-8821'), true);
+  assert.equal(detectPixKeyLabel('carlos@piramobi.app'), 'E-mail');
+  assert.equal(detectPixKeyLabel('(98) 98744-8821'), 'Telefone');
+  assert.equal(detectPixKeyLabel('123e4567-e89b-12d3-a456-426614174000'), 'Chave aleatória');
 });

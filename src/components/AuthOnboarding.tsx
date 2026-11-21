@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import {
   AlertCircle,
+  Bike,
   Car,
   CheckCircle2,
   Lock,
@@ -16,9 +17,11 @@ import {
   sendPasswordRecovery,
 } from '../services/firestoreService';
 import { isMedianApp } from '../services/medianBridge';
-import type { UserRole, Vehicle } from '../types';
+import type { UserRole, Vehicle, VehicleCategory } from '../types';
 import { isValidBrazilianPlate, isValidPhoneBR, normalizePlate } from '../utils/rideEngine';
+import type { AppTheme } from '../utils/theme';
 import { LegalDocumentPage, type LegalDocType } from './LegalDocumentModal';
+import { ThemeToggleButton } from './ThemeToggleButton';
 
 interface AuthOnboardingProps {
   onEnterSandbox: (role: UserRole) => void;
@@ -31,12 +34,16 @@ interface AuthOnboardingProps {
     vehicle?: Omit<Vehicle, 'id' | 'driverId'>;
   }) => Promise<void>;
   firebaseConnected: boolean;
+  theme: AppTheme;
+  onToggleTheme: () => void;
 }
 
 type AuthTab = 'login' | 'register' | 'recovery';
 
 export function AuthOnboarding({
   onCompleteEmailRegistration,
+  theme,
+  onToggleTheme,
 }: AuthOnboardingProps) {
   const [selectedRole, setSelectedRole] = useState<'passenger' | 'driver'>('passenger');
   const [authTab, setAuthTab] = useState<AuthTab>('login');
@@ -61,6 +68,7 @@ export function AuthOnboarding({
   const [password, setPassword] = useState('');
 
   // Driver vehicle fields (CNH not required in Beta)
+  const [vehicleType, setVehicleType] = useState<VehicleCategory>('car');
   const [brand, setBrand] = useState('');
   const [model, setModel] = useState('');
   const [color, setColor] = useState('');
@@ -169,6 +177,7 @@ export function AuthOnboarding({
         vehicle:
           selectedRole === 'driver'
             ? {
+                vehicleType,
                 brand: brand.trim(),
                 model: model.trim(),
                 color: color.trim(),
@@ -191,9 +200,13 @@ export function AuthOnboarding({
   };
 
   return (
-    <div className="min-h-[100dvh] bg-[#0A0D14] flex flex-col justify-between safe-pt">
+    <div className="min-h-[100dvh] bg-[#0B111C] flex flex-col justify-between safe-pt">
       {/* Native App Dark Brand Header */}
-      <div className="px-6 pt-8 pb-6 text-center text-white space-y-2.5">
+      <div className="relative px-6 pt-7 pb-6 text-center text-white space-y-2.5">
+        <div className="absolute top-4 right-4">
+          <ThemeToggleButton theme={theme} onToggle={onToggleTheme} />
+        </div>
+
         <div className="w-16 h-16 mx-auto rounded-2xl overflow-hidden border border-white/15 shadow-lg">
           <img
             src={BRAND_ASSETS.appIcon}
@@ -213,10 +226,10 @@ export function AuthOnboarding({
       </div>
 
       {/* Native Bottom-Sheet Style Auth Container */}
-      <main className="flex-1 bg-[#F8FAFC] rounded-t-[28px] px-5 pt-6 pb-8 safe-pb flex flex-col items-center">
+      <main className="flex-1 pm-canvas border-t pm-divider rounded-t-[28px] px-5 pt-6 pb-8 safe-pb flex flex-col items-center">
         <div className="w-full max-w-md space-y-5">
           {/* Segmented Tabs: Entrar / Criar conta */}
-          <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-200/80 rounded-2xl">
+          <div className="grid grid-cols-2 gap-1.5 p-1 pm-muted-well border rounded-2xl">
             <button
               type="button"
               onClick={() => {
@@ -225,8 +238,8 @@ export function AuthOnboarding({
               }}
               className={`min-h-[44px] rounded-xl text-sm font-semibold transition-all active:scale-[0.98] ${
                 authTab === 'login'
-                  ? 'bg-white text-[#0A0D14] shadow-xs'
-                  : 'text-slate-600'
+                  ? 'pm-subcard shadow-xs'
+                  : 'pm-text-muted hover:opacity-90'
               }`}
             >
               Entrar
@@ -239,8 +252,8 @@ export function AuthOnboarding({
               }}
               className={`min-h-[44px] rounded-xl text-sm font-semibold transition-all active:scale-[0.98] ${
                 authTab === 'register'
-                  ? 'bg-white text-[#0A0D14] shadow-xs'
-                  : 'text-slate-600'
+                  ? 'pm-subcard shadow-xs'
+                  : 'pm-text-muted hover:opacity-90'
               }`}
             >
               Criar conta
@@ -251,7 +264,7 @@ export function AuthOnboarding({
           {errorMsg && (
             <div
               role="alert"
-              className="p-3.5 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-700 flex items-start gap-2 break-words"
+              className="p-3.5 rounded-2xl bg-red-500/10 border border-red-500/30 text-xs text-red-600 dark:text-red-300 flex items-start gap-2 break-words"
             >
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
               <span>{errorMsg}</span>
@@ -260,7 +273,7 @@ export function AuthOnboarding({
           {successMsg && (
             <div
               role="status"
-              className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 flex items-start gap-2"
+              className="p-3.5 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-700 dark:text-emerald-300 flex items-start gap-2"
             >
               <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
               <span>{successMsg}</span>
@@ -270,7 +283,7 @@ export function AuthOnboarding({
           {/* Profile Selector on Registration */}
           {authTab === 'register' && (
             <div className="space-y-1.5">
-              <p className="text-xs font-semibold text-slate-700">Como você vai usar o app?</p>
+              <p className="text-xs font-semibold pm-text-muted">Como você vai usar o app?</p>
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
@@ -278,7 +291,7 @@ export function AuthOnboarding({
                   className={`min-h-[48px] rounded-2xl border text-sm font-semibold flex items-center justify-center gap-2 transition-all active:scale-[0.98] ${
                     selectedRole === 'passenger'
                       ? 'bg-[#2563EB] border-[#2563EB] text-white'
-                      : 'bg-white border-slate-200 text-slate-700'
+                      : 'pm-card hover:opacity-95'
                   }`}
                 >
                   <User className="w-4 h-4" />
@@ -289,8 +302,8 @@ export function AuthOnboarding({
                   onClick={() => setSelectedRole('driver')}
                   className={`min-h-[48px] rounded-2xl border text-sm font-semibold flex items-center justify-center gap-2 transition-all active:scale-[0.98] ${
                     selectedRole === 'driver'
-                      ? 'bg-[#0A0D14] border-[#0A0D14] text-white'
-                      : 'bg-white border-slate-200 text-slate-700'
+                      ? 'bg-[#0F172A] dark:bg-[#2563EB] border-[#2563EB] text-white'
+                      : 'pm-card hover:opacity-95'
                   }`}
                 >
                   <Car className="w-4 h-4" />
@@ -305,35 +318,35 @@ export function AuthOnboarding({
             {authTab === 'register' && (
               <>
                 <div>
-                  <label htmlFor="auth-name" className="block text-xs font-semibold text-slate-700 mb-1">
+                  <label htmlFor="auth-name" className="block text-xs font-semibold pm-text-muted mb-1">
                     Nome completo
                   </label>
                   <div className="relative">
-                    <User className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                    <User className="w-4 h-4 pm-text-muted absolute left-3.5 top-1/2 -translate-y-1/2" />
                     <input
                       id="auth-name"
                       type="text"
                       value={name}
                       onChange={(e) => setName(e.target.value)}
                       placeholder="Seu nome completo"
-                      className="w-full min-h-[48px] pl-10 pr-3.5 rounded-2xl border border-slate-300 bg-white text-sm focus:outline-none focus:border-[#2563EB]"
+                      className="w-full min-h-[48px] pl-10 pr-3.5 rounded-2xl border pm-input text-sm focus:outline-none focus:border-[#2563EB]"
                     />
                   </div>
                 </div>
 
                 <div>
-                  <label htmlFor="auth-phone" className="block text-xs font-semibold text-slate-700 mb-1">
+                  <label htmlFor="auth-phone" className="block text-xs font-semibold pm-text-muted mb-1">
                     Telefone (WhatsApp com DDD)
                   </label>
                   <div className="relative">
-                    <Phone className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                    <Phone className="w-4 h-4 pm-text-muted absolute left-3.5 top-1/2 -translate-y-1/2" />
                     <input
                       id="auth-phone"
                       type="tel"
                       value={phone}
                       onChange={(e) => setPhone(e.target.value)}
                       placeholder="(98) 98888-8888"
-                      className="w-full min-h-[48px] pl-10 pr-3.5 rounded-2xl border border-slate-300 bg-white text-sm focus:outline-none focus:border-[#2563EB]"
+                      className="w-full min-h-[48px] pl-10 pr-3.5 rounded-2xl border pm-input text-sm focus:outline-none focus:border-[#2563EB]"
                     />
                   </div>
                 </div>
@@ -341,18 +354,18 @@ export function AuthOnboarding({
             )}
 
             <div>
-              <label htmlFor="auth-email" className="block text-xs font-semibold text-slate-700 mb-1">
+              <label htmlFor="auth-email" className="block text-xs font-semibold pm-text-muted mb-1">
                 E-mail
               </label>
               <div className="relative">
-                <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <Mail className="w-4 h-4 pm-text-muted absolute left-3.5 top-1/2 -translate-y-1/2" />
                 <input
                   id="auth-email"
                   type="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="seuemail@exemplo.com"
-                  className="w-full min-h-[48px] pl-10 pr-3.5 rounded-2xl border border-slate-300 bg-white text-sm focus:outline-none focus:border-[#2563EB]"
+                  className="w-full min-h-[48px] pl-10 pr-3.5 rounded-2xl border pm-input text-sm focus:outline-none focus:border-[#2563EB]"
                 />
               </div>
             </div>
@@ -360,7 +373,7 @@ export function AuthOnboarding({
             {authTab !== 'recovery' && (
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label htmlFor="auth-password" className="block text-xs font-semibold text-slate-700">
+                  <label htmlFor="auth-password" className="block text-xs font-semibold pm-text-muted">
                     Senha
                   </label>
                   {authTab === 'login' && (
@@ -370,21 +383,21 @@ export function AuthOnboarding({
                         setAuthTab('recovery');
                         clearFeedback();
                       }}
-                      className="text-xs font-semibold text-[#2563EB]"
+                      className="text-xs font-semibold text-[#2563EB] dark:text-blue-400"
                     >
                       Esqueci a senha
                     </button>
                   )}
                 </div>
                 <div className="relative">
-                  <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <Lock className="w-4 h-4 pm-text-muted absolute left-3.5 top-1/2 -translate-y-1/2" />
                   <input
                     id="auth-password"
                     type="password"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder="Mínimo 6 caracteres"
-                    className="w-full min-h-[48px] pl-10 pr-3.5 rounded-2xl border border-slate-300 bg-white text-sm focus:outline-none focus:border-[#2563EB]"
+                    className="w-full min-h-[48px] pl-10 pr-3.5 rounded-2xl border pm-input text-sm focus:outline-none focus:border-[#2563EB]"
                   />
                 </div>
               </div>
@@ -392,24 +405,50 @@ export function AuthOnboarding({
 
             {/* Driver Vehicle Section (CNH NOT required in Beta) */}
             {authTab === 'register' && selectedRole === 'driver' && (
-              <div className="p-4 rounded-2xl bg-white border border-slate-200 space-y-3">
-                <p className="text-xs font-bold text-[#0A0D14]">Dados do veículo</p>
+              <div className="p-4 rounded-2xl pm-card border space-y-3">
+                <p className="text-xs font-bold">Categoria e dados do veículo</p>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setVehicleType('car')}
+                    className={`min-h-[42px] rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
+                      vehicleType === 'car'
+                        ? 'border-[#2563EB] bg-[#2563EB]/15 text-[#2563EB] dark:text-blue-300'
+                        : 'pm-subcard pm-text-muted'
+                    }`}
+                  >
+                    <Car className="w-4 h-4" />
+                    Carro
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setVehicleType('moto')}
+                    className={`min-h-[42px] rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
+                      vehicleType === 'moto'
+                        ? 'border-[#2563EB] bg-[#2563EB]/15 text-[#2563EB] dark:text-blue-300'
+                        : 'pm-subcard pm-text-muted'
+                    }`}
+                  >
+                    <Bike className="w-4 h-4" />
+                    Moto (Mototáxi)
+                  </button>
+                </div>
                 <div className="grid grid-cols-2 gap-2.5">
                   <input
                     type="text"
                     aria-label="Marca do veículo"
                     value={brand}
                     onChange={(e) => setBrand(e.target.value)}
-                    placeholder="Marca (ex: Fiat)"
-                    className="min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm focus:outline-none focus:border-[#2563EB]"
+                    placeholder={vehicleType === 'moto' ? 'Marca (ex: Honda)' : 'Marca (ex: Fiat)'}
+                    className="min-h-[44px] px-3 rounded-xl border pm-input text-sm focus:outline-none focus:border-[#2563EB]"
                   />
                   <input
                     type="text"
                     aria-label="Modelo do veículo"
                     value={model}
                     onChange={(e) => setModel(e.target.value)}
-                    placeholder="Modelo (ex: Argo)"
-                    className="min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm focus:outline-none focus:border-[#2563EB]"
+                    placeholder={vehicleType === 'moto' ? 'Modelo (ex: CG 160)' : 'Modelo (ex: Argo)'}
+                    className="min-h-[44px] px-3 rounded-xl border pm-input text-sm focus:outline-none focus:border-[#2563EB]"
                   />
                   <input
                     type="text"
@@ -417,7 +456,7 @@ export function AuthOnboarding({
                     value={color}
                     onChange={(e) => setColor(e.target.value)}
                     placeholder="Cor (ex: Prata)"
-                    className="min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm focus:outline-none focus:border-[#2563EB]"
+                    className="min-h-[44px] px-3 rounded-xl border pm-input text-sm focus:outline-none focus:border-[#2563EB]"
                   />
                   <input
                     type="text"
@@ -425,7 +464,7 @@ export function AuthOnboarding({
                     value={plate}
                     onChange={(e) => setPlate(e.target.value.toUpperCase())}
                     placeholder="Placa (ABC1D23)"
-                    className="min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm font-mono uppercase focus:outline-none focus:border-[#2563EB]"
+                    className="min-h-[44px] px-3 rounded-xl border pm-input text-sm font-mono uppercase focus:outline-none focus:border-[#2563EB]"
                   />
                 </div>
                 <input
@@ -436,9 +475,9 @@ export function AuthOnboarding({
                   value={year}
                   onChange={(e) => setYear(e.target.value)}
                   placeholder="Ano"
-                  className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm font-mono focus:outline-none focus:border-[#2563EB]"
+                  className="w-full min-h-[44px] px-3 rounded-xl border pm-input text-sm font-mono focus:outline-none focus:border-[#2563EB]"
                 />
-                <p className="text-[11px] text-slate-600 leading-relaxed">
+                <p className="text-[11px] pm-text-muted leading-relaxed">
                   {BETA_COMPLIANCE_NOTICE}
                 </p>
               </div>
@@ -446,7 +485,7 @@ export function AuthOnboarding({
 
             {/* Mandatory Privacy Policy & Terms Checkbox on Registration */}
             {authTab === 'register' && (
-              <label className="flex items-start gap-2.5 p-3 rounded-2xl bg-white border border-slate-200 cursor-pointer">
+              <label className="flex items-start gap-2.5 p-3 rounded-2xl pm-card border cursor-pointer">
                 <input
                   id="auth-accept-legal"
                   type="checkbox"
@@ -455,9 +494,9 @@ export function AuthOnboarding({
                     setAcceptedLegal(e.target.checked);
                     if (e.target.checked) clearFeedback();
                   }}
-                  className="mt-0.5 w-4 h-4 rounded border-slate-300 text-[#2563EB] focus:ring-[#2563EB] shrink-0"
+                  className="mt-0.5 w-4 h-4 rounded border-[var(--pm-border-strong)] text-[#2563EB] focus:ring-[#2563EB] shrink-0"
                 />
-                <span className="text-xs text-slate-700 leading-relaxed">
+                <span className="text-xs pm-text-muted leading-relaxed">
                   Li e concordo com os{' '}
                   <button
                     type="button"
@@ -465,7 +504,7 @@ export function AuthOnboarding({
                       e.preventDefault();
                       setOpenLegalDoc('terms');
                     }}
-                    className="font-semibold text-[#2563EB] underline"
+                    className="font-semibold text-[#2563EB] dark:text-blue-400 underline"
                   >
                     Termos de Uso
                   </button>{' '}
@@ -476,7 +515,7 @@ export function AuthOnboarding({
                       e.preventDefault();
                       setOpenLegalDoc('privacy');
                     }}
-                    className="font-semibold text-[#2563EB] underline"
+                    className="font-semibold text-[#2563EB] dark:text-blue-400 underline"
                   >
                     Política de Privacidade
                   </button>{' '}
@@ -508,7 +547,7 @@ export function AuthOnboarding({
                   setAuthTab('login');
                   clearFeedback();
                 }}
-                className="w-full min-h-[42px] text-xs font-semibold text-slate-600"
+                className="w-full min-h-[42px] text-xs font-semibold pm-text-muted"
               >
                 Voltar para Entrar
               </button>
@@ -518,17 +557,17 @@ export function AuthOnboarding({
           {/* Secondary Google Login (hidden if recovery) */}
           {authTab !== 'recovery' && !isStandaloneOrWebView && (
             <>
-              <div className="flex items-center gap-3 text-xs text-slate-400">
-                <div className="h-px flex-1 bg-slate-200" />
+              <div className="flex items-center gap-3 text-xs pm-text-muted">
+                <div className="h-px flex-1 bg-[var(--pm-border)]" />
                 <span>ou</span>
-                <div className="h-px flex-1 bg-slate-200" />
+                <div className="h-px flex-1 bg-[var(--pm-border)]" />
               </div>
 
               <button
                 type="button"
                 onClick={handleGoogleSignIn}
                 disabled={loading}
-                className="w-full min-h-[48px] px-4 rounded-2xl bg-white border border-slate-300 text-[#0A0D14] text-sm font-semibold hover:bg-slate-50 disabled:opacity-60 active:scale-[0.98] transition-all flex items-center justify-center gap-2"
+                className="w-full min-h-[48px] px-4 rounded-2xl pm-card border text-sm font-semibold hover:opacity-90 disabled:opacity-60 active:scale-[0.98] transition-all flex items-center justify-center gap-2"
               >
                 <span>Continuar com Google</span>
               </button>
@@ -536,11 +575,11 @@ export function AuthOnboarding({
           )}
 
           {/* Clean Legal Footer Links */}
-          <div className="pt-3 flex items-center justify-center gap-4 text-xs text-slate-500">
+          <div className="pt-3 flex items-center justify-center gap-4 text-xs pm-text-muted">
             <button
               type="button"
               onClick={() => setOpenLegalDoc('terms')}
-              className="hover:text-[#0A0D14] underline underline-offset-2"
+              className="hover:opacity-80 underline underline-offset-2"
             >
               Termos de Uso
             </button>
@@ -548,7 +587,7 @@ export function AuthOnboarding({
             <button
               type="button"
               onClick={() => setOpenLegalDoc('privacy')}
-              className="hover:text-[#0A0D14] underline underline-offset-2"
+              className="hover:opacity-80 underline underline-offset-2"
             >
               Política de Privacidade
             </button>

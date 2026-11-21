@@ -1,9 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Bell,
+  Bike,
   Car,
+  Check,
   CheckCircle2,
   Clock,
+  Copy,
   CreditCard,
   ExternalLink,
   HelpCircle,
@@ -20,12 +23,16 @@ import {
 import { LegalDocumentPage, type LegalDocType } from '../../components/LegalDocumentModal';
 import { OpenStreetMapView } from '../../components/OpenStreetMapView';
 import { PushNotificationPanel } from '../../components/PushNotificationPanel';
+import { RideChatPanel } from '../../components/RideChatPanel';
+import { ThemeToggleButton } from '../../components/ThemeToggleButton';
+import type { AppTheme } from '../../utils/theme';
 import {
   MARANHAO_DESTINATIONS,
   PASSENGER_CANCEL_REASONS,
   PIRAPEMAS_ORIGIN_POINTS,
   RIDE_STATUS_DESCRIPTIONS,
   RIDE_STATUS_LABELS,
+  VEHICLE_CATEGORY_LABELS,
 } from '../../constants';
 import { useGeolocation } from '../../hooks/useGeolocation';
 import { useRoadRoute } from '../../hooks/useRoadRoute';
@@ -44,18 +51,25 @@ import type {
   PaymentMethod,
   PushTokenRecord,
   Ride,
+  RideChatMessage,
   TariffSettings,
   UserProfile,
+  VehicleCategory,
 } from '../../types';
 import {
   isPickupApproachPhase,
   isWithinSameCity,
 } from '../../utils/mapFraming';
 import {
+  formatRemainingHistoryTtlBR,
+  formatRemainingNotificationTtlBR,
+} from '../../utils/rideHistoryRetention';
+import {
   buildGoogleMapsDirectionsUrl,
   buildWazeNavigationUrl,
   calculateEstimatedFare,
   calculateHaversineKm,
+  detectPixKeyLabel,
   estimateDurationMinutesFromKm,
   formatBRL,
   formatDateTimeBR,
@@ -76,6 +90,7 @@ interface PassengerWorkspaceProps {
     destination: GeoPointData;
     distanceKm: number;
     passengerCount?: number;
+    vehicleType?: VehicleCategory;
     estimatedPrice: number;
     paymentMethod: PaymentMethod;
   }) => Promise<void>;
@@ -91,6 +106,10 @@ interface PassengerWorkspaceProps {
   onRegisterPushToken: () => Promise<void>;
   onRegisterExpoToken: (expoToken: string) => Promise<void>;
   onSendTestPush: () => Promise<{ ok: boolean; message: string }>;
+  chatMessages?: RideChatMessage[];
+  onSendChatMessage?: (ride: Ride, text: string) => Promise<void>;
+  theme?: AppTheme;
+  onToggleTheme?: () => void;
 }
 
 export function PassengerWorkspace({
@@ -108,6 +127,10 @@ export function PassengerWorkspace({
   onRegisterPushToken,
   onRegisterExpoToken,
   onSendTestPush,
+  chatMessages = [],
+  onSendChatMessage,
+  theme,
+  onToggleTheme,
 }: PassengerWorkspaceProps) {
   const [tab, setTab] = useState<PassengerTab>('home');
   const [openLegalDoc, setOpenLegalDoc] = useState<LegalDocType | null>(null);
@@ -129,8 +152,43 @@ export function PassengerWorkspace({
   const [destNeighborhood, setDestNeighborhood] = useState('');
   const [destCoords, setDestCoords] = useState<{ lat: number; lng: number } | null>(null);
   const [geocodingDest, setGeocodingDest] = useState(false);
+  const [vehicleType, setVehicleType] = useState<VehicleCategory>('car');
   const [passengerCount, setPassengerCount] = useState(1);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('pix');
+  const [copiedPixRideId, setCopiedPixRideId] = useState<string | null>(null);
+
+  const handleSelectVehicleCategory = (nextCategory: VehicleCategory) => {
+    setVehicleType(nextCategory);
+    if (nextCategory === 'moto') {
+      setPassengerCount(1);
+    }
+  };
+
+  const handleCopyDriverPixKey = async (rideId: string, pixKey: string) => {
+    const value = pixKey.trim();
+    if (!value) return;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(value);
+      } else {
+        const el = document.createElement('textarea');
+        el.value = value;
+        el.setAttribute('readonly', '');
+        el.style.position = 'fixed';
+        el.style.opacity = '0';
+        document.body.appendChild(el);
+        el.select();
+        document.execCommand('copy');
+        document.body.removeChild(el);
+      }
+      setCopiedPixRideId(rideId);
+      window.setTimeout(() => {
+        setCopiedPixRideId((prev) => (prev === rideId ? null : prev));
+      }, 3000);
+    } catch {
+      setCopiedPixRideId(rideId);
+    }
+  };
 
   const originAddress = useMemo(
     () =>
@@ -301,15 +359,29 @@ export function PassengerWorkspace({
     return roadRoute?.durationMinutes ?? estimateDurationMinutesFromKm(estimatedDistanceKm);
   }, [roadRoute, estimatedDistanceKm]);
 
-  const estimatedPrice = useMemo(() => {
+  const carEstimatedPrice = useMemo(() => {
     if (estimatedDistanceKm === null) return null;
     return calculateEstimatedFare(
       estimatedDistanceKm,
       settings,
       estimatedDurationMinutes,
-      passengerCount
+      passengerCount,
+      'car'
     );
   }, [estimatedDistanceKm, estimatedDurationMinutes, passengerCount, settings]);
+
+  const motoEstimatedPrice = useMemo(() => {
+    if (estimatedDistanceKm === null) return null;
+    return calculateEstimatedFare(
+      estimatedDistanceKm,
+      settings,
+      estimatedDurationMinutes,
+      1,
+      'moto'
+    );
+  }, [estimatedDistanceKm, estimatedDurationMinutes, settings]);
+
+  const estimatedPrice = vehicleType === 'moto' ? motoEstimatedPrice : carEstimatedPrice;
 
   const handleUseCurrentGpsAsOrigin = async () => {
     setFormError(null);
@@ -345,7 +417,8 @@ export function PassengerWorkspace({
         origin: { address: originAddress.trim(), ...originCoords },
         destination: { address: destAddress.trim(), ...destCoords },
         distanceKm: estimatedDistanceKm,
-        passengerCount,
+        passengerCount: vehicleType === 'moto' ? 1 : passengerCount,
+        vehicleType,
         estimatedPrice,
         paymentMethod,
       });
@@ -391,7 +464,7 @@ export function PassengerWorkspace({
   return (
     <div className="pb-24 lg:pb-10">
       {/* Desktop Sub-Nav Tabs */}
-      <div className="hidden lg:flex items-center gap-2 mb-6 border-b border-slate-200 pb-3">
+      <div className="hidden lg:flex items-center gap-2 mb-6 border-b pm-divider pb-3">
         {[
           { id: 'home' as const, label: 'Início', icon: Home },
           { id: 'history' as const, label: `Histórico (${rides.length})`, icon: History },
@@ -411,8 +484,8 @@ export function PassengerWorkspace({
               onClick={() => setTab(item.id)}
               className={`min-h-[40px] px-4 rounded-xl text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap ${
                 active
-                  ? 'bg-[#0A0D14] text-white'
-                  : 'text-slate-600 hover:text-[#0A0D14] hover:bg-slate-100'
+                  ? 'bg-[#2563EB] text-white shadow-xs'
+                  : 'pm-text-muted hover:opacity-90 pm-card border border-transparent hover:border-[var(--pm-border)]'
               }`}
             >
               <Icon className="w-4 h-4" />
@@ -445,6 +518,9 @@ export function PassengerWorkspace({
               }
               driverLocation={activeRide?.driverLocation || null}
               assignedDriverId={activeRide?.driverId || null}
+              assignedVehicleType={
+                activeRide?.vehicleInfo?.vehicleType || activeRide?.vehicleType || 'car'
+              }
               onlineDrivers={onlineDrivers}
               rideStatus={activeRide?.status || null}
               routeGeometry={roadRoute?.coordinates || null}
@@ -455,33 +531,100 @@ export function PassengerWorkspace({
             />
 
             {geo.error && (
-              <p className="text-xs text-slate-600 px-1">{geo.error}</p>
+              <p className="text-xs pm-text-muted px-1">{geo.error}</p>
             )}
 
-            {/* Last Ride Summary when no active ride */}
+            {/* Last Ride Summary & Direct Pix Payment Card when ride finishes */}
             {!activeRide && lastCompletedRide && (
-              <div className="bg-white border border-slate-200 rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                <div className="space-y-1">
-                  <p className="text-xs font-semibold text-slate-500">Última corrida concluída</p>
-                  <p className="text-sm font-semibold text-[#0A0D14]">
-                    {lastCompletedRide.destination.address}
-                  </p>
-                  <p className="text-xs text-slate-500">
-                    {formatDateTimeBR(lastCompletedRide.completedAt || lastCompletedRide.createdAt)} ·{' '}
-                    {lastCompletedRide.paymentMethod === 'pix' ? 'Pix' : 'Dinheiro'} ·{' '}
-                    <span className="font-mono tabular-nums text-[#0A0D14] font-semibold">
-                      {formatBRL(lastCompletedRide.finalPrice ?? lastCompletedRide.estimatedPrice)}
-                    </span>
-                  </p>
+              <div
+                data-testid="passenger-completed-summary"
+                className="pm-card border rounded-2xl p-5 space-y-4"
+              >
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-bold text-emerald-600 dark:text-emerald-400">
+                        Corrida finalizada
+                      </span>
+                      <span className="text-[11px] px-2 py-0.5 rounded-md pm-subcard border font-semibold">
+                        {VEHICLE_CATEGORY_LABELS[lastCompletedRide.vehicleType || 'car']}
+                      </span>
+                    </div>
+                    <p className="text-sm font-semibold">
+                      {lastCompletedRide.destination.address}
+                    </p>
+                    <p className="text-xs pm-text-muted">
+                      {formatDateTimeBR(lastCompletedRide.completedAt || lastCompletedRide.createdAt)} ·{' '}
+                      {lastCompletedRide.paymentMethod === 'pix' ? 'Pix direto ao motorista' : 'Dinheiro'} ·{' '}
+                      <span className="font-mono tabular-nums text-[var(--pm-text)] font-semibold">
+                        {formatBRL(lastCompletedRide.finalPrice ?? lastCompletedRide.estimatedPrice)}
+                      </span>
+                    </p>
+                  </div>
+                  {!lastCompletedRide.rated && lastCompletedRide.driverId && (
+                    <button
+                      type="button"
+                      onClick={() => setRatingRide(lastCompletedRide)}
+                      className="min-h-[44px] px-4 rounded-xl bg-[#2563EB] text-white text-xs font-semibold hover:bg-[#1D4ED8] transition-colors whitespace-nowrap"
+                    >
+                      Avaliar motorista
+                    </button>
+                  )}
                 </div>
-                {!lastCompletedRide.rated && lastCompletedRide.driverId && (
-                  <button
-                    type="button"
-                    onClick={() => setRatingRide(lastCompletedRide)}
-                    className="min-h-[44px] px-4 rounded-xl bg-[#2563EB] text-white text-xs font-semibold hover:bg-[#1D4ED8] transition-colors whitespace-nowrap"
+
+                {lastCompletedRide.paymentMethod === 'pix' && (
+                  <div
+                    data-testid="completion-pix-box"
+                    className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/30 space-y-2.5"
                   >
-                    Avaliar motorista
-                  </button>
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-bold text-emerald-700 dark:text-emerald-300">
+                        Chave Pix do motorista ({lastCompletedRide.driverName || 'Motorista'})
+                      </p>
+                      {lastCompletedRide.driverPixKey && (
+                        <span className="text-[11px] font-medium pm-text-muted shrink-0 whitespace-nowrap">
+                          {detectPixKeyLabel(lastCompletedRide.driverPixKey)}
+                        </span>
+                      )}
+                    </div>
+                    {lastCompletedRide.driverPixKey ? (
+                      <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+                        <code
+                          data-testid="driver-pix-key-value"
+                          className="flex-1 px-3 py-2.5 rounded-xl pm-card border font-mono text-xs font-semibold select-all break-all"
+                        >
+                          {lastCompletedRide.driverPixKey}
+                        </code>
+                        <button
+                          type="button"
+                          data-testid="copy-driver-pix-btn"
+                          onClick={() =>
+                            handleCopyDriverPixKey(
+                              lastCompletedRide.id,
+                              lastCompletedRide.driverPixKey!
+                            )
+                          }
+                          className="min-h-[42px] px-4 rounded-xl bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap"
+                        >
+                          {copiedPixRideId === lastCompletedRide.id ? (
+                            <>
+                              <Check className="w-4 h-4" />
+                              Chave Pix copiada!
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-4 h-4" />
+                              Copiar chave Pix
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    ) : (
+                      <p className="text-xs pm-text-muted">
+                        Este motorista ainda não cadastrou uma chave Pix no perfil. Combine o pagamento diretamente no desembarque.
+                      </p>
+                    )}
+                  </div>
                 )}
               </div>
             )}
@@ -492,21 +635,21 @@ export function PassengerWorkspace({
             {activeRide ? (
               <section
                 aria-label="Acompanhamento da corrida ativa"
-                className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-5"
+                className="pm-card border rounded-2xl p-5 sm:p-6 space-y-5"
               >
                 <div className="flex items-start justify-between gap-3">
                   <div>
-                    <p className="text-xs font-semibold text-[#2563EB]">
+                    <p className="text-xs font-semibold text-[#2563EB] dark:text-blue-400">
                       Corrida #{activeRide.id.slice(-6)}
                     </p>
-                    <h2 className="font-display text-xl font-bold text-[#0A0D14] mt-0.5">
+                    <h2 className="font-display text-xl font-bold mt-0.5">
                       {RIDE_STATUS_LABELS[activeRide.status]}
                     </h2>
-                    <p className="text-sm text-slate-600 mt-1">
+                    <p className="text-sm pm-text-muted mt-1">
                       {RIDE_STATUS_DESCRIPTIONS[activeRide.status]}
                     </p>
                   </div>
-                  <span className="font-mono text-base font-bold text-[#0A0D14] tabular-nums whitespace-nowrap">
+                  <span className="font-mono text-base font-bold tabular-nums whitespace-nowrap">
                     {formatBRL(activeRide.finalPrice ?? activeRide.estimatedPrice)}
                   </span>
                 </div>
@@ -535,10 +678,10 @@ export function PassengerWorkspace({
                       <div key={step.key} className="space-y-1">
                         <div
                           className={`h-1.5 rounded-full transition-colors ${
-                            reached ? 'bg-[#2563EB]' : 'bg-slate-200'
+                            reached ? 'bg-[#2563EB]' : 'pm-muted-well'
                           }`}
                         />
-                        <p className="text-[11px] font-medium text-slate-600">{step.label}</p>
+                        <p className="text-[11px] font-medium pm-text-muted">{step.label}</p>
                       </div>
                     );
                   })}
@@ -546,18 +689,18 @@ export function PassengerWorkspace({
 
                 {/* Driver & Vehicle Info */}
                 {activeRide.driverId ? (
-                  <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                  <div className="p-4 rounded-xl pm-subcard border space-y-3">
                     <div className="flex items-center justify-between gap-3">
                       <div className="flex items-center gap-3">
-                        <div className="w-11 h-11 rounded-full bg-[#0A0D14] text-white flex items-center justify-center font-display font-bold text-sm">
+                        <div className="w-11 h-11 rounded-full bg-[#2563EB] text-white flex items-center justify-center font-display font-bold text-sm">
                           {(activeRide.driverName || 'M').slice(0, 2).toUpperCase()}
                         </div>
                         <div>
-                          <p className="text-sm font-bold text-[#0A0D14]">
+                          <p className="text-sm font-bold">
                             {activeRide.driverName}
                           </p>
                           {activeRide.vehicleInfo && (
-                            <p className="text-xs text-slate-600">
+                            <p className="text-xs pm-text-muted">
                               {activeRide.vehicleInfo.brand} {activeRide.vehicleInfo.model} ·{' '}
                               {activeRide.vehicleInfo.color}
                             </p>
@@ -565,30 +708,30 @@ export function PassengerWorkspace({
                         </div>
                       </div>
                       {activeRide.vehicleInfo && (
-                        <span className="font-mono text-xs font-bold px-2.5 py-1 rounded-lg bg-white border border-slate-300 text-[#0A0D14]">
+                        <span className="font-mono text-xs font-bold px-2.5 py-1 rounded-lg pm-card border">
                           {activeRide.vehicleInfo.plate}
                         </span>
                       )}
                     </div>
 
                     {activeRide.driverPhone && (
-                      <div className="flex items-center justify-between pt-2 border-t border-slate-200 text-xs text-slate-700">
+                      <div className="flex items-center justify-between pt-2 border-t pm-divider text-xs pm-text-muted">
                         <span className="flex items-center gap-1.5">
-                          <Phone className="w-3.5 h-3.5 text-[#2563EB]" />
+                          <Phone className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400" />
                           {activeRide.driverPhone}
                         </span>
-                        <span className="text-slate-500">
+                        <span>
                           Pagamento: {activeRide.paymentMethod === 'pix' ? 'Pix ao motorista' : 'Dinheiro'}
                         </span>
                       </div>
                     )}
                   </div>
                 ) : (
-                  <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600 flex items-center gap-3">
-                    <Clock className="w-4 h-4 text-[#2563EB] shrink-0" />
+                  <div className="p-4 rounded-xl pm-subcard border text-xs pm-text-muted flex items-center gap-3">
+                    <Clock className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0" />
                     <span>
                       Notificando motoristas disponíveis. Tempo limite configurado:{' '}
-                      <strong className="font-mono tabular-nums">
+                      <strong className="font-mono tabular-nums text-[var(--pm-text)]">
                         {settings.requestExpirationSeconds}s
                       </strong>
                       .
@@ -596,20 +739,66 @@ export function PassengerWorkspace({
                   </div>
                 )}
 
+                {/* Temporary In-Ride Chat (only when accepted or in progress) */}
+                {onSendChatMessage && (
+                  <RideChatPanel
+                    ride={activeRide}
+                    currentUserId={user.uid}
+                    currentUserRole="passenger"
+                    messages={chatMessages}
+                    onSendMessage={onSendChatMessage}
+                  />
+                )}
+
+                {/* Quick Pix Key Preview while ride is in progress */}
+                {activeRide.status === 'in_progress' &&
+                  activeRide.paymentMethod === 'pix' &&
+                  activeRide.driverPixKey && (
+                    <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 space-y-2">
+                      <p className="text-xs font-bold text-emerald-700 dark:text-emerald-300">
+                        Chave Pix do motorista ({detectPixKeyLabel(activeRide.driverPixKey)})
+                      </p>
+                      <div className="flex items-center gap-2">
+                        <code className="flex-1 px-2.5 py-1.5 rounded-lg pm-card border font-mono text-xs select-all truncate">
+                          {activeRide.driverPixKey}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleCopyDriverPixKey(activeRide.id, activeRide.driverPixKey!)
+                          }
+                          className="min-h-[36px] px-3 rounded-lg bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 flex items-center gap-1 whitespace-nowrap"
+                        >
+                          {copiedPixRideId === activeRide.id ? (
+                            <>
+                              <Check className="w-3.5 h-3.5" />
+                              Copiado!
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5" />
+                              Copiar Pix
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
                 {/* Route Details */}
                 <div className="space-y-2.5 text-sm">
                   <div className="flex items-start gap-2.5">
-                    <MapPin className="w-4 h-4 text-[#0A0D14] shrink-0 mt-0.5" />
+                    <MapPin className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
                     <div>
-                      <p className="text-[11px] font-semibold text-slate-500">Origem</p>
-                      <p className="text-slate-900 font-medium">{activeRide.origin.address}</p>
+                      <p className="text-[11px] font-semibold pm-text-muted">Origem</p>
+                      <p className="font-medium">{activeRide.origin.address}</p>
                     </div>
                   </div>
                   <div className="flex items-start gap-2.5">
-                    <Navigation className="w-4 h-4 text-[#2563EB] shrink-0 mt-0.5" />
+                    <Navigation className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0 mt-0.5" />
                     <div>
-                      <p className="text-[11px] font-semibold text-slate-500">Destino</p>
-                      <p className="text-slate-900 font-medium">{activeRide.destination.address}</p>
+                      <p className="text-[11px] font-semibold pm-text-muted">Destino</p>
+                      <p className="font-medium">{activeRide.destination.address}</p>
                     </div>
                   </div>
                 </div>
@@ -620,18 +809,18 @@ export function PassengerWorkspace({
                     href={buildGoogleMapsDirectionsUrl(activeRide.origin, activeRide.destination)}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-[#0A0D14] flex items-center justify-center gap-1.5 hover:bg-slate-50 transition-colors"
+                    className="min-h-[44px] px-3 rounded-xl border pm-subcard text-xs font-semibold flex items-center justify-center gap-1.5 hover:opacity-90 transition-opacity"
                   >
-                    <ExternalLink className="w-3.5 h-3.5 text-[#2563EB]" />
+                    <ExternalLink className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400" />
                     Abrir Google Maps
                   </a>
                   <a
                     href={buildWazeNavigationUrl(activeRide.destination)}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-[#0A0D14] flex items-center justify-center gap-1.5 hover:bg-slate-50 transition-colors"
+                    className="min-h-[44px] px-3 rounded-xl border pm-subcard text-xs font-semibold flex items-center justify-center gap-1.5 hover:opacity-90 transition-opacity"
                   >
-                    <ExternalLink className="w-3.5 h-3.5 text-[#2563EB]" />
+                    <ExternalLink className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400" />
                     Abrir Waze
                   </a>
                 </div>
@@ -641,7 +830,7 @@ export function PassengerWorkspace({
                   <button
                     type="button"
                     onClick={() => setCancelModalOpen(true)}
-                    className="w-full min-h-[44px] rounded-xl border border-red-200 bg-red-50 text-red-700 text-sm font-semibold hover:bg-red-100 transition-colors flex items-center justify-center gap-2"
+                    className="w-full min-h-[44px] rounded-xl border border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-300 text-sm font-semibold hover:bg-red-500/15 transition-colors flex items-center justify-center gap-2"
                   >
                     <XCircle className="w-4 h-4" />
                     Cancelar corrida
@@ -651,13 +840,13 @@ export function PassengerWorkspace({
             ) : (
               <form
                 onSubmit={handleCreateRide}
-                className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-5"
+                className="pm-card border rounded-2xl p-5 sm:p-6 space-y-5"
               >
                 <div>
-                  <h2 className="font-display text-xl font-bold text-[#0A0D14]">
+                  <h2 className="font-display text-xl font-bold">
                     Para qual cidade do Maranhão?
                   </h2>
-                  <p className="text-xs text-slate-600 mt-0.5">
+                  <p className="text-xs pm-text-muted mt-0.5">
                     Motoristas de Pirapemas - MA para corridas locais e todas as cidades do MA.
                   </p>
                 </div>
@@ -665,7 +854,7 @@ export function PassengerWorkspace({
                 {formError && (
                   <div
                     role="alert"
-                    className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700"
+                    className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-600 dark:text-red-300"
                   >
                     {formError}
                   </div>
@@ -673,16 +862,16 @@ export function PassengerWorkspace({
 
                 <div className="space-y-4">
                   {/* ORIGEM: Pirapemas - MA (Rua, Número, Bairro) */}
-                  <div className="space-y-2 p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+                  <div className="space-y-2 p-3.5 rounded-xl pm-subcard border">
                     <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-[#0A0D14]">
+                      <span className="text-xs font-bold">
                         Origem · Pirapemas - MA
                       </span>
                       <button
                         type="button"
                         disabled={geo.loading}
                         onClick={handleUseCurrentGpsAsOrigin}
-                        className="text-xs font-semibold text-[#2563EB] hover:underline disabled:opacity-60"
+                        className="text-xs font-semibold text-[#2563EB] dark:text-blue-400 hover:underline disabled:opacity-60"
                       >
                         {geo.loading ? 'Buscando GPS...' : 'Usar meu GPS'}
                       </button>
@@ -695,7 +884,7 @@ export function PassengerWorkspace({
                         value={originStreet}
                         onChange={(e) => setOriginStreet(e.target.value)}
                         placeholder="Nome da rua / avenida"
-                        className="col-span-8 min-h-[42px] px-3 rounded-xl border border-slate-300 bg-white text-sm focus:outline-none focus:border-[#2563EB]"
+                        className="col-span-8 min-h-[42px] px-3 rounded-xl border pm-input text-sm focus:outline-none focus:border-[#2563EB]"
                       />
                       <input
                         id="origin-number"
@@ -704,7 +893,7 @@ export function PassengerWorkspace({
                         value={originNumber}
                         onChange={(e) => setOriginNumber(e.target.value)}
                         placeholder="Nº"
-                        className="col-span-4 min-h-[42px] px-3 rounded-xl border border-slate-300 bg-white text-sm focus:outline-none focus:border-[#2563EB]"
+                        className="col-span-4 min-h-[42px] px-3 rounded-xl border pm-input text-sm focus:outline-none focus:border-[#2563EB]"
                       />
                     </div>
                     <input
@@ -714,18 +903,18 @@ export function PassengerWorkspace({
                       value={originNeighborhood}
                       onChange={(e) => setOriginNeighborhood(e.target.value)}
                       placeholder="Bairro (ex: Centro, Alto da Bela Vista...)"
-                      className="w-full min-h-[42px] px-3 rounded-xl border border-slate-300 bg-white text-sm focus:outline-none focus:border-[#2563EB]"
+                      className="w-full min-h-[42px] px-3 rounded-xl border pm-input text-sm focus:outline-none focus:border-[#2563EB]"
                     />
                   </div>
 
                   {/* DESTINO: Cidade do Maranhão + Rua, Número, Bairro */}
-                  <div className="space-y-2 p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+                  <div className="space-y-2 p-3.5 rounded-xl pm-subcard border">
                     <div className="flex items-center justify-between">
-                      <label htmlFor="ride-destination" className="text-xs font-bold text-[#0A0D14]">
+                      <label htmlFor="ride-destination" className="text-xs font-bold">
                         Destino · Maranhão (MA)
                       </label>
                       {geocodingDest && (
-                        <span className="text-[11px] font-medium text-[#2563EB]">
+                        <span className="text-[11px] font-medium text-[#2563EB] dark:text-blue-400">
                           Localizando endereço...
                         </span>
                       )}
@@ -736,7 +925,7 @@ export function PassengerWorkspace({
                       value={destCity}
                       onChange={(e) => setDestCity(e.target.value)}
                       placeholder="Cidade do Maranhão (ex: São Luís, Cantanhede, Codó...)"
-                      className="w-full min-h-[42px] px-3 rounded-xl border border-slate-300 bg-white text-sm focus:outline-none focus:border-[#2563EB]"
+                      className="w-full min-h-[42px] px-3 rounded-xl border pm-input text-sm focus:outline-none focus:border-[#2563EB]"
                     />
                     <div className="grid grid-cols-12 gap-2">
                       <input
@@ -746,7 +935,7 @@ export function PassengerWorkspace({
                         value={destStreet}
                         onChange={(e) => setDestStreet(e.target.value)}
                         placeholder="Nome da rua / avenida (opcional)"
-                        className="col-span-8 min-h-[42px] px-3 rounded-xl border border-slate-300 bg-white text-sm focus:outline-none focus:border-[#2563EB]"
+                        className="col-span-8 min-h-[42px] px-3 rounded-xl border pm-input text-sm focus:outline-none focus:border-[#2563EB]"
                       />
                       <input
                         id="dest-number"
@@ -755,7 +944,7 @@ export function PassengerWorkspace({
                         value={destNumber}
                         onChange={(e) => setDestNumber(e.target.value)}
                         placeholder="Nº"
-                        className="col-span-4 min-h-[42px] px-3 rounded-xl border border-slate-300 bg-white text-sm focus:outline-none focus:border-[#2563EB]"
+                        className="col-span-4 min-h-[42px] px-3 rounded-xl border pm-input text-sm focus:outline-none focus:border-[#2563EB]"
                       />
                     </div>
                     <input
@@ -765,17 +954,17 @@ export function PassengerWorkspace({
                       value={destNeighborhood}
                       onChange={(e) => setDestNeighborhood(e.target.value)}
                       placeholder="Bairro de destino (opcional)"
-                      className="w-full min-h-[42px] px-3 rounded-xl border border-slate-300 bg-white text-sm focus:outline-none focus:border-[#2563EB]"
+                      className="w-full min-h-[42px] px-3 rounded-xl border pm-input text-sm focus:outline-none focus:border-[#2563EB]"
                     />
                   </div>
 
                   {/* Quick-select Maranhão Cities (filtered live by Destino city) */}
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
-                      <p className="text-[11px] font-semibold text-slate-500">
+                      <p className="text-[11px] font-semibold pm-text-muted">
                         Cidades do Maranhão (MA)
                       </p>
-                      <span className="text-[11px] text-slate-400">Atualiza rota automaticamente</span>
+                      <span className="text-[11px] pm-text-muted">Atualiza rota automaticamente</span>
                     </div>
                     <div className="grid grid-cols-2 gap-1.5 max-h-32 overflow-y-auto pr-0.5">
                       {filteredMaranhaoCities.map((loc) => (
@@ -788,8 +977,8 @@ export function PassengerWorkspace({
                           }}
                           className={`text-left px-2.5 py-2 rounded-lg border text-xs truncate transition-colors ${
                             destCity === loc.address
-                              ? 'border-[#2563EB] bg-blue-50 text-[#2563EB] font-semibold'
-                              : 'border-slate-200 hover:border-[#2563EB] hover:bg-slate-50 text-slate-700'
+                              ? 'border-[#2563EB] bg-[#2563EB]/15 text-[#2563EB] dark:text-blue-300 font-semibold'
+                              : 'pm-subcard hover:border-[#2563EB] pm-text-muted'
                           }`}
                         >
                           {loc.address}
@@ -799,40 +988,112 @@ export function PassengerWorkspace({
                   </div>
                 </div>
 
+                {/* Category Selector: Carro vs Moto (Mototáxi) */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs font-semibold pm-text-muted">
+                      Escolha a categoria do transporte
+                    </p>
+                    <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                      Moto mais barata em Pirapemas
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      data-testid="category-car"
+                      onClick={() => handleSelectVehicleCategory('car')}
+                      className={`p-3 rounded-xl border text-left transition-colors space-y-1 ${
+                        vehicleType === 'car'
+                          ? 'border-[#2563EB] bg-[#2563EB]/15'
+                          : 'pm-subcard hover:opacity-90'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-xs font-bold flex items-center gap-1.5">
+                          <Car className="w-4 h-4 text-[#2563EB] dark:text-blue-400" />
+                          Carro
+                        </span>
+                        <span className="font-mono text-xs font-bold tabular-nums">
+                          {carEstimatedPrice !== null
+                            ? formatBRL(carEstimatedPrice)
+                            : `mín. ${formatBRL(settings.minimumFare)}`}
+                        </span>
+                      </div>
+                      <p className="text-[11px] pm-text-muted">Até 4 pessoas · Local e viagens</p>
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="category-moto"
+                      onClick={() => handleSelectVehicleCategory('moto')}
+                      className={`p-3 rounded-xl border text-left transition-colors space-y-1 ${
+                        vehicleType === 'moto'
+                          ? 'border-[#2563EB] bg-[#2563EB]/15'
+                          : 'pm-subcard hover:opacity-90'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-xs font-bold flex items-center gap-1.5">
+                          <Bike className="w-4 h-4 text-amber-500" />
+                          Mototáxi
+                        </span>
+                        <span className="font-mono text-xs font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
+                          {motoEstimatedPrice !== null
+                            ? formatBRL(motoEstimatedPrice)
+                            : `mín. ${formatBRL(settings.motoMinimumFare ?? 7)}`}
+                        </span>
+                      </div>
+                      <p className="text-[11px] pm-text-muted">1 passageiro · Tarifa econômica</p>
+                    </button>
+                  </div>
+                </div>
+
                 {/* Passenger Count */}
                 <div className="space-y-2">
                   <div className="flex items-center justify-between gap-2">
-                    <p className="text-xs font-semibold text-slate-700 flex items-center gap-1.5">
-                      <Users className="w-3.5 h-3.5 text-[#2563EB]" />
+                    <p className="text-xs font-semibold pm-text-muted flex items-center gap-1.5">
+                      <Users className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400" />
                       Quantas pessoas vão na corrida?
                     </p>
-                    {(settings.extraPassengerFeePercent ?? 0) > 0 && (
-                      <span className="text-[11px] font-medium text-slate-500">
-                        +{settings.extraPassengerFeePercent}% por pessoa extra
+                    {vehicleType === 'moto' ? (
+                      <span className="text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                        Moto transporta 1 passageiro
                       </span>
+                    ) : (
+                      (settings.extraPassengerFeePercent ?? 0) > 0 && (
+                        <span className="text-[11px] font-medium pm-text-muted">
+                          +{settings.extraPassengerFeePercent}% por pessoa extra
+                        </span>
+                      )
                     )}
                   </div>
                   <div className="grid grid-cols-4 gap-2">
-                    {[1, 2, 3, 4].map((count) => (
-                      <button
-                        key={count}
-                        type="button"
-                        onClick={() => setPassengerCount(count)}
-                        className={`min-h-[42px] px-2 rounded-xl border text-xs font-bold flex items-center justify-center gap-1 transition-colors ${
-                          passengerCount === count
-                            ? 'border-[#2563EB] bg-blue-50 text-[#2563EB]'
-                            : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                        }`}
-                      >
-                        {count} {count === 1 ? 'pessoa' : 'pessoas'}
-                      </button>
-                    ))}
+                    {[1, 2, 3, 4].map((count) => {
+                      const disabledForMoto = vehicleType === 'moto' && count > 1;
+                      const selectedCount = vehicleType === 'moto' ? 1 : passengerCount;
+                      return (
+                        <button
+                          key={count}
+                          type="button"
+                          disabled={disabledForMoto}
+                          onClick={() => setPassengerCount(count)}
+                          className={`min-h-[42px] px-2 rounded-xl border text-xs font-bold flex items-center justify-center gap-1 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                            selectedCount === count
+                              ? 'border-[#2563EB] bg-[#2563EB]/15 text-[#2563EB] dark:text-blue-300'
+                              : 'pm-subcard hover:opacity-90'
+                          }`}
+                        >
+                          {count} {count === 1 ? 'pessoa' : 'pessoas'}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
 
                 {/* Payment Method */}
                 <div className="space-y-2">
-                  <p className="text-xs font-semibold text-slate-700">
+                  <p className="text-xs font-semibold pm-text-muted">
                     Forma de pagamento (direto ao motorista)
                   </p>
                   <div className="grid grid-cols-2 gap-2.5">
@@ -841,8 +1102,8 @@ export function PassengerWorkspace({
                       onClick={() => setPaymentMethod('pix')}
                       className={`min-h-[44px] px-3 rounded-xl border text-sm font-semibold flex items-center justify-center gap-2 transition-colors ${
                         paymentMethod === 'pix'
-                          ? 'border-[#2563EB] bg-blue-50 text-[#2563EB]'
-                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                          ? 'border-[#2563EB] bg-[#2563EB]/15 text-[#2563EB] dark:text-blue-300'
+                          : 'pm-subcard hover:opacity-90'
                       }`}
                     >
                       <CreditCard className="w-4 h-4" />
@@ -853,8 +1114,8 @@ export function PassengerWorkspace({
                       onClick={() => setPaymentMethod('cash')}
                       className={`min-h-[44px] px-3 rounded-xl border text-sm font-semibold flex items-center justify-center gap-2 transition-colors ${
                         paymentMethod === 'cash'
-                          ? 'border-[#2563EB] bg-blue-50 text-[#2563EB]'
-                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                          ? 'border-[#2563EB] bg-[#2563EB]/15 text-[#2563EB] dark:text-blue-300'
+                          : 'pm-subcard hover:opacity-90'
                       }`}
                     >
                       <Car className="w-4 h-4" />
@@ -864,25 +1125,28 @@ export function PassengerWorkspace({
                 </div>
 
                 {/* Fare Estimation Box */}
-                <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
+                <div className="p-4 rounded-xl pm-subcard border space-y-1.5">
                   <div className="flex items-baseline justify-between">
-                    <span className="text-xs font-semibold text-slate-600">
+                    <span className="text-xs font-semibold pm-text-muted">
                       {!destCoords
                         ? 'Aguardando destino'
                         : routeLoading
                           ? 'Calculando rota pelas vias...'
-                          : `Valor estimado (${passengerCount} ${passengerCount === 1 ? 'pessoa' : 'pessoas'})`}
+                          : `${VEHICLE_CATEGORY_LABELS[vehicleType]} (${vehicleType === 'moto' ? 1 : passengerCount} ${(vehicleType === 'moto' ? 1 : passengerCount) === 1 ? 'pessoa' : 'pessoas'})`}
                     </span>
-                    <span className="font-mono text-2xl font-bold text-[#0A0D14] tabular-nums">
+                    <span
+                      data-testid="estimated-fare-value"
+                      className="font-mono text-2xl font-bold tabular-nums"
+                    >
                       {estimatedPrice !== null ? formatBRL(estimatedPrice) : 'R$ —'}
                     </span>
                   </div>
-                  <p className="text-[11px] text-slate-600 tabular-nums">
+                  <p className="text-[11px] pm-text-muted tabular-nums">
                     {!destCoords || estimatedDistanceKm === null ? (
                       <>Digite ou selecione a cidade de destino para calcular a rota pelas vias.</>
                     ) : roadRoute?.source === 'road' ? (
                       <>
-                        Rota pelas vias: <strong>{estimatedDistanceKm.toFixed(1)} km</strong>
+                        Rota pelas vias: <strong className="text-[var(--pm-text)]">{estimatedDistanceKm.toFixed(1)} km</strong>
                         {roadRoute.durationMinutes
                           ? ` · Tempo aprox. ${formatDurationBR(roadRoute.durationMinutes)}`
                           : ''}
@@ -891,13 +1155,24 @@ export function PassengerWorkspace({
                       <>Distância estimada: ~{estimatedDistanceKm.toFixed(1)} km</>
                     )}
                   </p>
-                  <p className="text-[11px] text-slate-500 tabular-nums">
-                    Base {formatBRL(settings.baseFare)} + {formatBRL(settings.pricePerKm)}/km +{' '}
-                    {formatBRL(settings.pricePerMinute ?? 0)}/min (mín.{' '}
-                    {formatBRL(settings.minimumFare)})
-                    {passengerCount > 1 && (settings.extraPassengerFeePercent ?? 0) > 0
-                      ? ` · +${(passengerCount - 1) * (settings.extraPassengerFeePercent ?? 0)}% por ${passengerCount - 1} ${passengerCount - 1 === 1 ? 'pessoa extra' : 'pessoas extras'}`
-                      : ' · Valor base para 1 pessoa.'}
+                  <p className="text-[11px] pm-text-muted tabular-nums">
+                    {vehicleType === 'moto' ? (
+                      <>
+                        Mototáxi: Base {formatBRL(settings.motoBaseFare ?? 4)} +{' '}
+                        {formatBRL(settings.motoPricePerKm ?? 1.45)}/km +{' '}
+                        {formatBRL(settings.motoPricePerMinute ?? 0.25)}/min (mín.{' '}
+                        {formatBRL(settings.motoMinimumFare ?? 7)}) · 1 passageiro.
+                      </>
+                    ) : (
+                      <>
+                        Base {formatBRL(settings.baseFare)} + {formatBRL(settings.pricePerKm)}/km +{' '}
+                        {formatBRL(settings.pricePerMinute ?? 0)}/min (mín.{' '}
+                        {formatBRL(settings.minimumFare)})
+                        {passengerCount > 1 && (settings.extraPassengerFeePercent ?? 0) > 0
+                          ? ` · +${(passengerCount - 1) * (settings.extraPassengerFeePercent ?? 0)}% por ${passengerCount - 1} ${passengerCount - 1 === 1 ? 'pessoa extra' : 'pessoas extras'}`
+                          : ' · Valor base para 1 pessoa.'}
+                      </>
+                    )}
                   </p>
                 </div>
 
@@ -916,41 +1191,55 @@ export function PassengerWorkspace({
 
       {/* TAB: HISTORY */}
       {tab === 'history' && (
-        <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4">
+        <section className="pm-card border rounded-2xl p-5 sm:p-6 space-y-4">
           <div>
-            <h2 className="font-display text-lg font-bold text-[#0A0D14]">Histórico de corridas</h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Todas as suas viagens particulares registradas no PiraMobi Beta.
+            <h2 className="font-display text-lg font-bold">Histórico de corridas</h2>
+            <p className="text-xs pm-text-muted mt-0.5">
+              Corridas finalizadas ou canceladas são apagadas automaticamente após 24 horas para economizar dados.
             </p>
           </div>
 
           {rides.length === 0 ? (
-            <p className="text-sm text-slate-500 py-8 text-center">
+            <p className="text-sm pm-text-muted py-8 text-center">
               Você ainda não solicitou nenhuma corrida.
             </p>
           ) : (
-            <div className="divide-y divide-slate-100">
-              {rides.map((ride) => (
+            <div className="divide-y divide-[var(--pm-border)]">
+              {rides.map((ride) => {
+                const ttlLabel = formatRemainingHistoryTtlBR(ride);
+                return (
                 <div
                   key={ride.id}
                   className="py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                 >
                   <div className="space-y-1">
-                    <div className="flex items-center gap-2 text-xs text-slate-500">
-                      <span className="font-semibold text-[#0A0D14]">
+                    <div className="flex flex-wrap items-center gap-2 text-xs pm-text-muted">
+                      <span className="font-semibold text-[var(--pm-text)]">
                         {RIDE_STATUS_LABELS[ride.status]}
                       </span>
                       <span aria-hidden="true">·</span>
                       <span>{formatDateTimeBR(ride.createdAt)}</span>
                       <span aria-hidden="true">·</span>
                       <span>{ride.paymentMethod === 'pix' ? 'Pix' : 'Dinheiro'}</span>
+                      {ttlLabel && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span
+                            data-testid="ride-history-ttl"
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-600 dark:text-amber-400"
+                          >
+                            <Clock className="w-3 h-3" />
+                            {ttlLabel}
+                          </span>
+                        </>
+                      )}
                     </div>
-                    <p className="text-sm font-semibold text-[#0A0D14]">
+                    <p className="text-sm font-semibold">
                       {ride.destination.address}
                     </p>
-                    <p className="text-xs text-slate-500">Origem: {ride.origin.address}</p>
+                    <p className="text-xs pm-text-muted">Origem: {ride.origin.address}</p>
                     {ride.driverName && (
-                      <p className="text-xs text-slate-600">
+                      <p className="text-xs pm-text-muted">
                         Motorista: {ride.driverName}
                         {ride.vehicleInfo
                           ? ` · ${ride.vehicleInfo.brand} ${ride.vehicleInfo.model} (${ride.vehicleInfo.plate})`
@@ -958,12 +1247,14 @@ export function PassengerWorkspace({
                       </p>
                     )}
                     {ride.cancelReason && (
-                      <p className="text-xs text-red-600">Motivo: {ride.cancelReason}</p>
+                      <p className="text-xs text-red-600 dark:text-red-400">
+                        Motivo: {ride.cancelReason}
+                      </p>
                     )}
                   </div>
 
                   <div className="flex items-center gap-3 shrink-0">
-                    <span className="font-mono text-base font-bold text-[#0A0D14] tabular-nums">
+                    <span className="font-mono text-base font-bold tabular-nums">
                       {formatBRL(ride.finalPrice ?? ride.estimatedPrice)}
                     </span>
                     {ride.status === 'completed' && !ride.rated && ride.driverId && (
@@ -976,13 +1267,14 @@ export function PassengerWorkspace({
                       </button>
                     )}
                     {ride.rated && (
-                      <span className="text-xs font-medium text-emerald-700 flex items-center gap-1">
+                      <span className="text-xs font-medium text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
                         <CheckCircle2 className="w-3.5 h-3.5" /> Avaliada
                       </span>
                     )}
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </section>
@@ -990,13 +1282,13 @@ export function PassengerWorkspace({
 
       {/* TAB: NOTIFICATIONS */}
       {tab === 'notifications' && (
-        <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-5">
+        <section className="pm-card border rounded-2xl p-5 sm:p-6 space-y-5">
           <div>
-            <h2 className="font-display text-lg font-bold text-[#0A0D14]">
+            <h2 className="font-display text-lg font-bold">
               Central de notificações
             </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Atualizações em tempo real sobre aceitação, chegada e conclusão de corridas.
+            <p className="text-xs pm-text-muted mt-0.5">
+              Atualizações em tempo real sobre corridas. Notificações são apagadas automaticamente após 24 horas para economizar dados.
             </p>
           </div>
 
@@ -1008,12 +1300,14 @@ export function PassengerWorkspace({
           />
 
           {notifications.length === 0 ? (
-            <p className="text-sm text-slate-500 py-8 text-center">
+            <p className="text-sm pm-text-muted py-8 text-center">
               Nenhuma notificação registrada até o momento.
             </p>
           ) : (
-            <div className="divide-y divide-slate-100">
-              {notifications.map((notif) => (
+            <div className="divide-y divide-[var(--pm-border)]">
+              {notifications.map((notif) => {
+                const ttlLabel = formatRemainingNotificationTtlBR(notif);
+                return (
                 <button
                   key={notif.id}
                   type="button"
@@ -1022,21 +1316,38 @@ export function PassengerWorkspace({
                     if (notif.rideId) setTab('home');
                   }}
                   className={`w-full text-left py-4 px-3 rounded-xl transition-colors flex items-start justify-between gap-4 ${
-                    notif.read ? 'hover:bg-slate-50' : 'bg-blue-50/50 hover:bg-blue-50'
+                    notif.read
+                      ? 'hover:bg-black/5 dark:hover:bg-white/5'
+                      : 'bg-[#2563EB]/10 hover:bg-[#2563EB]/15'
                   }`}
                 >
                   <div className="space-y-1">
-                    <p className="text-sm font-semibold text-[#0A0D14]">{notif.title}</p>
-                    <p className="text-xs text-slate-600">{notif.body}</p>
-                    <p className="text-[11px] text-slate-500">{formatDateTimeBR(notif.createdAt)}</p>
+                    <p className="text-sm font-semibold">{notif.title}</p>
+                    <p className="text-xs pm-text-muted">{notif.body}</p>
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] pm-text-muted">
+                      <span>{formatDateTimeBR(notif.createdAt)}</span>
+                      {ttlLabel && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span
+                            data-testid="passenger-notif-ttl"
+                            className="inline-flex items-center gap-1 font-medium text-amber-600 dark:text-amber-400"
+                          >
+                            <Clock className="w-3 h-3" />
+                            {ttlLabel}
+                          </span>
+                        </>
+                      )}
+                    </div>
                   </div>
                   {!notif.read && (
-                    <span className="text-[11px] font-semibold text-[#2563EB] whitespace-nowrap">
+                    <span className="text-[11px] font-semibold text-[#2563EB] dark:text-blue-400 whitespace-nowrap">
                       Nova
                     </span>
                   )}
                 </button>
-              ))}
+                );
+              })}
             </div>
           )}
         </section>
@@ -1047,18 +1358,18 @@ export function PassengerWorkspace({
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           <form
             onSubmit={handleSaveProfile}
-            className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4"
+            className="pm-card border rounded-2xl p-5 sm:p-6 space-y-4"
           >
-            <h2 className="font-display text-lg font-bold text-[#0A0D14]">
+            <h2 className="font-display text-lg font-bold">
               Perfil do passageiro
             </h2>
             {profileSavedMsg && (
-              <p className="text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-xl p-3">
+              <p className="text-xs text-emerald-700 dark:text-emerald-300 bg-emerald-500/10 border border-emerald-500/30 rounded-xl p-3">
                 {profileSavedMsg}
               </p>
             )}
             <div>
-              <label htmlFor="p-name" className="block text-xs font-semibold text-slate-700 mb-1">
+              <label htmlFor="p-name" className="block text-xs font-semibold pm-text-muted mb-1">
                 Nome completo
               </label>
               <input
@@ -1066,11 +1377,11 @@ export function PassengerWorkspace({
                 type="text"
                 value={editName}
                 onChange={(e) => setEditName(e.target.value)}
-                className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 text-sm"
+                className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm"
               />
             </div>
             <div>
-              <label htmlFor="p-phone" className="block text-xs font-semibold text-slate-700 mb-1">
+              <label htmlFor="p-phone" className="block text-xs font-semibold pm-text-muted mb-1">
                 Telefone
               </label>
               <input
@@ -1078,61 +1389,80 @@ export function PassengerWorkspace({
                 type="tel"
                 value={editPhone}
                 onChange={(e) => setEditPhone(e.target.value)}
-                className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 text-sm"
+                className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm"
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">E-mail</label>
+              <label className="block text-xs font-semibold pm-text-muted mb-1">E-mail</label>
               <input
                 type="email"
                 value={user.email}
                 disabled
-                className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 text-sm text-slate-500"
+                className="w-full min-h-[44px] px-3.5 rounded-xl border pm-muted-well pm-text-muted text-sm opacity-80"
               />
             </div>
             <button
               type="submit"
-              className="w-full min-h-[44px] rounded-xl bg-[#0A0D14] text-white text-sm font-semibold hover:bg-slate-800 transition-colors"
+              className="w-full min-h-[44px] rounded-xl bg-[#2563EB] text-white text-sm font-semibold hover:bg-[#1D4ED8] transition-colors"
             >
               Salvar alterações
             </button>
           </form>
 
-          <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4">
-            <div className="flex items-center gap-2">
-              <HelpCircle className="w-5 h-5 text-[#2563EB]" />
-              <h2 className="font-display text-lg font-bold text-[#0A0D14]">Ajuda e suporte</h2>
-            </div>
-            <div className="space-y-3 text-sm text-slate-600">
-              <p>
-                <strong>Pagamentos na versão Beta:</strong> realizados diretamente ao motorista em
-                Dinheiro ou Pix ao final da corrida. O PiraMobi Beta não armazena dados de cartão.
-              </p>
-              <p>
-                <strong>Privacidade:</strong> seu telefone e histórico são mantidos em sigilo e
-                protegidos conforme nossa Política de Privacidade.
-              </p>
-              <p>
-                <strong>Suporte:</strong> suporte@piramobi.app · Atendimento em horário comercial.
-              </p>
-              <div className="pt-2 border-t border-slate-100 flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={() => setOpenLegalDoc('terms')}
-                  className="min-h-[38px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-[#0A0D14] active:scale-[0.98] transition-all"
-                >
-                  Termos de Uso
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setOpenLegalDoc('privacy')}
-                  className="min-h-[38px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-[#0A0D14] active:scale-[0.98] transition-all"
-                >
-                  Política de Privacidade
-                </button>
+          <div className="space-y-6">
+            {theme && onToggleTheme && (
+              <section className="pm-card border rounded-2xl p-5 flex items-center justify-between gap-4">
+                <div>
+                  <h2 className="font-display text-sm font-bold">Aparência do aplicativo</h2>
+                  <p className="text-xs pm-text-muted mt-0.5">
+                    {theme === 'dark'
+                      ? 'Modo escuro ativo para maior conforto visual.'
+                      : 'Modo claro ativo com contraste suave.'}
+                  </p>
+                </div>
+                <ThemeToggleButton theme={theme} onToggle={onToggleTheme} variant="surface" />
+              </section>
+            )}
+
+            <section className="pm-card border rounded-2xl p-5 sm:p-6 space-y-4">
+              <div className="flex items-center gap-2">
+                <HelpCircle className="w-5 h-5 text-[#2563EB] dark:text-blue-400" />
+                <h2 className="font-display text-lg font-bold">Ajuda e suporte</h2>
               </div>
-            </div>
-          </section>
+              <div className="space-y-3 text-sm pm-text-muted">
+                <p>
+                  <strong className="text-[var(--pm-text)]">Pagamentos na versão Beta:</strong>{' '}
+                  realizados diretamente ao motorista em Dinheiro ou Pix ao final da corrida. O
+                  PiraMobi Beta não armazena dados de cartão.
+                </p>
+                <p>
+                  <strong className="text-[var(--pm-text)]">Privacidade:</strong> seu telefone e
+                  histórico são mantidos em sigilo e protegidos conforme nossa Política de
+                  Privacidade.
+                </p>
+                <p>
+                  <strong className="text-[var(--pm-text)]">Suporte:</strong> suporte@piramobi.app
+                  · Atendimento em horário comercial.
+                </p>
+                <div className="pt-2 border-t pm-divider flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setOpenLegalDoc('terms')}
+                    className="min-h-[38px] px-3.5 rounded-xl border pm-subcard text-xs font-semibold active:scale-[0.98] transition-all"
+                  >
+                    Termos de Uso
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOpenLegalDoc('privacy')}
+                    className="min-h-[38px] px-3.5 rounded-xl border pm-subcard text-xs font-semibold active:scale-[0.98] transition-all"
+                  >
+                    Política de Privacidade
+                  </button>
+                </div>
+              </div>
+            </section>
+          </div>
         </div>
       )}
 
@@ -1142,17 +1472,17 @@ export function PassengerWorkspace({
           role="dialog"
           aria-modal="true"
           aria-label="Cancelar corrida"
-          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/65 backdrop-blur-xs flex items-end sm:items-center justify-center p-4"
         >
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 space-y-4 border border-slate-200">
-            <h3 className="font-display text-lg font-bold text-[#0A0D14]">
+          <div className="pm-card border rounded-2xl max-w-md w-full p-6 space-y-4">
+            <h3 className="font-display text-lg font-bold">
               Deseja cancelar a corrida?
             </h3>
             <div className="space-y-2">
               {PASSENGER_CANCEL_REASONS.map((reason) => (
                 <label
                   key={reason}
-                  className="flex items-center gap-2.5 p-3 rounded-xl border border-slate-200 text-sm cursor-pointer hover:bg-slate-50"
+                  className="flex items-center gap-2.5 p-3 rounded-xl border pm-subcard text-sm cursor-pointer hover:opacity-95"
                 >
                   <input
                     type="radio"
@@ -1168,7 +1498,7 @@ export function PassengerWorkspace({
               <button
                 type="button"
                 onClick={() => setCancelModalOpen(false)}
-                className="min-h-[44px] rounded-xl border border-slate-300 text-sm font-semibold text-[#0A0D14]"
+                className="min-h-[44px] rounded-xl border pm-subcard text-sm font-semibold"
               >
                 Voltar
               </button>
@@ -1190,20 +1520,53 @@ export function PassengerWorkspace({
           role="dialog"
           aria-modal="true"
           aria-label="Avaliar motorista"
-          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/65 backdrop-blur-xs flex items-end sm:items-center justify-center p-4"
         >
           <form
             onSubmit={handleConfirmRating}
-            className="bg-white rounded-2xl max-w-md w-full p-6 space-y-4 border border-slate-200"
+            className="pm-card border rounded-2xl max-w-md w-full p-6 space-y-4"
           >
             <div>
-              <h3 className="font-display text-lg font-bold text-[#0A0D14]">
+              <h3 className="font-display text-lg font-bold">
                 Avaliar motorista
               </h3>
-              <p className="text-xs text-slate-600 mt-0.5">
+              <p className="text-xs pm-text-muted mt-0.5">
                 Como foi sua corrida com {ratingRide.driverName || 'o motorista'}?
               </p>
             </div>
+
+            {ratingRide.paymentMethod === 'pix' && ratingRide.driverPixKey && (
+              <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 space-y-2">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-bold text-emerald-700 dark:text-emerald-300">
+                    Pagar corrida via Pix ({formatBRL(ratingRide.finalPrice ?? ratingRide.estimatedPrice)})
+                  </span>
+                  <span className="pm-text-muted">{detectPixKeyLabel(ratingRide.driverPixKey)}</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <code className="flex-1 px-2.5 py-1.5 rounded-lg pm-card border font-mono text-xs select-all truncate">
+                    {ratingRide.driverPixKey}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyDriverPixKey(ratingRide.id, ratingRide.driverPixKey!)}
+                    className="min-h-[36px] px-3 rounded-lg bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 flex items-center gap-1 whitespace-nowrap"
+                  >
+                    {copiedPixRideId === ratingRide.id ? (
+                      <>
+                        <Check className="w-3.5 h-3.5" />
+                        Copiado!
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" />
+                        Copiar Pix
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            )}
 
             <div className="flex items-center justify-center gap-2 py-2">
               {[1, 2, 3, 4, 5].map((num) => (
@@ -1212,13 +1575,13 @@ export function PassengerWorkspace({
                   type="button"
                   aria-label={`Nota ${num} de 5`}
                   onClick={() => setRatingScore(num)}
-                  className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-slate-100"
+                  className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-black/5 dark:hover:bg-white/10"
                 >
                   <Star
                     className={`w-7 h-7 ${
                       num <= ratingScore
                         ? 'fill-amber-400 text-amber-400'
-                        : 'text-slate-300'
+                        : 'text-slate-400 dark:text-slate-600'
                     }`}
                   />
                 </button>
@@ -1226,7 +1589,7 @@ export function PassengerWorkspace({
             </div>
 
             <div>
-              <label htmlFor="rating-comment" className="block text-xs font-semibold text-slate-700 mb-1">
+              <label htmlFor="rating-comment" className="block text-xs font-semibold pm-text-muted mb-1">
                 Comentário (opcional)
               </label>
               <textarea
@@ -1235,7 +1598,7 @@ export function PassengerWorkspace({
                 value={ratingComment}
                 onChange={(e) => setRatingComment(e.target.value)}
                 placeholder="Conte brevemente como foi a viagem..."
-                className="w-full p-3 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-[#2563EB]"
+                className="w-full p-3 rounded-xl border pm-input text-sm focus:outline-none focus:border-[#2563EB]"
               />
             </div>
 
@@ -1243,7 +1606,7 @@ export function PassengerWorkspace({
               <button
                 type="button"
                 onClick={() => setRatingRide(null)}
-                className="min-h-[44px] rounded-xl border border-slate-300 text-sm font-semibold text-[#0A0D14]"
+                className="min-h-[44px] rounded-xl border pm-subcard text-sm font-semibold"
               >
                 Agora não
               </button>
@@ -1262,7 +1625,7 @@ export function PassengerWorkspace({
       {/* Mobile Fixed Bottom Tab Bar */}
       <nav
         aria-label="Navegação do passageiro"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-4 min-h-16 pt-1 safe-pb"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#0F172A]/95 dark:bg-[#0B111C]/95 backdrop-blur-md border-t border-slate-800 grid grid-cols-4 min-h-16 pt-1 safe-pb"
       >
         {[
           { id: 'home' as const, label: 'Início', icon: Home },
@@ -1278,7 +1641,7 @@ export function PassengerWorkspace({
               type="button"
               onClick={() => setTab(item.id)}
               className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold active:scale-95 transition-transform ${
-                active ? 'text-[#2563EB]' : 'text-slate-500'
+                active ? 'text-blue-400' : 'text-slate-400'
               }`}
             >
               <Icon className="w-5 h-5" />

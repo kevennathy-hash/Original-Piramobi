@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
 import { Crosshair, Maximize2, ZoomIn } from 'lucide-react';
-import type { GeoPointData, OnlineDriverPresence, RideStatus } from '../types';
+import type { GeoPointData, OnlineDriverPresence, RideStatus, VehicleCategory } from '../types';
 import {
   computeMapViewportPlan,
   type MapFocusPreference,
@@ -13,6 +13,7 @@ interface OpenStreetMapViewProps {
   destination?: GeoPointData | null;
   driverLocation?: { lat: number; lng: number } | null;
   assignedDriverId?: string | null;
+  assignedVehicleType?: VehicleCategory;
   onlineDrivers?: OnlineDriverPresence[];
   rideStatus?: RideStatus | null;
   routeGeometry?: [number, number][] | null;
@@ -45,6 +46,27 @@ function createDriverCarIcon() {
   });
 }
 
+function createDriverMotoIcon() {
+  return L.divIcon({
+    className: 'piramobi-map-pin-driver-moto',
+    html: `
+      <div style="position:relative;display:flex;align-items:center;justify-content:center;width:40px;height:40px;">
+        <div style="position:absolute;inset:0;border-radius:9999px;background:rgba(5,150,105,0.22);"></div>
+        <div style="position:relative;display:flex;align-items:center;justify-content:center;width:32px;height:32px;border-radius:9999px;background:#059669;border:2.5px solid #FFFFFF;box-shadow:0 4px 14px rgba(5,150,105,0.45);">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="5.5" cy="17.5" r="3.5"/>
+            <circle cx="18.5" cy="17.5" r="3.5"/>
+            <path d="M15 6a1 1 0 1 0 0-2 1 1 0 0 0 0 2zm-3 11.5V14l-3-3 4-3 2 3h2"/>
+          </svg>
+        </div>
+      </div>
+    `,
+    iconSize: [40, 40],
+    iconAnchor: [20, 20],
+    popupAnchor: [0, -18],
+  });
+}
+
 function createOnlineStreetCarIcon() {
   return L.divIcon({
     className: 'piramobi-map-pin-online-driver',
@@ -56,6 +78,27 @@ function createOnlineStreetCarIcon() {
             <circle cx="7" cy="17" r="2"/>
             <path d="M9 17h6"/>
             <circle cx="17" cy="17" r="2"/>
+          </svg>
+        </div>
+        <span style="position:absolute;top:1px;right:1px;width:9px;height:9px;border-radius:9999px;background:#10B981;border:1.5px solid #FFFFFF;"></span>
+      </div>
+    `,
+    iconSize: [32, 32],
+    iconAnchor: [16, 16],
+    popupAnchor: [0, -14],
+  });
+}
+
+function createOnlineStreetMotoIcon() {
+  return L.divIcon({
+    className: 'piramobi-map-pin-online-moto',
+    html: `
+      <div style="position:relative;display:flex;align-items:center;justify-content:center;width:32px;height:32px;">
+        <div style="display:flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:9999px;background:#D97706;border:2px solid #FFFFFF;box-shadow:0 3px 10px rgba(217,119,6,0.38);">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="5.5" cy="17.5" r="3.5"/>
+            <circle cx="18.5" cy="17.5" r="3.5"/>
+            <path d="M15 6a1 1 0 1 0 0-2 1 1 0 0 0 0 2zm-3 11.5V14l-3-3 4-3 2 3h2"/>
           </svg>
         </div>
         <span style="position:absolute;top:1px;right:1px;width:9px;height:9px;border-radius:9999px;background:#10B981;border:1.5px solid #FFFFFF;"></span>
@@ -113,6 +156,7 @@ export function OpenStreetMapView({
   destination,
   driverLocation,
   assignedDriverId = null,
+  assignedVehicleType = 'car',
   onlineDrivers = [],
   rideStatus = null,
   routeGeometry,
@@ -273,20 +317,22 @@ export function OpenStreetMapView({
       (d) => d.online && d.gpsActive && (!assignedDriverId || d.uid !== assignedDriverId)
     );
     activeStreetDrivers.forEach((d) => {
+      const isMoto = d.vehicleType === 'moto';
       L.marker([d.lat, d.lng], {
-        icon: createOnlineStreetCarIcon(),
+        icon: isMoto ? createOnlineStreetMotoIcon() : createOnlineStreetCarIcon(),
       })
         .bindPopup(
-          `<strong>Motorista online</strong><br/>${d.vehicleLabel || 'Disponível em Pirapemas - MA'}`
+          `<strong>${isMoto ? 'Mototáxi online' : 'Motorista online'}</strong><br/>${d.vehicleLabel || 'Disponível em Pirapemas - MA'}`
         )
         .addTo(group);
     });
 
     if (driverLocation) {
+      const isAssignedMoto = assignedVehicleType === 'moto';
       L.marker([driverLocation.lat, driverLocation.lng], {
-        icon: createDriverCarIcon(),
+        icon: isAssignedMoto ? createDriverMotoIcon() : createDriverCarIcon(),
       })
-        .bindPopup('<strong>Motorista PiraMobi</strong>')
+        .bindPopup(`<strong>${isAssignedMoto ? 'Mototáxi PiraMobi' : 'Motorista PiraMobi'}</strong>`)
         .addTo(group);
     }
 
@@ -322,6 +368,7 @@ export function OpenStreetMapView({
     destination,
     driverLocation,
     assignedDriverId,
+    assignedVehicleType,
     onlineDrivers,
     routeGeometry,
     approachRouteGeometry,
@@ -344,7 +391,7 @@ export function OpenStreetMapView({
 
   return (
     <div
-      className={`relative w-full ${heightClass} rounded-2xl overflow-hidden border border-slate-200 bg-slate-100`}
+      className={`relative w-full ${heightClass} rounded-2xl overflow-hidden border pm-divider pm-muted-well`}
       data-testid="osm-map-container"
       data-zoom-mode={viewportPlan.mode}
       data-map-zoom={currentZoom}
@@ -358,7 +405,7 @@ export function OpenStreetMapView({
             onClick={() =>
               setFocusPreference(isCityFocused ? 'full_route' : 'same_city')
             }
-            className="min-h-[40px] px-3 rounded-xl bg-[#0A0D14]/90 backdrop-blur-sm border border-slate-800 text-xs font-semibold text-white flex items-center gap-1.5 shadow-sm hover:bg-[#0A0D14] transition-colors"
+            className="min-h-[40px] px-3 rounded-xl bg-[#0F172A]/90 backdrop-blur-sm border border-slate-700 text-xs font-semibold text-white flex items-center gap-1.5 shadow-sm hover:bg-[#162133] transition-colors"
           >
             {isCityFocused ? (
               <>
@@ -379,20 +426,20 @@ export function OpenStreetMapView({
             type="button"
             onClick={onRequestGps}
             aria-label="Centralizar na minha localização GPS"
-            className="min-h-[40px] px-3 rounded-xl bg-white/95 backdrop-blur-sm border border-slate-200 text-xs font-semibold text-[#0A0D14] flex items-center gap-1.5 shadow-sm hover:bg-slate-50 transition-colors"
+            className="min-h-[40px] px-3 rounded-xl bg-[#0F172A]/90 backdrop-blur-sm border border-slate-700 text-xs font-semibold text-slate-100 flex items-center gap-1.5 shadow-sm hover:bg-[#162133] transition-colors"
           >
-            <Crosshair className="w-4 h-4 text-[#2563EB]" />
+            <Crosshair className="w-4 h-4 text-blue-400" />
             <span>{gpsSource === 'gps' ? 'GPS ativo' : 'Usar GPS'}</span>
           </button>
         )}
       </div>
 
       <div className="absolute bottom-3 left-3 z-20 flex flex-wrap items-center gap-2">
-        <div className="px-3 py-1.5 rounded-lg bg-white/95 backdrop-blur-sm border border-slate-200 text-[11px] text-slate-600 font-medium">
+        <div className="px-3 py-1.5 rounded-lg bg-[#0F172A]/90 backdrop-blur-sm border border-slate-700 text-[11px] text-slate-200 font-medium">
           {statusBadgeText}
         </div>
         {onlineDrivers.filter((d) => d.online && d.gpsActive).length > 0 && (
-          <div className="px-3 py-1.5 rounded-lg bg-[#0A0D14]/90 backdrop-blur-sm border border-slate-800 text-[11px] text-white font-semibold flex items-center gap-1.5">
+          <div className="px-3 py-1.5 rounded-lg bg-[#0F172A]/90 backdrop-blur-sm border border-slate-700 text-[11px] text-white font-semibold flex items-center gap-1.5">
             <span className="w-2 h-2 rounded-full bg-emerald-400" aria-hidden="true" />
             <span>
               {onlineDrivers.filter((d) => d.online && d.gpsActive).length}{' '}

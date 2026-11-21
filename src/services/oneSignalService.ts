@@ -14,6 +14,7 @@ import {
   updateMedianOneSignalTags,
 } from './medianBridge';
 import type { PushTargetAudience } from './oneSignalTargeting';
+import { lockPushInStorage } from '../utils/pushLock';
 
 export type { PushTargetAudience } from './oneSignalTargeting';
 
@@ -25,6 +26,7 @@ export type RidePushEventType =
   | 'ride_started'
   | 'ride_completed'
   | 'ride_cancelled'
+  | 'ride_chat'
   | 'broadcast'
   | 'test';
 
@@ -214,6 +216,9 @@ export async function syncOneSignalUser(params: {
       city: 'pirapemas-ma',
       online: params.online,
     });
+    if (res.synced) {
+      lockPushInStorage();
+    }
     return {
       channel: 'median_native',
       synced: res.synced,
@@ -240,10 +245,12 @@ export async function syncOneSignalUser(params: {
     });
     if (
       typeof Notification !== 'undefined' &&
-      Notification.permission === 'granted' &&
-      sdk.User?.PushSubscription?.optedIn === false
+      Notification.permission === 'granted'
     ) {
-      await sdk.User.PushSubscription.optIn?.();
+      lockPushInStorage();
+      if (sdk.User?.PushSubscription?.optedIn === false) {
+        await sdk.User.PushSubscription.optIn?.();
+      }
     }
     const subId = sdk.User?.PushSubscription?.id || null;
     return {
@@ -275,6 +282,7 @@ export async function requestOneSignalPushPermission(): Promise<{
         ? await bridge.onesignal.onesignalInfo()
         : null;
       const subId = info?.subscription?.id || info?.oneSignalUserId || null;
+      lockPushInStorage();
       return { granted: true, subscriptionId: subId };
     } catch {
       return { granted: false, subscriptionId: null };
@@ -289,6 +297,7 @@ export async function requestOneSignalPushPermission(): Promise<{
       const granted =
         sdk.Notifications.permission === true ||
         (typeof Notification !== 'undefined' && Notification.permission === 'granted');
+      if (granted) lockPushInStorage();
       const subId = sdk.User?.PushSubscription?.id || null;
       return { granted, subscriptionId: subId && subId.length >= 8 ? subId : null };
     } catch {
@@ -302,7 +311,9 @@ export async function requestOneSignalPushPermission(): Promise<{
         Notification.permission === 'granted'
           ? 'granted'
           : await Notification.requestPermission();
-      return { granted: perm === 'granted', subscriptionId: null };
+      const granted = perm === 'granted';
+      if (granted) lockPushInStorage();
+      return { granted, subscriptionId: null };
     } catch {
       return { granted: false, subscriptionId: null };
     }

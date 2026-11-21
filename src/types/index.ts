@@ -13,6 +13,7 @@ export type RideStatus =
 
 export type PaymentMethod = 'cash' | 'pix';
 export type PaymentStatus = 'pending' | 'paid';
+export type VehicleCategory = 'car' | 'moto';
 
 export interface GeoPointData {
   address: string;
@@ -34,6 +35,7 @@ export interface UserProfile {
 export interface Vehicle {
   id: string;
   driverId: string;
+  vehicleType?: VehicleCategory;
   brand: string;
   model: string;
   color: string;
@@ -45,6 +47,7 @@ export interface DriverProfile {
   uid: string;
   name: string;
   photoURL?: string;
+  pixKey?: string;
   online: boolean;
   available: boolean;
   currentLocation?: {
@@ -68,11 +71,13 @@ export interface OnlineDriverPresence {
   gpsActive: boolean;
   lat: number;
   lng: number;
+  vehicleType?: VehicleCategory;
   vehicleLabel?: string;
   updatedAt: string;
 }
 
 export interface RideVehicleInfo {
+  vehicleType?: VehicleCategory;
   brand: string;
   model: string;
   color: string;
@@ -88,6 +93,8 @@ export interface Ride {
   driverName?: string;
   driverPhone?: string;
   driverPhotoURL?: string;
+  driverPixKey?: string;
+  vehicleType?: VehicleCategory;
   vehicleInfo?: RideVehicleInfo;
   driverLocation?: {
     lat: number;
@@ -112,6 +119,7 @@ export interface Ride {
   startedAt?: string;
   completedAt?: string;
   cancelledAt?: string;
+  historyExpiresAt?: string;
 }
 
 export interface AppNotification {
@@ -127,9 +135,23 @@ export interface AppNotification {
     | 'ride_started'
     | 'ride_completed'
     | 'ride_cancelled'
+    | 'ride_chat'
     | 'system';
   rideId?: string;
   read: boolean;
+  createdAt: string;
+  expiresAt?: string;
+}
+
+export interface RideChatMessage {
+  id: string;
+  rideId: string;
+  passengerId: string;
+  driverId: string;
+  senderId: string;
+  senderName: string;
+  senderRole: 'passenger' | 'driver';
+  text: string;
   createdAt: string;
 }
 
@@ -158,6 +180,10 @@ export interface TariffSettings {
   pricePerMinute: number;
   extraPassengerFeePercent: number;
   minimumFare: number;
+  motoBaseFare: number;
+  motoPricePerKm: number;
+  motoPricePerMinute: number;
+  motoMinimumFare: number;
   currency: string;
   searchRadius: number;
   requestExpirationSeconds: number;
