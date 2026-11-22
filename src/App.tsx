@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import { BellRing, LogOut, RotateCcw, X } from 'lucide-react';
+import { AccountRestrictedScreen } from './components/AccountRestrictedScreen';
 import { AuthOnboarding } from './components/AuthOnboarding';
 import { CompleteProfileModal } from './components/CompleteProfileModal';
+import { DriverPendingApprovalScreen } from './components/DriverPendingApprovalScreen';
 import { LegalDocumentPage } from './components/LegalDocumentModal';
 import { NetworkAndPwaBar } from './components/NetworkAndPwaBar';
 import { PushActivationModal } from './components/PushActivationModal';
@@ -21,6 +23,7 @@ import { auth, testFirestoreConnection } from './firebase/config';
 import {
   acceptRideAtomic,
   advanceRideStatus,
+  applyUserModerationPenalty,
   cancelRideRequest,
   createNotificationRecord,
   createRideRequest,
@@ -30,29 +33,39 @@ import {
   deleteExpiredRideRecord,
   deleteRideChatMessages,
   fetchUserProfile,
+  fetchUserRatingSummary,
   logoutFirebase,
   markNotificationRead,
   registerDevicePushToken,
+  resubmitDriverForApproval,
+  reviewDriverApproval,
   saveDriverAndVehicle,
   saveTariffSettings,
   sendRideChatMessage,
   setDriverOnlineStatus,
-  submitDriverRating,
+  submitBidirectionalRating,
+  submitReport,
   subscribeAdminAllCollections,
   subscribeDriverProfile,
   subscribeDriverRides,
-  subscribeDriverVehicle,
+  subscribeDriverVehicles,
   subscribeOnlineDrivers,
   subscribeOpenRides,
   subscribePassengerRides,
   subscribeRideChatMessages,
+  subscribeRideLiveTracking,
   subscribeTariffSettings,
   subscribeUserNotifications,
   subscribeUserPushTokens,
+  subscribeUserReceivedRatings,
+  switchDriverActiveVehicle,
   syncActiveDriverPresence,
   toggleUserActiveAdmin,
+  updateDriverApproachTracking,
   updateDriverPixKey,
+  updateReportReview,
   updateUserProfileDoc,
+  upsertRideLiveTracking,
 } from './services/firestoreService';
 import {
   loadSandboxState,
@@ -62,26 +75,33 @@ import {
   type SandboxState,
 } from './services/sandboxStore';
 import type {
+  AdminAuditLog,
   AppEnvironmentMode,
   AppNotification,
+  DriverApprovalStatus,
   DriverProfile,
   GeoPointData,
+  ModerationPenaltyType,
   OnlineDriverPresence,
   PaymentMethod,
   PushTokenRecord,
   RatingRecord,
+  ReportCategory,
+  ReportRecord,
+  ReportStatus,
   Ride,
   RideChatMessage,
+  RideLiveTracking,
   RideStatus,
+  RideTrackingMetrics,
   TariffSettings,
   UserProfile,
+  UserRatingSummary,
   UserRole,
   Vehicle,
   VehicleCategory,
 } from './types';
-import {
-  showBrowserPushNotification,
-} from './services/expoPush';
+import { showBrowserPushNotification } from './services/expoPush';
 import {
   configureMedianStatusBar,
   isMedianApp,
@@ -95,8 +115,26 @@ import {
   updateDriverOnlinePushTag,
   type PushTargetAudience,
 } from './services/oneSignalService';
-import { canTransitionRideStatus, generateSafeId, sanitizePixKey } from './utils/rideEngine';
+import {
+  canDriverOperate,
+  DRIVER_APPROVED_PUSH_BODY,
+  DRIVER_APPROVED_PUSH_TITLE,
+  getApprovalPushPayload,
+} from './utils/driverApproval';
+import { isUserCurrentlyRestricted, mapPenaltyToUserModeration } from './utils/moderation';
+import {
+  evaluatePushProtectionState,
+  isPushLockedInStorage,
+  lockPushInStorage,
+  type BrowserPushPermission,
+} from './utils/pushLock';
 import { isRideChatAvailable, validateChatMessageText } from './utils/rideChat';
+import {
+  canTransitionRideStatus,
+  doesRideMatchDriverVehicle,
+  generateSafeId,
+  sanitizePixKey,
+} from './utils/rideEngine';
 import {
   computeNotificationExpiresAtIso,
   computeRideHistoryExpiresAtIso,
@@ -104,17 +142,28 @@ import {
   partitionRidesByRetention,
 } from './utils/rideHistoryRetention';
 import {
-  evaluatePushProtectionState,
-  isPushLockedInStorage,
-  lockPushInStorage,
-  type BrowserPushPermission,
-} from './utils/pushLock';
+  findTimedOutUnacceptedRides,
+  formatNoDriverTimeoutReason,
+  getNextTimeoutDelayMs,
+} from './utils/rideTimeout';
+import {
+  ARRIVED_PUSH_BODY,
+  ARRIVED_PUSH_TITLE,
+  calculateDirectDistanceMeters,
+  PROXIMITY_PUSH_BODY,
+  PROXIMITY_PUSH_TITLE,
+} from './utils/rideTracking';
 import {
   applyThemeToDocument,
   getNextTheme,
   getStoredTheme,
   type AppTheme,
 } from './utils/theme';
+import {
+  canSwitchVehicleMode,
+  formatVehicleSummary,
+  getActiveDriverVehicle,
+} from './utils/vehicleSwitch';
 
 export default function App() {
   // Environment mode: null (Auth screen) | 'firebase' | 'sandbox'
@@ -127,6 +176,9 @@ export default function App() {
   });
 
   const [sandboxRole, setSandboxRole] = useState<UserRole>('passenger');
+  const [sandboxDriverUid, setSandboxDriverUid] = useState<
+    'sandbox_driver_1' | 'sandbox_driver_pending'
+  >('sandbox_driver_1');
   const [sandbox, setSandbox] = useState<SandboxState>(() => loadSandboxState());
 
   // Firebase production state
@@ -141,28 +193,48 @@ export default function App() {
   const [fbDriverRides, setFbDriverRides] = useState<Ride[]>([]);
   const [fbOpenRides, setFbOpenRides] = useState<Ride[]>([]);
   const [fbDriverProfile, setFbDriverProfile] = useState<DriverProfile | null>(null);
-  const [fbVehicle, setFbVehicle] = useState<Vehicle | null>(null);
+  const [fbDriverVehicles, setFbDriverVehicles] = useState<Vehicle[]>([]);
   const [fbNotifications, setFbNotifications] = useState<AppNotification[]>([]);
   const [fbPushTokens, setFbPushTokens] = useState<PushTokenRecord[]>([]);
   const [fbOnlineDrivers, setFbOnlineDrivers] = useState<OnlineDriverPresence[]>([]);
   const [fbRideChatMessages, setFbRideChatMessages] = useState<RideChatMessage[]>([]);
+  const [fbPassengerRatingSummary, setFbPassengerRatingSummary] =
+    useState<UserRatingSummary | null>(null);
+  const [fbPassengerReceivedRatings, setFbPassengerReceivedRatings] = useState<
+    RatingRecord[]
+  >([]);
 
   // Admin collections (Firebase mode)
   const [fbAdminUsers, setFbAdminUsers] = useState<UserProfile[]>([]);
   const [fbAdminDrivers, setFbAdminDrivers] = useState<DriverProfile[]>([]);
+  const [fbAdminVehicles, setFbAdminVehicles] = useState<Vehicle[]>([]);
   const [fbAdminRides, setFbAdminRides] = useState<Ride[]>([]);
   const [fbAdminRatings, setFbAdminRatings] = useState<RatingRecord[]>([]);
+  const [fbAdminReports, setFbAdminReports] = useState<ReportRecord[]>([]);
+  const [fbAdminAuditLogs, setFbAdminAuditLogs] = useState<AdminAuditLog[]>([]);
+  const [fbAdminLiveTrackings, setFbAdminLiveTrackings] = useState<RideLiveTracking[]>([]);
+  const [fbLiveTracking, setFbLiveTracking] = useState<RideLiveTracking | null>(null);
 
   // Theme (Dark default, Light optional) & first-entry Push prompt state
   const [theme, setTheme] = useState<AppTheme>(() => getStoredTheme());
   const [pushPromptDismissed, setPushPromptDismissed] = useState(false);
 
-  // Live in-app Push Toast alert & 24h retention clock
+  // Live in-app Push Toast alert & timers
   const [pushToast, setPushToast] = useState<{ title: string; body: string } | null>(null);
   const seenNotifIdsRef = useRef<Set<string> | null>(null);
   const [retentionNowMs, setRetentionNowMs] = useState<number>(() => Date.now());
+  const [timeoutCheckTick, setTimeoutCheckTick] = useState(0);
   const purgedRideIdsRef = useRef<Set<string>>(new Set());
   const purgedNotifIdsRef = useRef<Set<string>>(new Set());
+  const autoCancelledRideIdsRef = useRef<Set<string>>(new Set());
+  const sentApproachEventsRef = useRef<Set<string>>(new Set());
+  const sentApprovalNotifRef = useRef<Set<string>>(new Set());
+  const lastDriverPresenceRef = useRef<{
+    lat: number;
+    lng: number;
+    gpsActive: boolean;
+    atMs: number;
+  } | null>(null);
 
   const handleToggleTheme = () => {
     setTheme((prev) => getNextTheme(prev));
@@ -184,7 +256,7 @@ export default function App() {
   // Scroll cleanly to top when switching views or roles
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'instant' });
-  }, [envMode, sandboxRole]);
+  }, [envMode, sandboxRole, sandboxDriverUid]);
 
   // Sync HTML dark class, theme-color meta, localStorage, and Median status bar
   useEffect(() => {
@@ -235,9 +307,32 @@ export default function App() {
 
     if (fbProfile.role === 'passenger') {
       unsubs.push(subscribePassengerRides(fbProfile.uid, setFbPassengerRides));
+      fetchUserRatingSummary(fbProfile.uid)
+        .then(setFbPassengerRatingSummary)
+        .catch(() => {});
+      unsubs.push(
+        subscribeUserReceivedRatings({
+          uid: fbProfile.uid,
+          role: 'passenger',
+          cb: (items) => {
+            setFbPassengerReceivedRatings(items);
+            if (items.length > 0) {
+              const avg = Number(
+                (items.reduce((s, r) => s + r.score, 0) / items.length).toFixed(2)
+              );
+              setFbPassengerRatingSummary((prev) => ({
+                uid: fbProfile.uid,
+                averageRating: prev?.averageRating ?? avg,
+                totalRatings: Math.max(prev?.totalRatings ?? 0, items.length),
+                updatedAt: prev?.updatedAt || new Date().toISOString(),
+              }));
+            }
+          },
+        })
+      );
     } else if (fbProfile.role === 'driver') {
       unsubs.push(subscribeDriverProfile(fbProfile.uid, setFbDriverProfile));
-      unsubs.push(subscribeDriverVehicle(fbProfile.uid, setFbVehicle));
+      unsubs.push(subscribeDriverVehicles(fbProfile.uid, setFbDriverVehicles));
       unsubs.push(subscribeDriverRides(fbProfile.uid, setFbDriverRides));
       unsubs.push(subscribeOpenRides(setFbOpenRides));
     } else if (fbProfile.role === 'admin' || fbProfile.email === ADMIN_EMAIL) {
@@ -245,8 +340,12 @@ export default function App() {
         subscribeAdminAllCollections({
           onUsers: setFbAdminUsers,
           onDrivers: setFbAdminDrivers,
+          onVehicles: setFbAdminVehicles,
           onRides: setFbAdminRides,
           onRatings: setFbAdminRatings,
+          onReports: setFbAdminReports,
+          onAuditLogs: setFbAdminAuditLogs,
+          onLiveTrackings: setFbAdminLiveTrackings,
         })
       );
     }
@@ -280,6 +379,36 @@ export default function App() {
     return pool.find((r) => isRideChatAvailable(r)) || null;
   }, [fbProfile, fbDriverRides, fbPassengerRides]);
 
+  // Active ride requiring single-doc live GPS listener in Firebase mode
+  const fbActiveTrackedRide = useMemo(() => {
+    if (!fbProfile) return null;
+    const pool = fbProfile.role === 'driver' ? fbDriverRides : fbPassengerRides;
+    return (
+      pool.find(
+        (r) =>
+          r.status === 'accepted' ||
+          r.status === 'driver_en_route' ||
+          r.status === 'driver_arriving' ||
+          r.status === 'driver_nearby' ||
+          r.status === 'driver_arrived' ||
+          r.status === 'in_progress'
+      ) || null
+    );
+  }, [fbProfile, fbDriverRides, fbPassengerRides]);
+
+  // Attach single-doc rideTracking listener ONLY while an active tracked ride is running
+  useEffect(() => {
+    if (envMode !== 'firebase' || !fbProfile || !fbActiveTrackedRide) {
+      setFbLiveTracking(null);
+      return;
+    }
+    const unsub = subscribeRideLiveTracking(fbActiveTrackedRide.id, setFbLiveTracking);
+    return () => {
+      unsub();
+      setFbLiveTracking(null);
+    };
+  }, [envMode, fbProfile?.uid, fbActiveTrackedRide?.id]);
+
   // Subscribe to temporary chat messages only while the ride is accepted or in progress
   useEffect(() => {
     if (envMode !== 'firebase' || !fbProfile || !fbActiveChatRide) {
@@ -303,14 +432,25 @@ export default function App() {
 
   const currentUser: UserProfile | null = useMemo(() => {
     if (envMode === 'sandbox') {
+      if (sandboxRole === 'driver') {
+        return (
+          sandbox.users.find((u) => u.uid === sandboxDriverUid) ||
+          sandbox.users.find((u) => u.role === 'driver') ||
+          sandbox.users[0]
+        );
+      }
       return sandbox.users.find((u) => u.role === sandboxRole) || sandbox.users[0];
     }
     return fbProfile;
-  }, [envMode, sandbox.users, sandboxRole, fbProfile]);
+  }, [envMode, sandbox.users, sandboxRole, sandboxDriverUid, fbProfile]);
 
   const currentDriver: DriverProfile = useMemo(() => {
     if (envMode === 'sandbox') {
-      return sandbox.drivers[0];
+      return (
+        sandbox.drivers.find(
+          (d) => d.uid === (sandboxRole === 'driver' ? sandboxDriverUid : 'sandbox_driver_1')
+        ) || sandbox.drivers[0]
+      );
     }
     return (
       fbDriverProfile || {
@@ -318,19 +458,28 @@ export default function App() {
         name: fbProfile?.name || 'Motorista',
         online: false,
         available: false,
+        approvalStatus: 'pending_approval',
         rating: 5,
         totalRides: 0,
         totalEarnings: 0,
         updatedAt: new Date().toISOString(),
       }
     );
-  }, [envMode, sandbox.drivers, fbDriverProfile, fbProfile]);
+  }, [envMode, sandbox.drivers, sandboxRole, sandboxDriverUid, fbDriverProfile, fbProfile]);
 
-  const currentVehicle: Vehicle | null =
-    envMode === 'sandbox'
-      ? sandbox.vehicles.find((v) => v.driverId === currentUser?.uid) || sandbox.vehicles[0] || null
-      : fbVehicle;
+  const currentDriverVehicles: Vehicle[] = useMemo(() => {
+    if (envMode === 'sandbox') {
+      return sandbox.vehicles.filter((v) => v.driverId === currentDriver.uid);
+    }
+    return fbDriverVehicles;
+  }, [envMode, sandbox.vehicles, currentDriver.uid, fbDriverVehicles]);
 
+  const activeVehicleResolution = useMemo(
+    () => getActiveDriverVehicle(currentDriverVehicles, currentDriver),
+    [currentDriverVehicles, currentDriver]
+  );
+
+  const currentVehicle: Vehicle | null = activeVehicleResolution.activeVehicle;
   const currentSettings = envMode === 'sandbox' ? sandbox.settings : fbSettings;
 
   // Reset seen notification baseline and retention purge cache when switching user/role
@@ -338,6 +487,7 @@ export default function App() {
     seenNotifIdsRef.current = null;
     purgedRideIdsRef.current.clear();
     purgedNotifIdsRef.current.clear();
+    autoCancelledRideIdsRef.current.clear();
   }, [envMode, currentUser?.uid]);
 
   // Automatically purge rides and notifications whose 24-hour retention window has expired
@@ -389,6 +539,137 @@ export default function App() {
     fbDriverRides,
     fbNotifications,
     retentionNowMs,
+  ]);
+
+  // Automatically cancel unaccepted ride requests after 2 minutes (or configured timeout)
+  useEffect(() => {
+    const nowMs = Date.now();
+    const timeoutSec = currentSettings.requestExpirationSeconds;
+    const reason = formatNoDriverTimeoutReason(timeoutSec);
+    const notifBodySuffix =
+      timeoutSec === 120
+        ? 'dentro de 2 minutos'
+        : timeoutSec % 60 === 0
+          ? `dentro de ${timeoutSec / 60} ${timeoutSec / 60 === 1 ? 'minuto' : 'minutos'}`
+          : `dentro de ${timeoutSec} segundos`;
+
+    if (envMode === 'sandbox') {
+      const timedOutRides = findTimedOutUnacceptedRides(sandbox.rides, nowMs, timeoutSec);
+      if (timedOutRides.length > 0) {
+        const timedOutIds = new Set(timedOutRides.map((r) => r.id));
+        const nowIso = new Date(nowMs).toISOString();
+        setSandbox((prev) => {
+          const stillOpen = prev.rides.filter(
+            (r) =>
+              timedOutIds.has(r.id) &&
+              (r.status === 'requested' || r.status === 'searching_driver') &&
+              !r.driverId
+          );
+          if (stillOpen.length === 0) return prev;
+          const openIdSet = new Set(stillOpen.map((r) => r.id));
+          const cancelNotifs: AppNotification[] = stillOpen.map((ride) => ({
+            id: generateSafeId('notif'),
+            userId: ride.passengerId,
+            title: 'Solicitação cancelada automaticamente',
+            body: `Nenhum motorista aceitou sua corrida para ${ride.destination.address} ${notifBodySuffix}.`,
+            type: 'ride_cancelled',
+            rideId: ride.id,
+            read: false,
+            createdAt: nowIso,
+            expiresAt: computeNotificationExpiresAtIso(nowMs),
+          }));
+          return {
+            ...prev,
+            rides: prev.rides.map((r) =>
+              openIdSet.has(r.id)
+                ? {
+                    ...r,
+                    status: 'cancelled' as RideStatus,
+                    cancelledBy: 'system' as const,
+                    cancelReason: reason,
+                    cancelledAt: nowIso,
+                    historyExpiresAt: computeRideHistoryExpiresAtIso(nowMs),
+                  }
+                : r
+            ),
+            rideMessages: prev.rideMessages.filter((m) => !openIdSet.has(m.rideId)),
+            notifications: [...cancelNotifs, ...prev.notifications],
+          };
+        });
+      }
+
+      const timedOutIds = new Set(timedOutRides.map((r) => r.id));
+      const nextDelayMs = getNextTimeoutDelayMs(
+        sandbox.rides.filter((r) => !timedOutIds.has(r.id)),
+        nowMs,
+        timeoutSec
+      );
+      if (nextDelayMs !== null) {
+        const timer = window.setTimeout(() => {
+          setTimeoutCheckTick((t) => t + 1);
+        }, Math.max(50, nextDelayMs + 50));
+        return () => window.clearTimeout(timer);
+      }
+      return;
+    }
+
+    if (envMode === 'firebase' && currentUser) {
+      const pool = fbProfile?.role === 'admin' ? fbAdminRides : fbPassengerRides;
+      const timedOutRides = findTimedOutUnacceptedRides(pool, nowMs, timeoutSec);
+
+      timedOutRides.forEach((ride) => {
+        if (autoCancelledRideIdsRef.current.has(ride.id)) return;
+        autoCancelledRideIdsRef.current.add(ride.id);
+        cancelRideRequest({
+          rideId: ride.id,
+          cancelledBy: 'system',
+          reason,
+        })
+          .then(() => {
+            const notifTitle = 'Solicitação cancelada automaticamente';
+            const notifBody = `Nenhum motorista aceitou sua corrida para ${ride.destination.address} ${notifBodySuffix}.`;
+            createNotificationRecord({
+              userId: ride.passengerId,
+              title: notifTitle,
+              body: notifBody,
+              type: 'ride_cancelled',
+              rideId: ride.id,
+            }).catch(() => {});
+            dispatchOneSignalPush({
+              eventType: 'ride_cancelled',
+              title: notifTitle,
+              body: notifBody,
+              externalUserIds: [ride.passengerId],
+              rideId: ride.id,
+            }).catch(() => {});
+          })
+          .catch(() => {
+            autoCancelledRideIdsRef.current.delete(ride.id);
+          });
+      });
+
+      const timedOutIds = new Set(timedOutRides.map((r) => r.id));
+      const nextDelayMs = getNextTimeoutDelayMs(
+        pool.filter((r) => !timedOutIds.has(r.id)),
+        nowMs,
+        timeoutSec
+      );
+      if (nextDelayMs !== null) {
+        const timer = window.setTimeout(() => {
+          setTimeoutCheckTick((t) => t + 1);
+        }, Math.max(50, nextDelayMs + 50));
+        return () => window.clearTimeout(timer);
+      }
+    }
+  }, [
+    envMode,
+    currentUser,
+    fbProfile?.role,
+    sandbox.rides,
+    fbPassengerRides,
+    fbAdminRides,
+    currentSettings.requestExpirationSeconds,
+    timeoutCheckTick,
   ]);
 
   // Show real-time browser notification + in-app Push toast whenever a new unread notification arrives
@@ -470,7 +751,7 @@ export default function App() {
     estimatedPrice: number;
     paymentMethod: PaymentMethod;
   }) => {
-    if (!currentUser) return;
+    if (!currentUser || isUserCurrentlyRestricted(currentUser)) return;
     const vehicleType: VehicleCategory = params.vehicleType === 'moto' ? 'moto' : 'car';
     const safePassengerCount =
       vehicleType === 'moto'
@@ -485,10 +766,13 @@ export default function App() {
     if (envMode === 'sandbox') {
       const rideId = generateSafeId('ride');
       const nowIso = new Date().toISOString();
+      const passengerSummary = sandbox.userRatings.find((u) => u.uid === currentUser.uid);
       const newRide: Ride = {
         id: rideId,
         passengerId: currentUser.uid,
         passengerName: currentUser.name,
+        passengerRatingAverage: passengerSummary?.averageRating,
+        passengerRatingCount: passengerSummary?.totalRatings,
         vehicleType,
         origin: params.origin,
         destination: params.destination,
@@ -501,11 +785,20 @@ export default function App() {
         declinedBy: [],
         expiresAt: Date.now() + sandbox.settings.requestExpirationSeconds * 1000,
         rated: false,
+        passengerRated: false,
+        driverRated: false,
         createdAt: nowIso,
       };
-      const driverNotif: AppNotification = {
+      const approvedOnlineDriverIds = sandbox.drivers
+        .filter((d) => d.approvalStatus === 'approved' && d.online)
+        .map((d) => d.uid);
+      const notifTargets =
+        approvedOnlineDriverIds.length > 0
+          ? approvedOnlineDriverIds
+          : [sandbox.drivers[0].uid];
+      const driverNotifs: AppNotification[] = notifTargets.map((uid) => ({
         id: generateSafeId('notif'),
-        userId: sandbox.drivers[0].uid,
+        userId: uid,
         title: `Nova solicitação de ${categoryLabel}`,
         body: `${currentUser.name} solicitou corrida${paxLabel} para ${params.destination.address}.`,
         type: 'ride_requested',
@@ -513,18 +806,23 @@ export default function App() {
         read: false,
         createdAt: nowIso,
         expiresAt: computeNotificationExpiresAtIso(),
-      };
+      }));
       setSandbox((prev) => ({
         ...prev,
         rides: [newRide, ...prev.rides],
-        notifications: [driverNotif, ...prev.notifications],
+        notifications: [...driverNotifs, ...prev.notifications],
       }));
       return;
     }
 
+    const summary =
+      fbPassengerRatingSummary || (await fetchUserRatingSummary(currentUser.uid));
+
     const newRideId = await createRideRequest({
       passengerId: currentUser.uid,
       passengerName: currentUser.name,
+      passengerRatingAverage: summary?.averageRating,
+      passengerRatingCount: summary?.totalRatings,
       origin: params.origin,
       destination: params.destination,
       distanceKm: params.distanceKm,
@@ -556,17 +854,56 @@ export default function App() {
     if (!currentUser || !currentVehicle) {
       return { accepted: false, reason: 'Veículo não cadastrado.' };
     }
+    if (!canDriverOperate(currentDriver, currentUser)) {
+      return {
+        accepted: false,
+        reason: 'Seu cadastro de motorista ainda não foi aprovado ou está restrito.',
+      };
+    }
+
     const driverPixKey = sanitizePixKey(currentDriver.pixKey || '');
-    const vehicleType: VehicleCategory = currentVehicle.vehicleType === 'moto' ? 'moto' : 'car';
+    const vehicleType: VehicleCategory =
+      currentVehicle.vehicleType === 'moto' ? 'moto' : 'car';
 
     if (envMode === 'sandbox') {
       let accepted = false;
       let reason = '';
       setSandbox((prev) => {
         const target = prev.rides.find((r) => r.id === rideId);
-        if (!target || (target.status !== 'searching_driver' && target.status !== 'requested') || target.driverId) {
-          reason = 'Esta corrida já foi aceita por outro motorista ou não está mais disponível.';
+        if (
+          !target ||
+          (target.status !== 'searching_driver' && target.status !== 'requested') ||
+          target.driverId
+        ) {
+          reason =
+            'Esta corrida já foi aceita por outro motorista ou não está mais disponível.';
           return prev;
+        }
+        if (!doesRideMatchDriverVehicle(target.vehicleType, currentVehicle.vehicleType)) {
+          reason = 'Esta corrida pertence a outra modalidade de veículo.';
+          return prev;
+        }
+        if (target.expiresAt && Date.now() >= target.expiresAt) {
+          const nowIso = new Date().toISOString();
+          reason =
+            'Solicitação cancelada automaticamente por falta de motorista dentro do tempo limite.';
+          return {
+            ...prev,
+            rides: prev.rides.map((r) =>
+              r.id === rideId
+                ? {
+                    ...r,
+                    status: 'cancelled' as RideStatus,
+                    cancelledBy: 'system' as const,
+                    cancelReason: formatNoDriverTimeoutReason(
+                      prev.settings.requestExpirationSeconds
+                    ),
+                    cancelledAt: nowIso,
+                    historyExpiresAt: computeRideHistoryExpiresAtIso(),
+                  }
+                : r
+            ),
+          };
         }
         accepted = true;
         const nowIso = new Date().toISOString();
@@ -578,6 +915,7 @@ export default function App() {
                 driverName: currentUser.name,
                 driverPhone: currentUser.phone,
                 driverPixKey,
+                driverRating: currentDriver.rating,
                 vehicleInfo: {
                   vehicleType,
                   brand: currentVehicle.brand,
@@ -619,6 +957,7 @@ export default function App() {
       driverPhone: currentUser.phone,
       driverPhotoURL: currentUser.photoURL,
       driverPixKey,
+      driverRating: currentDriver.rating,
       vehicle: currentVehicle,
       driverLocation: location,
     });
@@ -660,21 +999,318 @@ export default function App() {
     await declineRideRequest(rideId, currentUser.uid);
   };
 
+  const handleSyncApproachTracking = async (params: {
+    ride: Ride;
+    driverLocation: { lat: number; lng: number };
+    accuracyMeters: number;
+    speedMps?: number | null;
+    heading?: number | null;
+    nextStatus?: 'driver_en_route' | 'driver_arriving' | 'driver_nearby' | 'driver_arrived';
+    triggerProximityPush: boolean;
+    triggerArrivalPush: boolean;
+    distanceToPickupMeters?: number;
+    distanceToDestMeters?: number;
+    etaMinutes?: number | null;
+    etaDistanceKm?: number | null;
+    etaUnavailable?: boolean;
+    etaUpdatedAt?: string;
+    updatesCount?: number;
+    skippedStaticCount?: number;
+    skippedLowAccuracyCount?: number;
+    gpsFailuresCount?: number;
+    intervalSumMs?: number;
+    intervalCount?: number;
+    consecutiveArrivalReadings?: number;
+    trackingMetrics?: RideTrackingMetrics;
+  }) => {
+    const {
+      ride,
+      driverLocation,
+      accuracyMeters,
+      speedMps = null,
+      heading = null,
+      nextStatus,
+      triggerProximityPush,
+      triggerArrivalPush,
+      distanceToPickupMeters,
+      distanceToDestMeters,
+      etaMinutes = null,
+      etaDistanceKm = null,
+      etaUnavailable = false,
+      etaUpdatedAt,
+      updatesCount = 1,
+      skippedStaticCount = 0,
+      skippedLowAccuracyCount = 0,
+      gpsFailuresCount = 0,
+      intervalSumMs = 0,
+      intervalCount = 0,
+      consecutiveArrivalReadings = 0,
+      trackingMetrics,
+    } = params;
+
+    const proxEventKey = `prox_${ride.id}`;
+    const arrEventKey = `arr_${ride.id}`;
+
+    const shouldNotifyProximity =
+      triggerProximityPush &&
+      !ride.proximityNotifiedAt &&
+      !sentApproachEventsRef.current.has(proxEventKey);
+    const shouldNotifyArrived =
+      triggerArrivalPush &&
+      !ride.arrivedNotifiedAt &&
+      !sentApproachEventsRef.current.has(arrEventKey);
+
+    if (shouldNotifyProximity) sentApproachEventsRef.current.add(proxEventKey);
+    if (shouldNotifyArrived) sentApproachEventsRef.current.add(arrEventKey);
+
+    const effectiveStatus = nextStatus || ride.status;
+    const isMilestoneRideWrite = Boolean(
+      nextStatus || shouldNotifyProximity || shouldNotifyArrived || !ride.driverLocation
+    );
+
+    if (envMode === 'sandbox') {
+      const nowIso = new Date().toISOString();
+      setSandbox((prev) => {
+        const prevLt = prev.liveTrackings[ride.id];
+        const prevSentCount = prevLt?.notificationsSentCount ?? (ride.acceptedAt ? 1 : 0);
+        const notificationsSentCount =
+          prevSentCount + (shouldNotifyProximity ? 1 : 0) + (shouldNotifyArrived ? 1 : 0);
+
+        const nextLiveTracking: RideLiveTracking = {
+          rideId: ride.id,
+          passengerId: ride.passengerId,
+          driverId: ride.driverId || currentUser?.uid || '',
+          lat: driverLocation.lat,
+          lng: driverLocation.lng,
+          accuracyMeters: Math.max(0, Math.round(accuracyMeters)),
+          speedMps,
+          heading,
+          status: effectiveStatus,
+          trackingActive: true,
+          distanceToPickupMeters,
+          distanceToDestMeters,
+          etaMinutes,
+          etaDistanceKm,
+          etaUnavailable,
+          etaUpdatedAt,
+          updatesCount,
+          skippedStaticCount,
+          skippedLowAccuracyCount,
+          gpsFailuresCount,
+          intervalSumMs,
+          intervalCount,
+          notificationsSentCount,
+          consecutiveArrivalReadings,
+          updatedAt: nowIso,
+          expiresAt: computeRideHistoryExpiresAtIso(),
+        };
+
+        const extraNotifs: AppNotification[] = [];
+        if (shouldNotifyProximity) {
+          extraNotifs.push({
+            id: generateSafeId('notif'),
+            userId: ride.passengerId,
+            title: PROXIMITY_PUSH_TITLE,
+            body: PROXIMITY_PUSH_BODY,
+            type: 'driver_nearby',
+            rideId: ride.id,
+            read: false,
+            createdAt: nowIso,
+            expiresAt: computeNotificationExpiresAtIso(),
+          });
+        }
+        if (shouldNotifyArrived) {
+          extraNotifs.push({
+            id: generateSafeId('notif'),
+            userId: ride.passengerId,
+            title: ARRIVED_PUSH_TITLE,
+            body: ARRIVED_PUSH_BODY,
+            type: 'driver_arrived',
+            rideId: ride.id,
+            read: false,
+            createdAt: nowIso,
+            expiresAt: computeNotificationExpiresAtIso(),
+          });
+        }
+
+        return {
+          ...prev,
+          liveTrackings: {
+            ...prev.liveTrackings,
+            [ride.id]: nextLiveTracking,
+          },
+          rides: isMilestoneRideWrite
+            ? prev.rides.map((r) =>
+                r.id === ride.id
+                  ? {
+                      ...r,
+                      driverLocation,
+                      driverLocationUpdatedAt: nowIso,
+                      lastDriverGpsAccuracyMeters: Math.max(0, Math.round(accuracyMeters)),
+                      status: nextStatus || r.status,
+                      proximityNotifiedAt: shouldNotifyProximity
+                        ? nowIso
+                        : r.proximityNotifiedAt,
+                      arrivedNotifiedAt: shouldNotifyArrived ? nowIso : r.arrivedNotifiedAt,
+                      trackingMetrics: trackingMetrics || r.trackingMetrics,
+                    }
+                  : r
+              )
+            : prev.rides,
+          notifications:
+            extraNotifs.length > 0
+              ? [...extraNotifs, ...prev.notifications]
+              : prev.notifications,
+        };
+      });
+      return;
+    }
+
+    const baseNotifCount = fbLiveTracking?.rideId === ride.id
+      ? fbLiveTracking.notificationsSentCount
+      : ride.acceptedAt
+        ? 1
+        : 0;
+    const notificationsSentCount =
+      baseNotifCount + (shouldNotifyProximity ? 1 : 0) + (shouldNotifyArrived ? 1 : 0);
+
+    // 5.2 Single mutable document update in rideTracking/{rideId}
+    await upsertRideLiveTracking({
+      rideId: ride.id,
+      passengerId: ride.passengerId,
+      driverId: ride.driverId || currentUser?.uid || '',
+      lat: driverLocation.lat,
+      lng: driverLocation.lng,
+      accuracyMeters,
+      speedMps,
+      heading,
+      status: effectiveStatus,
+      trackingActive: true,
+      distanceToPickupMeters,
+      distanceToDestMeters,
+      etaMinutes,
+      etaDistanceKm,
+      etaUnavailable,
+      etaUpdatedAt,
+      updatesCount,
+      skippedStaticCount,
+      skippedLowAccuracyCount,
+      gpsFailuresCount,
+      intervalSumMs,
+      intervalCount,
+      notificationsSentCount,
+      consecutiveArrivalReadings,
+    }).catch(() => {});
+
+    // Only write to rides/{rideId} when a milestone status/push transition occurs
+    if (isMilestoneRideWrite) {
+      await updateDriverApproachTracking({
+        rideId: ride.id,
+        driverLocation,
+        accuracyMeters,
+        nextStatus,
+        markProximityNotified: shouldNotifyProximity,
+        markArrivedNotified: shouldNotifyArrived,
+        trackingMetrics,
+      });
+    }
+
+    // 5.6 OneSignal push ONLY on important milestones (driver_nearby / driver_arrived)
+    if (shouldNotifyProximity) {
+      createNotificationRecord({
+        userId: ride.passengerId,
+        title: PROXIMITY_PUSH_TITLE,
+        body: PROXIMITY_PUSH_BODY,
+        type: 'driver_nearby',
+        rideId: ride.id,
+      }).catch(() => {});
+      dispatchOneSignalPush({
+        eventType: 'driver_nearby',
+        title: PROXIMITY_PUSH_TITLE,
+        body: PROXIMITY_PUSH_BODY,
+        externalUserIds: [ride.passengerId],
+        rideId: ride.id,
+        idempotencyKey: `proximity-${ride.id}`,
+      }).catch(() => {});
+    }
+
+    if (shouldNotifyArrived) {
+      createNotificationRecord({
+        userId: ride.passengerId,
+        title: ARRIVED_PUSH_TITLE,
+        body: ARRIVED_PUSH_BODY,
+        type: 'driver_arrived',
+        rideId: ride.id,
+      }).catch(() => {});
+      dispatchOneSignalPush({
+        eventType: 'driver_arrived',
+        title: ARRIVED_PUSH_TITLE,
+        body: ARRIVED_PUSH_BODY,
+        externalUserIds: [ride.passengerId],
+        rideId: ride.id,
+        idempotencyKey: `arrived-${ride.id}`,
+      }).catch(() => {});
+    }
+  };
+
+  const buildFinalTrackingMetrics = (
+    ride: Ride,
+    liveTracking: RideLiveTracking | null | undefined,
+    extraNotifications = 0
+  ): RideTrackingMetrics | undefined => {
+    const source = liveTracking && liveTracking.rideId === ride.id ? liveTracking : null;
+    if (!source) return ride.trackingMetrics;
+    const notificationsSentCount = source.notificationsSentCount + extraNotifications;
+    const avgIntervalSeconds =
+      source.intervalCount > 0
+        ? Number((source.intervalSumMs / source.intervalCount / 1000).toFixed(1))
+        : 0;
+    return {
+      updatesCount: source.updatesCount,
+      skippedCount: source.skippedStaticCount + source.skippedLowAccuracyCount,
+      skippedStaticCount: source.skippedStaticCount,
+      skippedLowAccuracyCount: source.skippedLowAccuracyCount,
+      gpsFailuresCount: source.gpsFailuresCount,
+      notificationsSentCount,
+      avgIntervalSeconds,
+      estimatedWrites: source.updatesCount + notificationsSentCount + 1,
+      estimatedReads: source.updatesCount + 2,
+    };
+  };
+
   const handleAdvanceRideStatus = async (
     ride: Ride,
     nextStatus: RideStatus,
     location?: { lat: number; lng: number }
   ) => {
     if (!canTransitionRideStatus(ride.status, nextStatus)) return;
+    const milestonePushType =
+      nextStatus === 'completed'
+        ? ('ride_completed' as const)
+        : nextStatus === 'in_progress'
+          ? ('ride_started' as const)
+          : nextStatus === 'driver_arrived'
+            ? ('driver_arrived' as const)
+            : nextStatus === 'driver_nearby'
+              ? ('driver_nearby' as const)
+              : null;
+
     if (envMode === 'sandbox') {
       const nowIso = new Date().toISOString();
       setSandbox((prev) => {
+        const currentLt = prev.liveTrackings[ride.id];
+        const finalMetrics = buildFinalTrackingMetrics(
+          ride,
+          currentLt,
+          milestonePushType ? 1 : 0
+        );
         const updatedRides = prev.rides.map((r) => {
           if (r.id !== ride.id) return r;
           return {
             ...r,
             status: nextStatus,
             driverLocation: location || r.driverLocation,
+            driverLocationUpdatedAt: location ? nowIso : r.driverLocationUpdatedAt,
             startedAt: nextStatus === 'in_progress' ? nowIso : r.startedAt,
             completedAt: nextStatus === 'completed' ? nowIso : r.completedAt,
             historyExpiresAt:
@@ -683,38 +1319,56 @@ export default function App() {
                 : r.historyExpiresAt,
             finalPrice: nextStatus === 'completed' ? r.estimatedPrice : r.finalPrice,
             paymentStatus: nextStatus === 'completed' ? ('paid' as const) : r.paymentStatus,
+            trackingMetrics: finalMetrics || r.trackingMetrics,
           };
         });
-        const notif: AppNotification = {
-          id: generateSafeId('notif'),
-          userId: ride.passengerId,
-          title: RIDE_STATUS_LABELS[nextStatus],
-          body: `Atualização da corrida #${ride.id.slice(-6)}: ${RIDE_STATUS_LABELS[nextStatus]}.`,
-          type:
-            nextStatus === 'completed'
-              ? 'ride_completed'
-              : nextStatus === 'in_progress'
-                ? 'ride_started'
-                : nextStatus === 'driver_arrived'
-                  ? 'driver_arrived'
-                  : 'driver_arriving',
-          rideId: ride.id,
-          read: false,
-          createdAt: nowIso,
-          expiresAt: computeNotificationExpiresAtIso(),
-        };
+        const nextLiveTrackings = currentLt
+          ? {
+              ...prev.liveTrackings,
+              [ride.id]: {
+                ...currentLt,
+                status: nextStatus,
+                trackingActive: nextStatus !== 'completed',
+                notificationsSentCount:
+                  currentLt.notificationsSentCount + (milestonePushType ? 1 : 0),
+                updatedAt: nowIso,
+              },
+            }
+          : prev.liveTrackings;
+
+        const notif: AppNotification | null = milestonePushType
+          ? {
+              id: generateSafeId('notif'),
+              userId: ride.passengerId,
+              title: RIDE_STATUS_LABELS[nextStatus],
+              body: `Atualização da corrida #${ride.id.slice(-6)}: ${RIDE_STATUS_LABELS[nextStatus]}.`,
+              type: milestonePushType,
+              rideId: ride.id,
+              read: false,
+              createdAt: nowIso,
+              expiresAt: computeNotificationExpiresAtIso(),
+            }
+          : null;
+
         return {
           ...prev,
           rides: updatedRides,
+          liveTrackings: nextLiveTrackings,
           rideMessages:
             nextStatus === 'completed'
               ? prev.rideMessages.filter((m) => m.rideId !== ride.id)
               : prev.rideMessages,
-          notifications: [notif, ...prev.notifications],
+          notifications: notif ? [notif, ...prev.notifications] : prev.notifications,
         };
       });
       return;
     }
+
+    const trackingMetrics = buildFinalTrackingMetrics(
+      ride,
+      fbLiveTracking,
+      milestonePushType ? 1 : 0
+    );
 
     await advanceRideStatus({
       rideId: ride.id,
@@ -722,6 +1376,7 @@ export default function App() {
       nextStatus,
       finalPrice: nextStatus === 'completed' ? ride.estimatedPrice : undefined,
       driverLocation: location,
+      trackingMetrics,
     });
     if (nextStatus === 'completed' && currentUser) {
       deleteRideChatMessages({
@@ -730,28 +1385,23 @@ export default function App() {
         uid: currentUser.uid,
       }).catch(() => {});
     }
-    const eventType =
-      nextStatus === 'completed'
-        ? 'ride_completed'
-        : nextStatus === 'in_progress'
-          ? 'ride_started'
-          : nextStatus === 'driver_arrived'
-            ? 'driver_arrived'
-            : 'driver_arriving';
-    await createNotificationRecord({
-      userId: ride.passengerId,
-      title: RIDE_STATUS_LABELS[nextStatus],
-      body: `Sua corrida foi atualizada para: ${RIDE_STATUS_LABELS[nextStatus]}.`,
-      type: eventType,
-      rideId: ride.id,
-    });
-    dispatchOneSignalPush({
-      eventType,
-      title: RIDE_STATUS_LABELS[nextStatus],
-      body: `Sua corrida foi atualizada para: ${RIDE_STATUS_LABELS[nextStatus]}.`,
-      externalUserIds: [ride.passengerId],
-      rideId: ride.id,
-    }).catch(() => {});
+    if (milestonePushType) {
+      await createNotificationRecord({
+        userId: ride.passengerId,
+        title: RIDE_STATUS_LABELS[nextStatus],
+        body: `Sua corrida foi atualizada para: ${RIDE_STATUS_LABELS[nextStatus]}.`,
+        type: milestonePushType,
+        rideId: ride.id,
+      });
+      dispatchOneSignalPush({
+        eventType: milestonePushType,
+        title: RIDE_STATUS_LABELS[nextStatus],
+        body: `Sua corrida foi atualizada para: ${RIDE_STATUS_LABELS[nextStatus]}.`,
+        externalUserIds: [ride.passengerId],
+        rideId: ride.id,
+        idempotencyKey: `${milestonePushType}-${ride.id}`,
+      }).catch(() => {});
+    }
   };
 
   const handleCancelRide = async (
@@ -763,6 +1413,10 @@ export default function App() {
       const nowIso = new Date().toISOString();
       setSandbox((prev) => {
         const target = prev.rides.find((r) => r.id === rideId);
+        const currentLt = prev.liveTrackings[rideId];
+        const finalMetrics = target
+          ? buildFinalTrackingMetrics(target, currentLt, target.driverId ? 1 : 0)
+          : undefined;
         const updatedRides = prev.rides.map((r) =>
           r.id === rideId
             ? {
@@ -772,6 +1426,7 @@ export default function App() {
                 cancelledBy,
                 cancelledAt: nowIso,
                 historyExpiresAt: computeRideHistoryExpiresAtIso(),
+                trackingMetrics: finalMetrics || r.trackingMetrics,
               }
             : r
         );
@@ -796,14 +1451,32 @@ export default function App() {
         return {
           ...prev,
           rides: updatedRides,
+          liveTrackings: currentLt
+            ? {
+                ...prev.liveTrackings,
+                [rideId]: {
+                  ...currentLt,
+                  status: 'cancelled',
+                  trackingActive: false,
+                  notificationsSentCount:
+                    currentLt.notificationsSentCount + (notifyTargetUid ? 1 : 0),
+                  updatedAt: nowIso,
+                },
+              }
+            : prev.liveTrackings,
           rideMessages: prev.rideMessages.filter((m) => m.rideId !== rideId),
           notifications: nextNotifs,
         };
       });
       return;
     }
-    await cancelRideRequest({ rideId, cancelledBy, reason });
-    const cancelledRide = [...fbPassengerRides, ...fbDriverRides].find((r) => r.id === rideId);
+    const cancelledRide = [...fbPassengerRides, ...fbDriverRides].find(
+      (r) => r.id === rideId
+    );
+    const trackingMetrics = cancelledRide
+      ? buildFinalTrackingMetrics(cancelledRide, fbLiveTracking, cancelledRide.driverId ? 1 : 0)
+      : undefined;
+    await cancelRideRequest({ rideId, cancelledBy, reason, trackingMetrics });
     if (currentUser && cancelledRide?.driverId) {
       deleteRideChatMessages({
         rideId,
@@ -820,6 +1493,7 @@ export default function App() {
         body: `Motivo informado: ${reason}`,
         externalUserIds: [notifyUid],
         rideId,
+        idempotencyKey: `cancelled-${rideId}`,
       }).catch(() => {});
     }
   };
@@ -884,39 +1558,131 @@ export default function App() {
     if (!currentUser) return;
     if (envMode === 'sandbox') {
       const nowIso = new Date().toISOString();
-      const newRating: RatingRecord = {
-        id: generateSafeId('rat'),
-        rideId: params.rideId,
-        passengerId: currentUser.uid,
-        driverId: params.driverId,
-        score: params.score,
-        comment: params.comment,
-        createdAt: nowIso,
-      };
+      const ratingId = `rat_p_${params.rideId}`;
       setSandbox((prev) => {
+        if (prev.ratings.some((r) => r.id === ratingId)) {
+          return prev;
+        }
+        const newRating: RatingRecord = {
+          id: ratingId,
+          rideId: params.rideId,
+          passengerId: currentUser.uid,
+          driverId: params.driverId,
+          raterRole: 'passenger',
+          targetUserId: params.driverId,
+          raterName: currentUser.name,
+          score: params.score,
+          comment: params.comment,
+          createdAt: nowIso,
+        };
         const allDriverRatings = [
           newRating,
-          ...prev.ratings.filter((r) => r.driverId === params.driverId),
+          ...prev.ratings.filter(
+            (r) => r.driverId === params.driverId && (r.raterRole || 'passenger') === 'passenger'
+          ),
         ];
         const avg =
           allDriverRatings.reduce((s, r) => s + r.score, 0) / allDriverRatings.length;
+        const nextAvg = Number(avg.toFixed(1));
+        const otherSummaries = prev.userRatings.filter((u) => u.uid !== params.driverId);
         return {
           ...prev,
           ratings: [newRating, ...prev.ratings],
+          userRatings: [
+            {
+              uid: params.driverId,
+              averageRating: nextAvg,
+              totalRatings: allDriverRatings.length,
+              updatedAt: nowIso,
+            },
+            ...otherSummaries,
+          ],
           rides: prev.rides.map((r) =>
-            r.id === params.rideId ? { ...r, rated: true } : r
+            r.id === params.rideId ? { ...r, rated: true, passengerRated: true } : r
           ),
           drivers: prev.drivers.map((d) =>
-            d.uid === params.driverId ? { ...d, rating: Number(avg.toFixed(1)) } : d
+            d.uid === params.driverId ? { ...d, rating: nextAvg } : d
           ),
         };
       });
       return;
     }
-    await submitDriverRating({
+    await submitBidirectionalRating({
       rideId: params.rideId,
       passengerId: currentUser.uid,
       driverId: params.driverId,
+      raterRole: 'passenger',
+      raterName: currentUser.name,
+      score: params.score,
+      comment: params.comment,
+    });
+  };
+
+  const handleSubmitPassengerRating = async (params: {
+    rideId: string;
+    passengerId: string;
+    score: number;
+    comment: string;
+  }) => {
+    if (!currentUser) return;
+    if (envMode === 'sandbox') {
+      const nowIso = new Date().toISOString();
+      const ratingId = `rat_d_${params.rideId}`;
+      setSandbox((prev) => {
+        if (prev.ratings.some((r) => r.id === ratingId)) {
+          return prev;
+        }
+        const newRating: RatingRecord = {
+          id: ratingId,
+          rideId: params.rideId,
+          passengerId: params.passengerId,
+          driverId: currentUser.uid,
+          raterRole: 'driver',
+          targetUserId: params.passengerId,
+          raterName: currentUser.name,
+          score: params.score,
+          comment: params.comment,
+          createdAt: nowIso,
+        };
+        const allPassengerRatings = [
+          newRating,
+          ...prev.ratings.filter(
+            (r) => r.passengerId === params.passengerId && r.raterRole === 'driver'
+          ),
+        ];
+        const avg = Number(
+          (
+            allPassengerRatings.reduce((s, r) => s + r.score, 0) /
+            allPassengerRatings.length
+          ).toFixed(2)
+        );
+        const otherSummaries = prev.userRatings.filter((u) => u.uid !== params.passengerId);
+        return {
+          ...prev,
+          ratings: [newRating, ...prev.ratings],
+          userRatings: [
+            {
+              uid: params.passengerId,
+              averageRating: avg,
+              totalRatings: allPassengerRatings.length,
+              updatedAt: nowIso,
+            },
+            ...otherSummaries,
+          ],
+          rides: prev.rides.map((r) =>
+            r.id === params.rideId ? { ...r, driverRated: true } : r
+          ),
+        };
+      });
+      return;
+    }
+
+    await submitBidirectionalRating({
+      rideId: params.rideId,
+      passengerId: params.passengerId,
+      driverId: currentUser.uid,
+      raterRole: 'driver',
+      raterName: currentUser.name,
       score: params.score,
       comment: params.comment,
     });
@@ -928,6 +1694,10 @@ export default function App() {
     gpsActive = true
   ) => {
     if (!currentUser) return;
+    if (online && !canDriverOperate(currentDriver, currentUser)) {
+      return;
+    }
+
     if (envMode === 'sandbox') {
       setSandbox((prev) => ({
         ...prev,
@@ -972,6 +1742,23 @@ export default function App() {
     gpsActive: boolean
   ) => {
     if (!currentUser || activeRole !== 'driver' || !currentDriver.online) return;
+    if (!canDriverOperate(currentDriver, currentUser)) return;
+    const nowMs = Date.now();
+    const prevPresence = lastDriverPresenceRef.current;
+    if (prevPresence) {
+      const movedMeters = calculateDirectDistanceMeters(prevPresence, location);
+      const elapsedMs = nowMs - prevPresence.atMs;
+      // Avoid redundant Firestore presence writes when idle/stationary
+      if (movedMeters < 50 && elapsedMs < 45_000 && prevPresence.gpsActive === gpsActive) {
+        return;
+      }
+    }
+    lastDriverPresenceRef.current = {
+      lat: location.lat,
+      lng: location.lng,
+      gpsActive,
+      atMs: nowMs,
+    };
     if (envMode === 'sandbox') {
       setSandbox((prev) => ({
         ...prev,
@@ -1004,28 +1791,109 @@ export default function App() {
 
   const handleSaveVehicle = async (vehicleData: Omit<Vehicle, 'id' | 'driverId'>) => {
     if (!currentUser) return;
-    const vehicleType: VehicleCategory = vehicleData.vehicleType === 'moto' ? 'moto' : 'car';
-    const categoryLabel = vehicleType === 'moto' ? 'Moto' : 'Carro';
+    const vehicleType: VehicleCategory =
+      vehicleData.vehicleType === 'moto' ? 'moto' : 'car';
+    const existingForCategory = currentDriverVehicles.find(
+      (v) => v.driverId === currentUser.uid && v.vehicleType === vehicleType
+    );
+
     if (envMode === 'sandbox') {
-      const summary = `${categoryLabel} · ${vehicleData.brand} ${vehicleData.model} · ${vehicleData.color} · ${vehicleData.plate.toUpperCase()} · Pirapemas - MA`;
-      setSandbox((prev) => ({
-        ...prev,
-        vehicles: prev.vehicles.map((v) =>
-          v.driverId === currentUser.uid ? { ...v, ...vehicleData, vehicleType } : v
-        ),
-        drivers: prev.drivers.map((d) =>
-          d.uid === currentUser.uid ? { ...d, vehicleSummary: summary } : d
-        ),
-      }));
+      const nowIso = new Date().toISOString();
+      const targetId = existingForCategory?.id || `veh_${vehicleType}_${currentUser.uid}`;
+      const nextVehicle: Vehicle = {
+        id: targetId,
+        driverId: currentUser.uid,
+        vehicleType,
+        brand: vehicleData.brand.trim(),
+        model: vehicleData.model.trim(),
+        color: vehicleData.color.trim(),
+        plate: vehicleData.plate.toUpperCase().trim(),
+        year: Number(vehicleData.year),
+      };
+      const summary = formatVehicleSummary(nextVehicle);
+      setSandbox((prev) => {
+        const exists = prev.vehicles.some((v) => v.id === targetId);
+        const updatedVehicles = exists
+          ? prev.vehicles.map((v) => (v.id === targetId ? nextVehicle : v))
+          : [...prev.vehicles, nextVehicle];
+        return {
+          ...prev,
+          vehicles: updatedVehicles,
+          drivers: prev.drivers.map((d) => {
+            if (d.uid !== currentUser.uid) return d;
+            const currentActive = d.activeVehicleType || vehicleType;
+            const shouldUpdateActive = !d.activeVehicleType || currentActive === vehicleType;
+            return {
+              ...d,
+              carVehicleId: vehicleType === 'car' ? targetId : d.carVehicleId,
+              motoVehicleId: vehicleType === 'moto' ? targetId : d.motoVehicleId,
+              activeVehicleType: currentActive,
+              vehicleId: shouldUpdateActive ? targetId : d.vehicleId,
+              vehicleSummary: shouldUpdateActive ? summary : d.vehicleSummary,
+              updatedAt: nowIso,
+            };
+          }),
+        };
+      });
       return;
     }
+
     await saveDriverAndVehicle({
       uid: currentUser.uid,
       name: currentUser.name,
       photoURL: currentUser.photoURL,
       vehicle: { ...vehicleData, vehicleType },
-      existingVehicleId: fbVehicle?.id,
+      existingVehicleId: existingForCategory?.id,
     });
+  };
+
+  const handleSwitchVehicleMode = async (
+    targetType: VehicleCategory,
+    hasActiveRide: boolean
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!currentUser) return { ok: false, error: 'Sessão inválida.' };
+    const { car, moto } = activeVehicleResolution;
+    const validation = canSwitchVehicleMode({
+      targetType,
+      carVehicle: car,
+      motoVehicle: moto,
+      hasActiveRide,
+    });
+    if (!validation.allowed) {
+      return { ok: false, error: validation.reason };
+    }
+    const targetVehicle = targetType === 'moto' ? moto : car;
+    if (!targetVehicle) {
+      return { ok: false, error: 'Veículo não encontrado.' };
+    }
+
+    if (envMode === 'sandbox') {
+      const nowIso = new Date().toISOString();
+      const summary = formatVehicleSummary(targetVehicle);
+      setSandbox((prev) => ({
+        ...prev,
+        drivers: prev.drivers.map((d) =>
+          d.uid === currentUser.uid
+            ? {
+                ...d,
+                activeVehicleType: targetType,
+                vehicleId: targetVehicle.id,
+                vehicleSummary: summary,
+                updatedAt: nowIso,
+              }
+            : d
+        ),
+      }));
+      return { ok: true };
+    }
+
+    await switchDriverActiveVehicle({
+      uid: currentUser.uid,
+      targetType,
+      vehicle: targetVehicle,
+      isOnline: Boolean(currentDriver.online),
+    });
+    return { ok: true };
   };
 
   const handleUpdateDriverPixKey = async (pixKey: string) => {
@@ -1167,9 +2035,7 @@ export default function App() {
 
     return {
       ok: true,
-      message: browserSent
-        ? 'Alerta exibido neste aparelho!'
-        : 'Alerta exibido no aplicativo!',
+      message: browserSent ? 'Alerta exibido neste aparelho!' : 'Alerta exibido no aplicativo!',
     };
   };
 
@@ -1230,6 +2096,350 @@ export default function App() {
     };
   };
 
+  const handleSubmitReport = async (payload: {
+    rideId: string;
+    reporterId: string;
+    reporterName: string;
+    reporterRole: 'passenger' | 'driver';
+    reportedUserId: string;
+    reportedUserName: string;
+    reportedUserRole: 'passenger' | 'driver';
+    category: ReportCategory;
+    description: string;
+    evidenceText?: string;
+    evidenceDataUrl?: string;
+  }) => {
+    if (!payload.reporterId || !payload.reportedUserId) {
+      throw new Error('Identificação dos envolvidos é obrigatória para registrar denúncia.');
+    }
+    if (envMode === 'sandbox') {
+      const nowIso = new Date().toISOString();
+      const newReport: ReportRecord = {
+        id: generateSafeId('rep'),
+        ...payload,
+        status: 'open',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      setSandbox((prev) => ({
+        ...prev,
+        reports: [newReport, ...prev.reports],
+      }));
+      return;
+    }
+    await submitReport(payload);
+  };
+
+  const handleReviewDriverApproval = async (params: {
+    driverId: string;
+    driverName: string;
+    decision: Exclude<DriverApprovalStatus, 'pending_approval'>;
+    notes?: string;
+  }) => {
+    if (!currentUser) return;
+    const nowIso = new Date().toISOString();
+
+    if (envMode === 'sandbox') {
+      setSandbox((prev) => {
+        const targetDriver = prev.drivers.find((d) => d.uid === params.driverId);
+        const alreadyApprovedSameVersion =
+          params.decision === 'approved' &&
+          targetDriver?.approvalStatus === 'approved' &&
+          sentApprovalNotifRef.current.has(`sb_${params.driverId}`);
+
+        const nextNotifs =
+          params.decision === 'approved' && !alreadyApprovedSameVersion
+            ? (sentApprovalNotifRef.current.add(`sb_${params.driverId}`),
+              [
+                {
+                  id: generateSafeId('notif'),
+                  userId: params.driverId,
+                  title: DRIVER_APPROVED_PUSH_TITLE,
+                  body: DRIVER_APPROVED_PUSH_BODY,
+                  type: 'driver_approved' as const,
+                  read: false,
+                  createdAt: nowIso,
+                  expiresAt: computeNotificationExpiresAtIso(),
+                },
+                ...prev.notifications,
+              ])
+            : prev.notifications;
+
+        if (params.decision !== 'approved') {
+          sentApprovalNotifRef.current.delete(`sb_${params.driverId}`);
+        }
+
+        const log: AdminAuditLog = {
+          id: generateSafeId('aud'),
+          actionType:
+            params.decision === 'approved'
+              ? 'driver_approved'
+              : params.decision === 'rejected'
+                ? 'driver_rejected'
+                : 'driver_correction_requested',
+          targetUserId: params.driverId,
+          targetUserName: params.driverName,
+          relatedId: params.driverId,
+          adminId: currentUser.uid,
+          adminEmail: currentUser.email,
+          summary:
+            params.decision === 'approved'
+              ? `Motorista ${params.driverName} aprovado para operar no PiraMobi.`
+              : params.decision === 'rejected'
+                ? `Cadastro do motorista ${params.driverName} rejeitado.`
+                : `Solicitada correção de cadastro para ${params.driverName}.`,
+          details: params.notes || '',
+          createdAt: nowIso,
+        };
+
+        return {
+          ...prev,
+          drivers: prev.drivers.map((d) =>
+            d.uid === params.driverId
+              ? {
+                  ...d,
+                  approvalStatus: params.decision,
+                  reviewedAt: nowIso,
+                  reviewedBy: currentUser.uid,
+                  reviewedByName: currentUser.name,
+                  reviewNotes: params.notes || '',
+                  online: params.decision === 'approved' ? d.online : false,
+                  available: params.decision === 'approved' ? d.available : false,
+                  updatedAt: nowIso,
+                }
+              : d
+          ),
+          notifications: nextNotifs,
+          adminAuditLogs: [log, ...prev.adminAuditLogs],
+        };
+      });
+      return;
+    }
+
+    const existingDriver = fbAdminDrivers.find((d) => d.uid === params.driverId);
+    const wasAlreadyApproved = existingDriver?.approvalStatus === 'approved';
+
+    await reviewDriverApproval({
+      driverId: params.driverId,
+      driverName: params.driverName,
+      decision: params.decision,
+      adminId: currentUser.uid,
+      adminEmail: currentUser.email,
+      adminName: currentUser.name,
+      notes: params.notes,
+    });
+
+    if (params.decision === 'approved' && !wasAlreadyApproved) {
+      const approvalKey = `fb_approved_${params.driverId}`;
+      if (!sentApprovalNotifRef.current.has(approvalKey)) {
+        sentApprovalNotifRef.current.add(approvalKey);
+        await createNotificationRecord({
+          userId: params.driverId,
+          title: DRIVER_APPROVED_PUSH_TITLE,
+          body: DRIVER_APPROVED_PUSH_BODY,
+          type: 'driver_approved',
+        }).catch(() => {});
+        dispatchOneSignalPush(
+          getApprovalPushPayload({
+            driverId: params.driverId,
+            reviewedAt: nowIso,
+          })
+        ).catch(() => {});
+      }
+    } else if (params.decision !== 'approved') {
+      sentApprovalNotifRef.current.delete(`fb_approved_${params.driverId}`);
+    }
+  };
+
+  const handleUpdateReportReview = async (params: {
+    reportId: string;
+    status: ReportStatus;
+    adminNotes: string;
+    targetUserId: string;
+    targetUserName: string;
+  }) => {
+    if (!currentUser) return;
+    if (envMode === 'sandbox') {
+      const nowIso = new Date().toISOString();
+      const log: AdminAuditLog = {
+        id: generateSafeId('aud'),
+        actionType: 'report_status_updated',
+        targetUserId: params.targetUserId,
+        targetUserName: params.targetUserName,
+        relatedId: params.reportId,
+        adminId: currentUser.uid,
+        adminEmail: currentUser.email,
+        summary: `Denúncia ${params.reportId} alterada para "${params.status}".`,
+        details: params.adminNotes,
+        createdAt: nowIso,
+      };
+      setSandbox((prev) => ({
+        ...prev,
+        reports: prev.reports.map((r) =>
+          r.id === params.reportId
+            ? {
+                ...r,
+                status: params.status,
+                adminNotes: params.adminNotes,
+                reviewedBy: currentUser.uid,
+                reviewedByName: currentUser.name,
+                reviewedAt: nowIso,
+                updatedAt: nowIso,
+              }
+            : r
+        ),
+        adminAuditLogs: [log, ...prev.adminAuditLogs],
+      }));
+      return;
+    }
+
+    await updateReportReview({
+      reportId: params.reportId,
+      status: params.status,
+      adminNotes: params.adminNotes,
+      adminId: currentUser.uid,
+      adminEmail: currentUser.email,
+      adminName: currentUser.name,
+      targetUserId: params.targetUserId,
+      targetUserName: params.targetUserName,
+    });
+  };
+
+  const handleApplyModerationPenalty = async (params: {
+    targetUserId: string;
+    targetUserName: string;
+    targetRole: UserRole;
+    penaltyType: ModerationPenaltyType | 'reactivate';
+    reason: string;
+    startsAtIso?: string;
+    endsAtIso?: string;
+    relatedReportId?: string;
+  }) => {
+    if (!currentUser) return;
+    const nowIso = new Date().toISOString();
+
+    if (envMode === 'sandbox') {
+      const mapped =
+        params.penaltyType === 'reactivate'
+          ? {
+              active: true,
+              moderationStatus: 'active' as const,
+              moderationReason: params.reason,
+              moderationStartsAt: undefined,
+              moderationEndsAt: undefined,
+              moderationUpdatedAt: nowIso,
+              moderationUpdatedBy: currentUser.uid,
+            }
+          : mapPenaltyToUserModeration({
+              penaltyType: params.penaltyType,
+              reason: params.reason,
+              startsAt: params.startsAtIso,
+              endsAt: params.endsAtIso,
+              adminId: currentUser.uid,
+              nowIso,
+            });
+
+      const log: AdminAuditLog = {
+        id: generateSafeId('aud'),
+        actionType:
+          params.penaltyType === 'reactivate' ? 'account_reactivated' : 'penalty_applied',
+        targetUserId: params.targetUserId,
+        targetUserName: params.targetUserName,
+        relatedId: params.relatedReportId || params.targetUserId,
+        adminId: currentUser.uid,
+        adminEmail: currentUser.email,
+        summary:
+          params.penaltyType === 'reactivate'
+            ? `Conta de ${params.targetUserName} reativada pelo administrador.`
+            : `Medida "${params.penaltyType}" aplicada a ${params.targetUserName}.`,
+        details: params.reason,
+        createdAt: nowIso,
+      };
+
+      const moderationNotif: AppNotification = {
+        id: generateSafeId('notif'),
+        userId: params.targetUserId,
+        title:
+          params.penaltyType === 'reactivate'
+            ? 'Conta reativada no PiraMobi'
+            : 'Comunicado administrativo da conta',
+        body: params.reason,
+        type: 'moderation_notice',
+        read: false,
+        createdAt: nowIso,
+        expiresAt: computeNotificationExpiresAtIso(),
+      };
+
+      setSandbox((prev) => ({
+        ...prev,
+        users: prev.users.map((u) =>
+          u.uid === params.targetUserId
+            ? {
+                ...u,
+                active: mapped.active,
+                moderationStatus: mapped.moderationStatus,
+                moderationReason: mapped.moderationReason,
+                moderationStartsAt: mapped.moderationStartsAt,
+                moderationEndsAt: mapped.moderationEndsAt,
+                moderationUpdatedAt: mapped.moderationUpdatedAt,
+                moderationUpdatedBy: mapped.moderationUpdatedBy,
+              }
+            : u
+        ),
+        drivers: prev.drivers.map((d) =>
+          d.uid === params.targetUserId && !mapped.active
+            ? { ...d, online: false, available: false, updatedAt: nowIso }
+            : d
+        ),
+        reports:
+          params.relatedReportId && params.penaltyType !== 'reactivate'
+            ? prev.reports.map((r) =>
+                r.id === params.relatedReportId
+                  ? {
+                      ...r,
+                      status: 'upheld' as ReportStatus,
+                      penaltyApplied: params.penaltyType as ModerationPenaltyType,
+                      penaltyStartsAt: params.startsAtIso,
+                      penaltyEndsAt: params.endsAtIso,
+                      reviewedBy: currentUser.uid,
+                      reviewedByName: currentUser.name,
+                      reviewedAt: nowIso,
+                      updatedAt: nowIso,
+                    }
+                  : r
+              )
+            : prev.reports,
+        notifications: [moderationNotif, ...prev.notifications],
+        adminAuditLogs: [log, ...prev.adminAuditLogs],
+      }));
+      return;
+    }
+
+    await applyUserModerationPenalty({
+      targetUserId: params.targetUserId,
+      targetUserName: params.targetUserName,
+      targetRole: params.targetRole,
+      penaltyType: params.penaltyType,
+      reason: params.reason,
+      startsAtIso: params.startsAtIso,
+      endsAtIso: params.endsAtIso,
+      relatedReportId: params.relatedReportId,
+      adminId: currentUser.uid,
+      adminEmail: currentUser.email,
+      adminName: currentUser.name,
+    });
+
+    await createNotificationRecord({
+      userId: params.targetUserId,
+      title:
+        params.penaltyType === 'reactivate'
+          ? 'Conta reativada no PiraMobi'
+          : 'Comunicado administrativo da conta',
+      body: params.reason,
+      type: 'moderation_notice',
+    }).catch(() => {});
+  };
+
   const handleUpdateSettings = async (next: TariffSettings) => {
     if (envMode === 'sandbox') {
       setSandbox((prev) => ({
@@ -1245,7 +2455,15 @@ export default function App() {
     if (envMode === 'sandbox') {
       setSandbox((prev) => ({
         ...prev,
-        users: prev.users.map((u) => (u.uid === uid ? { ...u, active } : u)),
+        users: prev.users.map((u) =>
+          u.uid === uid
+            ? {
+                ...u,
+                active,
+                moderationStatus: active ? 'active' : 'suspended',
+              }
+            : u
+        ),
       }));
       return;
     }
@@ -1359,24 +2577,48 @@ export default function App() {
     );
   }
 
-  // Blocked user screen
-  if (!currentUser.active && activeRole !== 'admin') {
+  // --- Hard Security Gates for Restricted / Unapproved Accounts in Production ---
+  const userIsRestricted = isUserCurrentlyRestricted(currentUser) && activeRole !== 'admin';
+  const driverPendingApproval =
+    activeRole === 'driver' && !canDriverOperate(currentDriver, currentUser);
+
+  if (envMode === 'firebase' && userIsRestricted) {
     return (
-      <div className="min-h-screen pm-canvas flex items-center justify-center p-6">
-        <div className="max-w-md w-full pm-card border rounded-2xl p-6 space-y-4 text-center">
-          <h1 className="font-display text-xl font-bold">Conta suspensa</h1>
-          <p className="text-sm pm-text-muted">
-            Sua conta foi bloqueada temporariamente pela administração do PiraMobi Beta.
-          </p>
-          <button
-            type="button"
-            onClick={handleLogout}
-            className="w-full min-h-[44px] rounded-xl bg-[#2563EB] text-white text-sm font-semibold"
-          >
-            Sair da conta
-          </button>
-        </div>
-      </div>
+      <AccountRestrictedScreen
+        user={currentUser}
+        theme={theme}
+        onToggleTheme={handleToggleTheme}
+        onLogout={handleLogout}
+      />
+    );
+  }
+
+  if (envMode === 'firebase' && driverPendingApproval) {
+    return (
+      <DriverPendingApprovalScreen
+        user={currentUser}
+        driver={fbDriverProfile || currentDriver}
+        vehicle={currentVehicle}
+        theme={theme}
+        onToggleTheme={handleToggleTheme}
+        onRefreshStatus={async () => {
+          if (!fbAuthUser) return;
+          const fresh = await fetchUserProfile(fbAuthUser.uid);
+          if (fresh) setFbProfile(fresh);
+        }}
+        onResubmitCorrection={async (data) => {
+          await handleUpdateProfile({ name: data.name, phone: data.phone });
+          await saveDriverAndVehicle({
+            uid: currentUser.uid,
+            name: data.name,
+            photoURL: currentUser.photoURL,
+            vehicle: data.vehicle,
+            existingVehicleId: data.existingVehicleId,
+          });
+          await resubmitDriverForApproval(currentUser.uid);
+        }}
+        onLogout={handleLogout}
+      />
     );
   }
 
@@ -1403,9 +2645,12 @@ export default function App() {
   const activeOnlineDrivers: OnlineDriverPresence[] =
     envMode === 'sandbox'
       ? sandbox.drivers
-          .filter((d) => d.online && d.currentLocation)
+          .filter((d) => d.online && d.approvalStatus === 'approved' && d.currentLocation)
           .map((d) => {
-            const matchedVehicle = sandbox.vehicles.find((v) => v.driverId === d.uid);
+            const matchedVehicle = getActiveDriverVehicle(
+              sandbox.vehicles.filter((v) => v.driverId === d.uid),
+              d
+            ).activeVehicle;
             return {
               uid: d.uid,
               online: d.online,
@@ -1413,7 +2658,7 @@ export default function App() {
               gpsActive: true,
               lat: d.currentLocation!.lat,
               lng: d.currentLocation!.lng,
-              vehicleType: matchedVehicle?.vehicleType || 'car',
+              vehicleType: matchedVehicle?.vehicleType || d.activeVehicleType || 'car',
               vehicleLabel: d.vehicleSummary?.split(' · ').slice(0, 3).join(' · '),
               updatedAt: d.updatedAt,
             };
@@ -1428,13 +2673,25 @@ export default function App() {
   const visibleFbDriverRides = partitionRidesByRetention(fbDriverRides, retentionNowMs).kept;
   const visibleFbAdminRides = partitionRidesByRetention(fbAdminRides, retentionNowMs).kept;
 
+  const sandboxPassengerSummary: UserRatingSummary | null =
+    envMode === 'sandbox'
+      ? sandbox.userRatings.find((u) => u.uid === currentUser.uid) || null
+      : fbPassengerRatingSummary;
+
+  const sandboxPassengerReceivedRatings: RatingRecord[] =
+    envMode === 'sandbox'
+      ? sandbox.ratings.filter(
+          (r) => r.passengerId === currentUser.uid && r.raterRole === 'driver'
+        )
+      : fbPassengerReceivedRatings;
+
   return (
     <div className="min-h-screen pm-canvas flex flex-col">
       <NetworkAndPwaBar />
       <PushOptInBanner role={activeRole} onEnablePush={handleRegisterPushToken} />
 
       <PushActivationModal
-        open={canPromptFirstEntry && !pushPromptDismissed}
+        open={canPromptFirstEntry && !pushPromptDismissed && !driverPendingApproval && !userIsRestricted}
         role={activeRole}
         onActivate={handleRegisterPushToken}
         onDismissForNow={() => setPushPromptDismissed(true)}
@@ -1463,7 +2720,7 @@ export default function App() {
         </div>
       )}
 
-      {/* Top App Bar (Rich Dark Slate Header in both Light & Dark modes) */}
+      {/* Top App Bar */}
       <header className="sticky top-0 z-30 bg-[#0F172A] dark:bg-[#0B111C] text-white border-b border-slate-800 safe-pt">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
           {/* Zone 1: Brand */}
@@ -1546,7 +2803,7 @@ export default function App() {
 
       {/* Main Workspace */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 pt-4 sm:pt-6">
-        {/* Mobile-only Sandbox Role Switcher (never clips on 390px) */}
+        {/* Mobile-only Sandbox Role Switcher */}
         {envMode === 'sandbox' && (
           <div
             role="group"
@@ -1565,9 +2822,7 @@ export default function App() {
                 type="button"
                 onClick={() => setSandboxRole(r.id)}
                 className={`min-h-[38px] rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
-                  sandboxRole === r.id
-                    ? 'pm-subcard shadow-xs'
-                    : 'pm-text-muted'
+                  sandboxRole === r.id ? 'pm-subcard shadow-xs' : 'pm-text-muted'
                 }`}
               >
                 {r.label}
@@ -1575,84 +2830,228 @@ export default function App() {
             ))}
           </div>
         )}
-        {activeRole === 'passenger' && (
-          <PassengerWorkspace
-            user={currentUser}
-            rides={
-              envMode === 'sandbox'
-                ? visibleSandboxRides.filter((r) => r.passengerId === currentUser.uid)
-                : visibleFbPassengerRides
-            }
-            notifications={userNotifications}
-            pushTokens={userPushTokens}
-            onlineDrivers={activeOnlineDrivers}
-            settings={currentSettings}
-            onRequestRide={handleRequestRide}
-            onCancelRide={(rideId, reason) => handleCancelRide(rideId, reason, 'passenger')}
-            onSubmitRating={handleSubmitRating}
-            onMarkNotificationRead={handleMarkNotificationRead}
-            onUpdateProfile={handleUpdateProfile}
-            onRegisterPushToken={handleRegisterPushToken}
-            onRegisterExpoToken={handleRegisterExpoToken}
-            onSendTestPush={handleSendTestPush}
-            chatMessages={envMode === 'sandbox' ? sandbox.rideMessages : fbRideChatMessages}
-            onSendChatMessage={handleSendChatMessage}
-            theme={theme}
-            onToggleTheme={handleToggleTheme}
-          />
+
+        {/* Sandbox Driver Persona Selector (Approved vs Pending Approval) */}
+        {envMode === 'sandbox' && sandboxRole === 'driver' && (
+          <div className="mb-4 pm-card border rounded-2xl p-2.5 flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold pm-text-muted px-1">
+              Conta de motorista no Sandbox:
+            </span>
+            <div className="flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                onClick={() => setSandboxDriverUid('sandbox_driver_1')}
+                className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors ${
+                  sandboxDriverUid === 'sandbox_driver_1'
+                    ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                    : 'pm-subcard pm-text-muted'
+                }`}
+              >
+                Carlos Eduardo (Aprovado · Carro/Moto)
+              </button>
+              <button
+                type="button"
+                onClick={() => setSandboxDriverUid('sandbox_driver_pending')}
+                className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors ${
+                  sandboxDriverUid === 'sandbox_driver_pending'
+                    ? 'bg-amber-500 text-slate-950 border-amber-500'
+                    : 'pm-subcard pm-text-muted'
+                }`}
+              >
+                Raimundo Costa (Em análise / Pendente)
+              </button>
+            </div>
+          </div>
         )}
 
-        {activeRole === 'driver' && (
-          <DriverWorkspace
+        {userIsRestricted ? (
+          <AccountRestrictedScreen
+            user={currentUser}
+            theme={theme}
+            onToggleTheme={handleToggleTheme}
+            onLogout={handleLogout}
+          />
+        ) : driverPendingApproval ? (
+          <DriverPendingApprovalScreen
             user={currentUser}
             driver={currentDriver}
             vehicle={currentVehicle}
-            driverRides={
-              envMode === 'sandbox'
-                ? visibleSandboxRides.filter((r) => r.driverId === currentUser.uid)
-                : visibleFbDriverRides
-            }
-            openRides={
-              envMode === 'sandbox'
-                ? visibleSandboxRides.filter(
-                    (r) => r.status === 'requested' || r.status === 'searching_driver'
-                  )
-                : fbOpenRides
-            }
-            notifications={userNotifications}
-            pushTokens={userPushTokens}
-            onlineDrivers={activeOnlineDrivers}
-            onToggleOnline={handleToggleDriverOnline}
-            onSyncDriverGps={handleSyncDriverGps}
-            onAcceptRide={handleAcceptRide}
-            onDeclineRide={handleDeclineRide}
-            onAdvanceRideStatus={handleAdvanceRideStatus}
-            onCancelRide={(rideId, reason) => handleCancelRide(rideId, reason, 'driver')}
-            onSaveVehicle={handleSaveVehicle}
-            onUpdateProfile={handleUpdateProfile}
-            onUpdatePixKey={handleUpdateDriverPixKey}
-            onMarkNotificationRead={handleMarkNotificationRead}
-            onRegisterPushToken={handleRegisterPushToken}
-            onRegisterExpoToken={handleRegisterExpoToken}
-            onSendTestPush={handleSendTestPush}
-            chatMessages={envMode === 'sandbox' ? sandbox.rideMessages : fbRideChatMessages}
-            onSendChatMessage={handleSendChatMessage}
             theme={theme}
             onToggleTheme={handleToggleTheme}
+            onRefreshStatus={async () => {
+              setSandbox((prev) => ({ ...prev }));
+            }}
+            onResubmitCorrection={async (data) => {
+              await handleUpdateProfile({ name: data.name, phone: data.phone });
+              await handleSaveVehicle(data.vehicle);
+              setSandbox((prev) => ({
+                ...prev,
+                drivers: prev.drivers.map((d) =>
+                  d.uid === currentUser.uid
+                    ? {
+                        ...d,
+                        approvalStatus: 'pending_approval',
+                        submittedAt: new Date().toISOString(),
+                        online: false,
+                        available: false,
+                      }
+                    : d
+                ),
+              }));
+            }}
+            onLogout={handleLogout}
           />
-        )}
+        ) : (
+          <>
+            {activeRole === 'passenger' && (() => {
+              const passengerRidesList =
+                envMode === 'sandbox'
+                  ? visibleSandboxRides.filter((r) => r.passengerId === currentUser.uid)
+                  : visibleFbPassengerRides;
+              const passengerActiveRide = passengerRidesList.find(
+                (r) =>
+                  r.status === 'accepted' ||
+                  r.status === 'driver_en_route' ||
+                  r.status === 'driver_arriving' ||
+                  r.status === 'driver_nearby' ||
+                  r.status === 'driver_arrived' ||
+                  r.status === 'in_progress'
+              );
+              const passengerLiveTracking =
+                envMode === 'sandbox'
+                  ? passengerActiveRide
+                    ? sandbox.liveTrackings[passengerActiveRide.id] || null
+                    : null
+                  : fbLiveTracking;
+              return (
+                <PassengerWorkspace
+                  user={currentUser}
+                  rides={passengerRidesList}
+                  liveTracking={passengerLiveTracking}
+                  notifications={userNotifications}
+                  pushTokens={userPushTokens}
+                  onlineDrivers={activeOnlineDrivers}
+                  settings={currentSettings}
+                  onRequestRide={handleRequestRide}
+                  onCancelRide={(rideId, reason) =>
+                    handleCancelRide(rideId, reason, 'passenger')
+                  }
+                  onSubmitRating={handleSubmitRating}
+                  onMarkNotificationRead={handleMarkNotificationRead}
+                  onUpdateProfile={handleUpdateProfile}
+                  onRegisterPushToken={handleRegisterPushToken}
+                  onRegisterExpoToken={handleRegisterExpoToken}
+                  onSendTestPush={handleSendTestPush}
+                  receivedRatings={sandboxPassengerReceivedRatings}
+                  ratingSummary={sandboxPassengerSummary}
+                  onSubmitReport={handleSubmitReport}
+                  chatMessages={
+                    envMode === 'sandbox' ? sandbox.rideMessages : fbRideChatMessages
+                  }
+                  onSendChatMessage={handleSendChatMessage}
+                  theme={theme}
+                  onToggleTheme={handleToggleTheme}
+                />
+              );
+            })()}
 
-        {activeRole === 'admin' && (
-          <AdminWorkspace
-            users={envMode === 'sandbox' ? sandbox.users : fbAdminUsers}
-            drivers={envMode === 'sandbox' ? sandbox.drivers : fbAdminDrivers}
-            rides={envMode === 'sandbox' ? visibleSandboxRides : visibleFbAdminRides}
-            ratings={envMode === 'sandbox' ? sandbox.ratings : fbAdminRatings}
-            settings={currentSettings}
-            onUpdateSettings={handleUpdateSettings}
-            onToggleUserActive={handleToggleUserActive}
-            onSendBroadcastPush={handleSendBroadcastPush}
-          />
+            {activeRole === 'driver' && (() => {
+              const driverRidesList =
+                envMode === 'sandbox'
+                  ? visibleSandboxRides.filter((r) => r.driverId === currentUser.uid)
+                  : visibleFbDriverRides;
+              const driverActiveRide = driverRidesList.find(
+                (r) =>
+                  r.status === 'accepted' ||
+                  r.status === 'driver_en_route' ||
+                  r.status === 'driver_arriving' ||
+                  r.status === 'driver_nearby' ||
+                  r.status === 'driver_arrived' ||
+                  r.status === 'in_progress'
+              );
+              const driverLiveTracking =
+                envMode === 'sandbox'
+                  ? driverActiveRide
+                    ? sandbox.liveTrackings[driverActiveRide.id] || null
+                    : null
+                  : fbLiveTracking;
+              return (
+                <DriverWorkspace
+                  user={currentUser}
+                  driver={currentDriver}
+                  vehicles={currentDriverVehicles}
+                  driverRides={driverRidesList}
+                  liveTracking={driverLiveTracking}
+                  openRides={
+                    envMode === 'sandbox'
+                      ? visibleSandboxRides.filter(
+                          (r) =>
+                            r.status === 'requested' || r.status === 'searching_driver'
+                        )
+                      : fbOpenRides
+                  }
+                  notifications={userNotifications}
+                  pushTokens={userPushTokens}
+                  onlineDrivers={activeOnlineDrivers}
+                  settings={currentSettings}
+                  onToggleOnline={handleToggleDriverOnline}
+                  onSyncDriverGps={handleSyncDriverGps}
+                  onSyncApproachTracking={handleSyncApproachTracking}
+                  onAcceptRide={handleAcceptRide}
+                  onDeclineRide={handleDeclineRide}
+                  onAdvanceRideStatus={handleAdvanceRideStatus}
+                  onCancelRide={(rideId, reason) =>
+                    handleCancelRide(rideId, reason, 'driver')
+                  }
+                  onSaveVehicle={handleSaveVehicle}
+                  onSwitchVehicleMode={handleSwitchVehicleMode}
+                  onUpdateProfile={handleUpdateProfile}
+                  onUpdatePixKey={handleUpdateDriverPixKey}
+                  onMarkNotificationRead={handleMarkNotificationRead}
+                  onRegisterPushToken={handleRegisterPushToken}
+                  onRegisterExpoToken={handleRegisterExpoToken}
+                  onSendTestPush={handleSendTestPush}
+                  onSubmitPassengerRating={handleSubmitPassengerRating}
+                  onSubmitReport={handleSubmitReport}
+                  chatMessages={
+                    envMode === 'sandbox' ? sandbox.rideMessages : fbRideChatMessages
+                  }
+                  onSendChatMessage={handleSendChatMessage}
+                  theme={theme}
+                  onToggleTheme={handleToggleTheme}
+                />
+              );
+            })()}
+
+            {activeRole === 'admin' && (
+              <AdminWorkspace
+                envMode={envMode}
+                users={envMode === 'sandbox' ? sandbox.users : fbAdminUsers}
+                drivers={envMode === 'sandbox' ? sandbox.drivers : fbAdminDrivers}
+                vehicles={envMode === 'sandbox' ? sandbox.vehicles : fbAdminVehicles}
+                rides={
+                  envMode === 'sandbox' ? visibleSandboxRides : visibleFbAdminRides
+                }
+                liveTrackings={
+                  envMode === 'sandbox'
+                    ? Object.values(sandbox.liveTrackings)
+                    : fbAdminLiveTrackings
+                }
+                ratings={envMode === 'sandbox' ? sandbox.ratings : fbAdminRatings}
+                reports={envMode === 'sandbox' ? sandbox.reports : fbAdminReports}
+                auditLogs={
+                  envMode === 'sandbox' ? sandbox.adminAuditLogs : fbAdminAuditLogs
+                }
+                settings={currentSettings}
+                onUpdateSettings={handleUpdateSettings}
+                onToggleUserActive={handleToggleUserActive}
+                onReviewDriverApproval={handleReviewDriverApproval}
+                onUpdateReportReview={handleUpdateReportReview}
+                onApplyModerationPenalty={handleApplyModerationPenalty}
+                onSendBroadcastPush={handleSendBroadcastPush}
+              />
+            )}
+          </>
         )}
       </main>
     </div>

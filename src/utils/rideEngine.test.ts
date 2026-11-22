@@ -55,7 +55,9 @@ test('estimateDurationMinutesFromKm returns realistic fallback minutes', () => {
 
 test('ride state machine enforces valid progression and blocks shortcutting', () => {
   assert.equal(canTransitionRideStatus('searching_driver', 'accepted'), true);
-  assert.equal(canTransitionRideStatus('accepted', 'driver_arriving'), true);
+  assert.equal(canTransitionRideStatus('accepted', 'driver_en_route'), true);
+  assert.equal(canTransitionRideStatus('driver_en_route', 'driver_nearby'), true);
+  assert.equal(canTransitionRideStatus('driver_nearby', 'driver_arrived'), true);
   assert.equal(canTransitionRideStatus('driver_arriving', 'driver_arrived'), true);
   assert.equal(canTransitionRideStatus('driver_arrived', 'in_progress'), true);
   assert.equal(canTransitionRideStatus('in_progress', 'completed'), true);
@@ -68,7 +70,9 @@ test('ride state machine enforces valid progression and blocks shortcutting', ()
 });
 
 test('getNextDriverStatus returns sequential actions for driver lifecycle', () => {
-  assert.equal(getNextDriverStatus('accepted')?.nextStatus, 'driver_arriving');
+  assert.equal(getNextDriverStatus('accepted')?.nextStatus, 'driver_en_route');
+  assert.equal(getNextDriverStatus('driver_en_route')?.nextStatus, 'driver_arrived');
+  assert.equal(getNextDriverStatus('driver_nearby')?.nextStatus, 'driver_arrived');
   assert.equal(getNextDriverStatus('driver_arriving')?.nextStatus, 'driver_arrived');
   assert.equal(getNextDriverStatus('driver_arrived')?.nextStatus, 'in_progress');
   assert.equal(getNextDriverStatus('in_progress')?.nextStatus, 'completed');

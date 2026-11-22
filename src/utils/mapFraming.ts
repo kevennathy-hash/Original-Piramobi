@@ -35,7 +35,9 @@ export interface MapViewportPlan {
 
 const PICKUP_APPROACH_STATUSES: RideStatus[] = [
   'accepted',
+  'driver_en_route',
   'driver_arriving',
+  'driver_nearby',
   'driver_arrived',
 ];
 

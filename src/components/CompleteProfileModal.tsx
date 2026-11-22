@@ -265,6 +265,9 @@ export function CompleteProfileModal({
                 className="w-full min-h-[42px] px-3 rounded-xl border pm-input text-sm font-mono"
               />
               <p className="text-[11px] pm-text-muted leading-relaxed">{BETA_COMPLIANCE_NOTICE}</p>
+              <p className="text-[11px] font-semibold text-amber-600 dark:text-amber-300 leading-relaxed">
+                Seu perfil de motorista será analisado e aprovado pelo administrador antes da liberação de corridas.
+              </p>
             </div>
           )}
 

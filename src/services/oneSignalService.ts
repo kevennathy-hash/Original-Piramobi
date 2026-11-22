@@ -6,7 +6,12 @@
  * (Cloudflare Worker in production, Express route in local dev).
  */
 
-import type { UserRole } from '../types';
+import type {
+  FirebaseMonitoringResponse,
+  MonitoringPeriod,
+  UserRole,
+} from '../types';
+import { auth } from '../firebase/config';
 import {
   isMedianApp,
   logoutMedianOneSignal,
@@ -22,11 +27,14 @@ export type RidePushEventType =
   | 'ride_requested'
   | 'ride_accepted'
   | 'driver_arriving'
+  | 'driver_nearby'
   | 'driver_arrived'
   | 'ride_started'
   | 'ride_completed'
   | 'ride_cancelled'
   | 'ride_chat'
+  | 'driver_approved'
+  | 'moderation_notice'
   | 'broadcast'
   | 'test';
 
@@ -350,6 +358,19 @@ export function clearOneSignalUser(): void {
   }
 }
 
+async function buildAuthHeaders(): Promise<Record<string, string>> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  try {
+    const token = await auth.currentUser?.getIdToken();
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+  } catch {
+    // Non-blocking when in sandbox/offline mode
+  }
+  return headers;
+}
+
 /**
  * Sends a push notification through the secure backend route (`/api/onesignal/send`).
  * Deduplicates by `idempotencyKey` to prevent duplicate notifications for the same ride event.
@@ -373,9 +394,10 @@ export async function dispatchOneSignalPush(
   }
 
   try {
+    const headers = await buildAuthHeaders();
     const res = await fetch('/api/onesignal/send', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({
         ...payload,
         idempotencyKey: toOneSignalUuid(key),
@@ -408,6 +430,103 @@ export async function dispatchOneSignalPush(
       ok: false,
       delivered: false,
       error: err instanceof Error ? err.message : 'Erro de rede ao acionar OneSignal.',
+    };
+  }
+}
+
+export async function fetchFirebaseMonitoringMetrics(
+  period: MonitoringPeriod
+): Promise<FirebaseMonitoringResponse> {
+  const headers = await buildAuthHeaders();
+  if (!headers.Authorization) {
+    return {
+      ok: true,
+      period,
+      fetchedAt: new Date().toISOString(),
+      projectId: 'round-inkwell-p83d0',
+      cloudMonitoringConfigured: false,
+      cloudMonitoringError:
+        'Sessão Firebase Auth do administrador não autenticada neste ambiente. Entre como administrador no Firebase para consultar métricas oficiais do Google Cloud Monitoring.',
+      reads: { available: false, value: null, reason: 'Métrica indisponível' },
+      writes: { available: false, value: null, reason: 'Métrica indisponível' },
+      deletes: { available: false, value: null, reason: 'Métrica indisponível' },
+      storageBytes: { available: false, value: null, reason: 'Métrica indisponível' },
+      timeSeries: [],
+      quotas: {
+        planLabel: 'Referência Spark / Free Tier Firestore',
+        dailyReadLimit: 50000,
+        dailyWriteLimit: 20000,
+        dailyDeleteLimit: 20000,
+        storageLimitBytes: 1024 * 1024 * 1024,
+        readUtilizationPercent: null,
+        writeUtilizationPercent: null,
+        deleteUtilizationPercent: null,
+        storageUtilizationPercent: null,
+      },
+    };
+  }
+
+  try {
+    const res = await fetch(`/api/firebase/monitoring?period=${encodeURIComponent(period)}`, {
+      method: 'GET',
+      headers,
+    });
+    const json = (await res.json().catch(() => null)) as
+      | (FirebaseMonitoringResponse & { error?: string })
+      | null;
+    if (!res.ok || !json || !json.ok) {
+      return {
+        ok: false,
+        period,
+        fetchedAt: new Date().toISOString(),
+        projectId: 'round-inkwell-p83d0',
+        cloudMonitoringConfigured: false,
+        cloudMonitoringError:
+          json?.error || `Erro ao consultar monitoramento no servidor (HTTP ${res.status}).`,
+        reads: { available: false, value: null, reason: 'Métrica indisponível' },
+        writes: { available: false, value: null, reason: 'Métrica indisponível' },
+        deletes: { available: false, value: null, reason: 'Métrica indisponível' },
+        storageBytes: { available: false, value: null, reason: 'Métrica indisponível' },
+        timeSeries: [],
+        quotas: {
+          planLabel: 'Referência Spark / Free Tier Firestore',
+          dailyReadLimit: 50000,
+          dailyWriteLimit: 20000,
+          dailyDeleteLimit: 20000,
+          storageLimitBytes: 1024 * 1024 * 1024,
+          readUtilizationPercent: null,
+          writeUtilizationPercent: null,
+          deleteUtilizationPercent: null,
+          storageUtilizationPercent: null,
+        },
+      };
+    }
+    return json;
+  } catch (err) {
+    return {
+      ok: false,
+      period,
+      fetchedAt: new Date().toISOString(),
+      projectId: 'round-inkwell-p83d0',
+      cloudMonitoringConfigured: false,
+      cloudMonitoringError:
+        err instanceof Error ? err.message : 'Erro de rede ao consultar monitoramento do Firebase.',
+      reads: { available: false, value: null, reason: 'Métrica indisponível' },
+      writes: { available: false, value: null, reason: 'Métrica indisponível' },
+      deletes: { available: false, value: null, reason: 'Métrica indisponível' },
+      storageBytes: { available: false, value: null, reason: 'Métrica indisponível' },
+      timeSeries: [],
+      quotas: {
+        planLabel: 'Referência Spark / Free Tier Firestore',
+        dailyReadLimit: 50000,
+        dailyWriteLimit: 20000,
+        dailyDeleteLimit: 20000,
+        storageLimitBytes: 1024 * 1024 * 1024,
+        readUtilizationPercent: null,
+        writeUtilizationPercent: null,
+        deleteUtilizationPercent: null,
+        storageUtilizationPercent: null,
+      },
     };
   }
 }

@@ -17,10 +17,10 @@ export const PASSENGER_QUICK_REPLIES = [
 ] as const;
 
 export const DRIVER_QUICK_REPLIES = [
-  'Estou a caminho!',
-  'Cheguei ao local de embarque',
-  'Qual ponto de referência próximo?',
-  'Aguardando você no local',
+  'Estou a caminho',
+  'Já cheguei',
+  'Estou esperando',
+  'Estou na porta',
 ] as const;
 
 export function isRideChatAvailable(

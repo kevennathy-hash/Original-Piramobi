@@ -199,3 +199,36 @@ export function setMedianKeepScreenOn(keepOn: boolean): boolean {
     return false;
   }
 }
+
+export async function checkMedianLocationPermission(): Promise<'granted' | 'denied' | 'unknown'> {
+  const bridge = getMedianBridge();
+  if (!bridge?.permissions?.status) return 'unknown';
+  try {
+    const res = await bridge.permissions.status(['location']);
+    const val = String(res?.location || '').toLowerCase();
+    if (val === 'granted' || val === 'true') return 'granted';
+    if (val === 'denied' || val === 'false') return 'denied';
+    return 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+export function getMedianBackgroundGpsStatusNotice(): {
+  isMedianWebView: boolean;
+  message: string;
+} {
+  const insideMedian = isMedianApp();
+  if (!insideMedian) {
+    return {
+      isMedianWebView: false,
+      message:
+        'Rastreamento GPS ativo com o navegador em primeiro plano. No aplicativo Android compilado pelo Median.co, o rastreamento contínuo com tela bloqueada depende do plugin nativo Background Location e de teste em aparelho físico.',
+    };
+  }
+  return {
+    isMedianWebView: true,
+    message:
+      'Executando no WebView nativo Median.co. A precisão em primeiro plano utiliza o GPS do Android; envio contínuo em segundo plano exige o plugin nativo Background Location ativado no painel do Median.co e validação em APK físico.',
+  };
+}

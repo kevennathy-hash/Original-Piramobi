@@ -4,7 +4,9 @@ export type RideStatus =
   | 'requested'
   | 'searching_driver'
   | 'accepted'
+  | 'driver_en_route'
   | 'driver_arriving'
+  | 'driver_nearby'
   | 'driver_arrived'
   | 'in_progress'
   | 'completed'
@@ -14,6 +16,46 @@ export type RideStatus =
 export type PaymentMethod = 'cash' | 'pix';
 export type PaymentStatus = 'pending' | 'paid';
 export type VehicleCategory = 'car' | 'moto';
+
+export type DriverApprovalStatus =
+  | 'pending_approval'
+  | 'approved'
+  | 'rejected'
+  | 'correction_requested';
+
+export type UserModerationStatus =
+  | 'active'
+  | 'warned'
+  | 'temporarily_blocked'
+  | 'suspended'
+  | 'banned';
+
+export type ReportCategory =
+  | 'inappropriate_behavior'
+  | 'verbal_aggression'
+  | 'threats'
+  | 'harassment'
+  | 'discrimination'
+  | 'disrespect'
+  | 'payment_issues'
+  | 'false_information'
+  | 'app_misuse'
+  | 'other';
+
+export type ReportStatus =
+  | 'open'
+  | 'in_review'
+  | 'upheld'
+  | 'dismissed'
+  | 'archived';
+
+export type ModerationPenaltyType =
+  | 'warning'
+  | 'temporary_block'
+  | 'suspension'
+  | 'permanent_ban';
+
+export type MonitoringPeriod = '24h' | '7d' | '30d' | '90d';
 
 export interface GeoPointData {
   address: string;
@@ -30,6 +72,14 @@ export interface UserProfile {
   photoURL?: string;
   createdAt: string;
   active: boolean;
+  moderationStatus?: UserModerationStatus;
+  moderationReason?: string;
+  moderationStartsAt?: string;
+  moderationEndsAt?: string;
+  moderationUpdatedAt?: string;
+  moderationUpdatedBy?: string;
+  rating?: number;
+  ratingCount?: number;
 }
 
 export interface Vehicle {
@@ -54,10 +104,20 @@ export interface DriverProfile {
     lat: number;
     lng: number;
     heading?: number;
+    accuracy?: number;
     updatedAt?: string;
   };
   vehicleId?: string;
+  carVehicleId?: string;
+  motoVehicleId?: string;
+  activeVehicleType?: VehicleCategory;
   vehicleSummary?: string;
+  approvalStatus?: DriverApprovalStatus;
+  submittedAt?: string;
+  reviewedAt?: string;
+  reviewedBy?: string;
+  reviewedByName?: string;
+  reviewNotes?: string;
   rating: number;
   totalRides: number;
   totalEarnings: number;
@@ -85,21 +145,70 @@ export interface RideVehicleInfo {
   year: number;
 }
 
+export interface RideTrackingMetrics {
+  updatesCount: number;
+  skippedCount: number;
+  skippedStaticCount?: number;
+  skippedLowAccuracyCount?: number;
+  gpsFailuresCount: number;
+  notificationsSentCount: number;
+  avgIntervalSeconds: number;
+  estimatedWrites: number;
+  estimatedReads: number;
+}
+
+export interface RideLiveTracking {
+  rideId: string;
+  passengerId: string;
+  driverId: string;
+  lat: number;
+  lng: number;
+  accuracyMeters: number;
+  speedMps?: number | null;
+  heading?: number | null;
+  status: RideStatus;
+  trackingActive: boolean;
+  distanceToPickupMeters?: number;
+  distanceToDestMeters?: number;
+  etaMinutes?: number | null;
+  etaDistanceKm?: number | null;
+  etaUnavailable?: boolean;
+  etaUpdatedAt?: string;
+  updatesCount: number;
+  skippedStaticCount: number;
+  skippedLowAccuracyCount: number;
+  gpsFailuresCount: number;
+  intervalSumMs: number;
+  intervalCount: number;
+  notificationsSentCount: number;
+  consecutiveArrivalReadings: number;
+  updatedAt: string;
+  expiresAt?: string;
+}
+
 export interface Ride {
   id: string;
   passengerId: string;
   passengerName: string;
+  passengerRatingAverage?: number;
+  passengerRatingCount?: number;
   driverId?: string;
   driverName?: string;
   driverPhone?: string;
   driverPhotoURL?: string;
   driverPixKey?: string;
+  driverRating?: number;
   vehicleType?: VehicleCategory;
   vehicleInfo?: RideVehicleInfo;
   driverLocation?: {
     lat: number;
     lng: number;
   };
+  driverLocationUpdatedAt?: string;
+  lastDriverGpsAccuracyMeters?: number;
+  proximityNotifiedAt?: string;
+  arrivedNotifiedAt?: string;
+  trackingMetrics?: RideTrackingMetrics;
   origin: GeoPointData;
   destination: GeoPointData;
   distanceKm: number;
@@ -114,6 +223,8 @@ export interface Ride {
   declinedBy?: string[];
   expiresAt?: number;
   rated?: boolean;
+  passengerRated?: boolean;
+  driverRated?: boolean;
   createdAt: string;
   acceptedAt?: string;
   startedAt?: string;
@@ -130,12 +241,18 @@ export interface AppNotification {
   type:
     | 'ride_requested'
     | 'ride_accepted'
+    | 'driver_en_route'
     | 'driver_arriving'
+    | 'driver_nearby'
     | 'driver_arrived'
     | 'ride_started'
     | 'ride_completed'
     | 'ride_cancelled'
     | 'ride_chat'
+    | 'driver_approved'
+    | 'driver_rejected'
+    | 'driver_correction'
+    | 'moderation_notice'
     | 'system';
   rideId?: string;
   read: boolean;
@@ -169,8 +286,62 @@ export interface RatingRecord {
   rideId: string;
   passengerId: string;
   driverId: string;
+  raterRole?: 'passenger' | 'driver';
+  targetUserId?: string;
+  raterName?: string;
   score: number;
   comment?: string;
+  createdAt: string;
+}
+
+export interface UserRatingSummary {
+  uid: string;
+  averageRating: number;
+  totalRatings: number;
+  updatedAt: string;
+}
+
+export interface ReportRecord {
+  id: string;
+  rideId: string;
+  reporterId: string;
+  reporterName: string;
+  reporterRole: 'passenger' | 'driver';
+  reportedUserId: string;
+  reportedUserName: string;
+  reportedUserRole: 'passenger' | 'driver';
+  category: ReportCategory;
+  description: string;
+  evidenceText?: string;
+  evidenceDataUrl?: string;
+  status: ReportStatus;
+  adminNotes?: string;
+  reviewedBy?: string;
+  reviewedByName?: string;
+  reviewedAt?: string;
+  penaltyApplied?: ModerationPenaltyType;
+  penaltyStartsAt?: string;
+  penaltyEndsAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AdminAuditLog {
+  id: string;
+  actionType:
+    | 'driver_approved'
+    | 'driver_rejected'
+    | 'driver_correction_requested'
+    | 'report_status_updated'
+    | 'penalty_applied'
+    | 'account_reactivated';
+  targetUserId: string;
+  targetUserName?: string;
+  relatedId?: string;
+  adminId: string;
+  adminEmail: string;
+  summary: string;
+  details?: string;
   createdAt: string;
 }
 
@@ -187,7 +358,65 @@ export interface TariffSettings {
   currency: string;
   searchRadius: number;
   requestExpirationSeconds: number;
+  proximityAlertMeters?: number;
+  arrivalRadiusMeters?: number;
+  maxGpsAccuracyMeters?: number;
+  distantUpdateIntervalSeconds?: number;
+  nearUpdateIntervalSeconds?: number;
+  inProgressUpdateIntervalSeconds?: number;
+  minDisplacementMeters?: number;
+  arrivalConsecutiveReadings?: number;
+  staleLocationThresholdSeconds?: number;
+  maxPlausibleSpeedMps?: number;
   updatedAt?: string;
+}
+
+export interface MonitoringSeriesPoint {
+  label: string;
+  timestamp: string;
+  reads: number | null;
+  writes: number | null;
+  deletes: number | null;
+}
+
+export interface FirebaseMonitoringMetric {
+  available: boolean;
+  value: number | null;
+  unit?: string;
+  reason?: string;
+}
+
+export interface FirebaseCollectionCount {
+  collection: string;
+  label: string;
+  count: number | null;
+  available: boolean;
+  reason?: string;
+}
+
+export interface FirebaseMonitoringResponse {
+  ok: boolean;
+  period: MonitoringPeriod;
+  fetchedAt: string;
+  projectId: string;
+  cloudMonitoringConfigured: boolean;
+  cloudMonitoringError?: string;
+  reads: FirebaseMonitoringMetric;
+  writes: FirebaseMonitoringMetric;
+  deletes: FirebaseMonitoringMetric;
+  storageBytes: FirebaseMonitoringMetric;
+  timeSeries: MonitoringSeriesPoint[];
+  quotas: {
+    planLabel: string;
+    dailyReadLimit: number | null;
+    dailyWriteLimit: number | null;
+    dailyDeleteLimit: number | null;
+    storageLimitBytes: number | null;
+    readUtilizationPercent: number | null;
+    writeUtilizationPercent: number | null;
+    deleteUtilizationPercent: number | null;
+    storageUtilizationPercent: number | null;
+  };
 }
 
 export type AppEnvironmentMode = 'firebase' | 'sandbox';

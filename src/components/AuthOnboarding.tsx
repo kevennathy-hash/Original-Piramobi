@@ -480,6 +480,9 @@ export function AuthOnboarding({
                 <p className="text-[11px] pm-text-muted leading-relaxed">
                   {BETA_COMPLIANCE_NOTICE}
                 </p>
+                <p className="text-[11px] font-semibold text-amber-600 dark:text-amber-300 leading-relaxed">
+                  Após criar sua conta, seu cadastro passará pela aprovação obrigatória do administrador antes de poder ficar online.
+                </p>
               </div>
             )}
 

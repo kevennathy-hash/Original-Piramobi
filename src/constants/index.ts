@@ -6,6 +6,7 @@ export const BRAND_ASSETS = {
 };
 
 export const ADMIN_EMAIL = 'topjogosc@gmail.com';
+export const SUPPORT_EMAIL = 'suporte@piramobi.app';
 
 export const DRIVER_OPERATING_CITY = 'Pirapemas - MA';
 
@@ -26,7 +27,17 @@ export const DEFAULT_TARIFF_SETTINGS: TariffSettings = {
   motoMinimumFare: 7.0,
   currency: 'BRL',
   searchRadius: 25,
-  requestExpirationSeconds: 45,
+  requestExpirationSeconds: 120,
+  proximityAlertMeters: 500,
+  arrivalRadiusMeters: 100,
+  maxGpsAccuracyMeters: 100,
+  distantUpdateIntervalSeconds: 18,
+  nearUpdateIntervalSeconds: 6,
+  inProgressUpdateIntervalSeconds: 15,
+  minDisplacementMeters: 25,
+  arrivalConsecutiveReadings: 2,
+  staleLocationThresholdSeconds: 45,
+  maxPlausibleSpeedMps: 45,
 };
 
 export const DEFAULT_CITY_CENTER = {
@@ -126,11 +137,13 @@ export const MARANHAO_DESTINATIONS: GeoPointData[] = [
 export const RIDE_STATUS_LABELS: Record<RideStatus, string> = {
   requested: 'Solicitada',
   searching_driver: 'Procurando motorista',
-  accepted: 'Motorista aceitou',
+  accepted: 'Corrida aceita',
+  driver_en_route: 'Motorista a caminho',
   driver_arriving: 'Motorista a caminho',
+  driver_nearby: 'Motorista próximo!',
   driver_arrived: 'Motorista no local',
   in_progress: 'Em andamento',
-  completed: 'Finalizada',
+  completed: 'Corrida concluída',
   cancelled: 'Cancelada',
   expired: 'Expirada',
 };
@@ -138,13 +151,15 @@ export const RIDE_STATUS_LABELS: Record<RideStatus, string> = {
 export const RIDE_STATUS_DESCRIPTIONS: Record<RideStatus, string> = {
   requested: 'Solicitação registrada no sistema.',
   searching_driver: 'Aguardando um motorista de Pirapemas - MA aceitar sua corrida.',
-  accepted: 'Um motorista de Pirapemas - MA aceitou sua corrida com exclusividade.',
-  driver_arriving: 'O motorista está se deslocando até o ponto de embarque.',
-  driver_arrived: 'O motorista chegou ao endereço de origem.',
-  in_progress: 'Viagem em andamento rumo ao destino informado no Maranhão.',
-  completed: 'Corrida finalizada. Obrigado por viajar com o PiraMobi Beta.',
+  accepted: 'Sua corrida foi aceita! Acompanhamento automático por GPS ativado.',
+  driver_en_route: 'Seu motorista está a caminho.',
+  driver_arriving: 'Seu motorista está a caminho.',
+  driver_nearby: 'Seu motorista está próximo!',
+  driver_arrived: 'Seu motorista chegou ao local.',
+  in_progress: 'Sua corrida está em andamento.',
+  completed: 'Corrida concluída!',
   cancelled: 'Esta corrida foi cancelada.',
-  expired: 'Nenhum motorista aceitou dentro do tempo limite configurado.',
+  expired: 'Cancelada automaticamente: nenhum motorista aceitou dentro de 2 minutos.',
 };
 
 export const DRIVER_CANCEL_REASONS = [

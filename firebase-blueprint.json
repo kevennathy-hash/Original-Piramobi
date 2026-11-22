@@ -12,25 +12,39 @@
         "role": { "type": "string", "enum": ["passenger", "driver", "admin"] },
         "photoURL": { "type": "string", "maxLength": 500 },
         "createdAt": { "type": "string", "format": "date-time" },
-        "active": { "type": "boolean" }
+        "active": { "type": "boolean" },
+        "moderationStatus": { "type": "string", "enum": ["active", "warned", "temporarily_blocked", "suspended", "banned"] },
+        "moderationReason": { "type": "string", "maxLength": 300 },
+        "moderationStartsAt": { "type": "string", "format": "date-time" },
+        "moderationEndsAt": { "type": "string", "format": "date-time" },
+        "moderationUpdatedAt": { "type": "string", "format": "date-time" },
+        "moderationUpdatedBy": { "type": "string", "maxLength": 128 }
       },
       "required": ["uid", "name", "email", "phone", "role", "createdAt", "active"]
     },
     "Driver": {
       "title": "Driver",
-      "description": "Estado operacional, disponibilidade e métricas de um motorista.",
+      "description": "Estado operacional, aprovação administrativa, veículos e métricas de um motorista.",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "name": { "type": "string", "minLength": 2, "maxLength": 100 },
-        "phone": { "type": "string", "maxLength": 25 },
         "photoURL": { "type": "string", "maxLength": 500 },
         "online": { "type": "boolean" },
         "available": { "type": "boolean" },
         "currentLocation": { "type": "object" },
         "vehicleId": { "type": "string", "maxLength": 128 },
+        "carVehicleId": { "type": "string", "maxLength": 128 },
+        "motoVehicleId": { "type": "string", "maxLength": 128 },
+        "activeVehicleType": { "type": "string", "enum": ["car", "moto"] },
         "vehicleSummary": { "type": "string", "maxLength": 160 },
         "pixKey": { "type": "string", "maxLength": 140 },
+        "approvalStatus": { "type": "string", "enum": ["pending_approval", "approved", "rejected", "correction_requested"] },
+        "submittedAt": { "type": "string", "format": "date-time" },
+        "reviewedAt": { "type": "string", "format": "date-time" },
+        "reviewedBy": { "type": "string", "maxLength": 128 },
+        "reviewedByName": { "type": "string", "maxLength": 100 },
+        "reviewNotes": { "type": "string", "maxLength": 400 },
         "rating": { "type": "number" },
         "totalRides": { "type": "number" },
         "totalEarnings": { "type": "number" },
@@ -40,7 +54,7 @@
     },
     "ActiveDriverPresence": {
       "title": "ActiveDriverPresence",
-      "description": "Presença em tempo real no mapa de motoristas online com GPS ativo (sem dados pessoais sensíveis).",
+      "description": "Presença em tempo real no mapa de motoristas aprovados e online com GPS ativo.",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -57,7 +71,7 @@
     },
     "Vehicle": {
       "title": "Vehicle",
-      "description": "Dados do veículo vinculado a um motorista.",
+      "description": "Dados independentes do veículo (Carro ou Moto) vinculado a um motorista.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -79,14 +93,22 @@
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "passengerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "passengerName": { "type": "string", "maxLength": 100 },
+        "passengerRatingAverage": { "type": "number" },
+        "passengerRatingCount": { "type": "number" },
         "driverId": { "type": "string", "maxLength": 128 },
         "driverName": { "type": "string", "maxLength": 100 },
         "driverPhone": { "type": "string", "maxLength": 25 },
         "driverPhotoURL": { "type": "string", "maxLength": 500 },
         "driverPixKey": { "type": "string", "maxLength": 140 },
+        "driverRating": { "type": "number" },
         "vehicleType": { "type": "string", "enum": ["car", "moto"] },
         "vehicleInfo": { "type": "object" },
         "driverLocation": { "type": "object" },
+        "driverLocationUpdatedAt": { "type": "string", "format": "date-time" },
+        "lastDriverGpsAccuracyMeters": { "type": "number" },
+        "proximityNotifiedAt": { "type": "string", "format": "date-time" },
+        "arrivedNotifiedAt": { "type": "string", "format": "date-time" },
+        "trackingMetrics": { "type": "object" },
         "origin": { "type": "object" },
         "destination": { "type": "object" },
         "distanceKm": { "type": "number" },
@@ -101,7 +123,9 @@
             "requested",
             "searching_driver",
             "accepted",
+            "driver_en_route",
             "driver_arriving",
+            "driver_nearby",
             "driver_arrived",
             "in_progress",
             "completed",
@@ -114,6 +138,8 @@
         "declinedBy": { "type": "array" },
         "expiresAt": { "type": "number" },
         "rated": { "type": "boolean" },
+        "passengerRated": { "type": "boolean" },
+        "driverRated": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "acceptedAt": { "type": "string", "format": "date-time" },
         "startedAt": { "type": "string", "format": "date-time" },
@@ -142,7 +168,7 @@
     },
     "PushToken": {
       "title": "PushToken",
-      "description": "Token de dispositivo para notificações Push (Expo Push / FCM / Web).",
+      "description": "Token de dispositivo para notificações Push (OneSignal / Android / Web).",
       "type": "object",
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -156,22 +182,85 @@
     },
     "Rating": {
       "title": "Rating",
-      "description": "Avaliação do motorista enviada pelo passageiro após corrida concluída.",
+      "description": "Avaliação bidirecional (passageiro->motorista e motorista->passageiro) após corrida concluída.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "rideId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "passengerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "driverId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "raterRole": { "type": "string", "enum": ["passenger", "driver"] },
+        "targetUserId": { "type": "string", "maxLength": 128 },
+        "raterName": { "type": "string", "maxLength": 100 },
         "score": { "type": "number" },
         "comment": { "type": "string", "maxLength": 400 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "rideId", "passengerId", "driverId", "score", "createdAt"]
     },
+    "UserRatingSummary": {
+      "title": "UserRatingSummary",
+      "description": "Média e contagem agregada não sensível de avaliações recebidas por um usuário.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "averageRating": { "type": "number" },
+        "totalRatings": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "averageRating", "totalRatings", "updatedAt"]
+    },
+    "Report": {
+      "title": "Report",
+      "description": "Denúncia formal vinculada a corrida entre passageiro e motorista com fluxo administrativo.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "rideId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reporterId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "reporterName": { "type": "string", "maxLength": 100 },
+        "reporterRole": { "type": "string", "enum": ["passenger", "driver"] },
+        "reportedUserId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "reportedUserName": { "type": "string", "maxLength": 100 },
+        "reportedUserRole": { "type": "string", "enum": ["passenger", "driver"] },
+        "category": { "type": "string" },
+        "description": { "type": "string", "maxLength": 1000 },
+        "evidenceText": { "type": "string", "maxLength": 500 },
+        "evidenceDataUrl": { "type": "string", "maxLength": 180000 },
+        "status": { "type": "string", "enum": ["open", "in_review", "upheld", "dismissed", "archived"] },
+        "adminNotes": { "type": "string", "maxLength": 1000 },
+        "reviewedBy": { "type": "string", "maxLength": 128 },
+        "reviewedByName": { "type": "string", "maxLength": 100 },
+        "reviewedAt": { "type": "string", "format": "date-time" },
+        "penaltyApplied": { "type": "string", "enum": ["warning", "temporary_block", "suspension", "permanent_ban"] },
+        "penaltyStartsAt": { "type": "string", "format": "date-time" },
+        "penaltyEndsAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "rideId", "reporterId", "reporterName", "reporterRole", "reportedUserId", "reportedUserName", "reportedUserRole", "category", "description", "status", "createdAt", "updatedAt"]
+    },
+    "AdminAuditLog": {
+      "title": "AdminAuditLog",
+      "description": "Trilha de auditoria imutável de decisões administrativas (aprovações e moderação).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actionType": { "type": "string" },
+        "targetUserId": { "type": "string", "maxLength": 128 },
+        "targetUserName": { "type": "string", "maxLength": 100 },
+        "relatedId": { "type": "string", "maxLength": 128 },
+        "adminId": { "type": "string", "maxLength": 128 },
+        "adminEmail": { "type": "string", "maxLength": 150 },
+        "summary": { "type": "string", "maxLength": 300 },
+        "details": { "type": "string", "maxLength": 600 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "actionType", "targetUserId", "adminId", "adminEmail", "summary", "createdAt"]
+    },
     "Settings": {
       "title": "Settings",
-      "description": "Configurações globais de tarifa e busca de corridas.",
+      "description": "Configurações globais de tarifas, expiração e limiares de proximidade GPS.",
       "type": "object",
       "properties": {
         "baseFare": { "type": "number" },
@@ -186,9 +275,66 @@
         "currency": { "type": "string", "maxLength": 10 },
         "searchRadius": { "type": "number" },
         "requestExpirationSeconds": { "type": "number" },
+        "proximityAlertMeters": { "type": "number" },
+        "arrivalRadiusMeters": { "type": "number" },
+        "maxGpsAccuracyMeters": { "type": "number" },
+        "distantUpdateIntervalSeconds": { "type": "number" },
+        "nearUpdateIntervalSeconds": { "type": "number" },
+        "inProgressUpdateIntervalSeconds": { "type": "number" },
+        "minDisplacementMeters": { "type": "number" },
+        "arrivalConsecutiveReadings": { "type": "number" },
+        "staleLocationThresholdSeconds": { "type": "number" },
+        "maxPlausibleSpeedMps": { "type": "number" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["baseFare", "pricePerKm", "minimumFare", "currency", "searchRadius", "requestExpirationSeconds"]
+    },
+    "RideTracking": {
+      "title": "RideTracking",
+      "description": "Documento único mutável por corrida ativa para rastreamento inteligente de baixo custo (sem histórico de coordenadas).",
+      "type": "object",
+      "properties": {
+        "rideId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "passengerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "driverId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "accuracyMeters": { "type": "number" },
+        "speedMps": { "type": ["number", "null"] },
+        "heading": { "type": ["number", "null"] },
+        "status": {
+          "type": "string",
+          "enum": [
+            "accepted",
+            "driver_en_route",
+            "driver_arriving",
+            "driver_nearby",
+            "driver_arrived",
+            "in_progress",
+            "completed",
+            "cancelled",
+            "expired"
+          ]
+        },
+        "trackingActive": { "type": "boolean" },
+        "distanceToPickupMeters": { "type": "number" },
+        "distanceToDestMeters": { "type": "number" },
+        "etaMinutes": { "type": ["number", "null"] },
+        "etaDistanceKm": { "type": ["number", "null"] },
+        "etaUnavailable": { "type": "boolean" },
+        "etaUpdatedAt": { "type": "string", "format": "date-time" },
+        "updatesCount": { "type": "number" },
+        "skippedStaticCount": { "type": "number" },
+        "skippedLowAccuracyCount": { "type": "number" },
+        "gpsFailuresCount": { "type": "number" },
+        "intervalSumMs": { "type": "number" },
+        "intervalCount": { "type": "number" },
+        "notificationsSentCount": { "type": "number" },
+        "consecutiveArrivalReadings": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["rideId", "passengerId", "driverId", "lat", "lng", "accuracyMeters", "status", "trackingActive", "updatesCount", "updatedAt"]
     },
     "RideChatMessage": {
       "title": "RideChatMessage",
@@ -211,43 +357,59 @@
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/User" },
-      "description": "Perfis de usuários com isolamento de PII (leitura restrita ao próprio usuário ou administrador)."
+      "description": "Perfis de usuários com isolamento de PII e estado de moderação."
     },
     "/drivers/{driverId}": {
       "schema": { "$ref": "#/entities/Driver" },
-      "description": "Estado online/disponível, localização atual e resumo do motorista."
+      "description": "Estado online, aprovação administrativa, veículo ativo e resumo do motorista."
     },
     "/activeDrivers/{driverId}": {
       "schema": { "$ref": "#/entities/ActiveDriverPresence" },
-      "description": "Coordenadas em tempo real de motoristas online com GPS ligado para exibição no mapa."
+      "description": "Coordenadas em tempo real de motoristas aprovados e online com GPS ligado."
     },
     "/vehicles/{vehicleId}": {
       "schema": { "$ref": "#/entities/Vehicle" },
-      "description": "Veículos cadastrados pelos motoristas."
+      "description": "Veículos Carro e Moto independentes cadastrados pelos motoristas."
     },
     "/rides/{rideId}": {
       "schema": { "$ref": "#/entities/Ride" },
-      "description": "Corridas particulares e máquina de estados em tempo real."
+      "description": "Corridas particulares, máquina de estados, rastreamento GPS e janela de resumo."
+    },
+    "/rideTracking/{rideId}": {
+      "schema": { "$ref": "#/entities/RideTracking" },
+      "description": "Documento único mutável de posição em tempo real por corrida ativa com retenção máxima de 24h."
     },
     "/rides/{rideId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/RideChatMessage" },
-      "description": "Mensagens temporárias de chat vinculadas a uma corrida aceita ou em andamento."
+      "description": "Mensagens temporárias de chat vinculadas a uma corrida ativa."
     },
     "/notifications/{notificationId}": {
       "schema": { "$ref": "#/entities/Notification" },
-      "description": "Central de notificações por usuário."
+      "description": "Central de notificações por usuário (retenção 24h)."
     },
     "/pushTokens/{tokenId}": {
       "schema": { "$ref": "#/entities/PushToken" },
-      "description": "Tokens de dispositivos para notificações Push (Expo/FCM)."
+      "description": "Tokens de dispositivos para notificações Push."
     },
     "/ratings/{ratingId}": {
       "schema": { "$ref": "#/entities/Rating" },
-      "description": "Avaliações de corridas concluídas."
+      "description": "Avaliações bidirecionais de corridas concluídas sem duplicidade."
+    },
+    "/userRatings/{userId}": {
+      "schema": { "$ref": "#/entities/UserRatingSummary" },
+      "description": "Média e contagem agregada não sensível de avaliações por usuário."
+    },
+    "/reports/{reportId}": {
+      "schema": { "$ref": "#/entities/Report" },
+      "description": "Denúncias e evidências entre passageiros e motoristas."
+    },
+    "/adminAuditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AdminAuditLog" },
+      "description": "Trilha de auditoria imutável das decisões administrativas."
     },
     "/settings/{settingId}": {
       "schema": { "$ref": "#/entities/Settings" },
-      "description": "Configurações de tarifas (baseFare, pricePerKm, minimumFare) e expiração."
+      "description": "Configurações globais de tarifas, expiração e limiares de proximidade GPS."
     }
   }
 }

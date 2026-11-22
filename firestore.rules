@@ -43,10 +43,38 @@ service cloud.firestore {
       return val is string && val.size() >= minLen && val.size() <= maxLen;
     }
 
+    function isCallerRestricted() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid)) && (
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.active == false ||
+        (
+          'moderationStatus' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.moderationStatus == 'banned'
+        ) ||
+        (
+          'moderationStatus' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.moderationStatus in ['suspended', 'temporarily_blocked'] &&
+          (!('moderationStartsAt' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data) ||
+            request.time >= get(/databases/$(database)/documents/users/$(request.auth.uid)).data.moderationStartsAt) &&
+          (!('moderationEndsAt' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data) ||
+            request.time < get(/databases/$(database)/documents/users/$(request.auth.uid)).data.moderationEndsAt)
+        )
+      );
+    }
+
+    function isDriverApproved(driverId) {
+      return exists(/databases/$(database)/documents/drivers/$(driverId)) &&
+        'approvalStatus' in get(/databases/$(database)/documents/drivers/$(driverId)).data &&
+        get(/databases/$(database)/documents/drivers/$(driverId)).data.approvalStatus == 'approved';
+    }
+
     // --- Validation Blueprints ---
     function isValidUser(data, uid) {
       return data.keys().hasAll(['uid', 'name', 'email', 'phone', 'role', 'createdAt', 'active']) &&
-        data.keys().hasOnly(['uid', 'name', 'email', 'phone', 'role', 'photoURL', 'createdAt', 'active']) &&
+        data.keys().hasOnly([
+          'uid', 'name', 'email', 'phone', 'role', 'photoURL', 'createdAt', 'active',
+          'moderationStatus', 'moderationReason', 'moderationStartsAt', 'moderationEndsAt',
+          'moderationUpdatedAt', 'moderationUpdatedBy'
+        ]) &&
         data.uid == uid &&
         isValidId(data.uid) &&
         isValidString(data.name, 2, 100) &&
@@ -55,12 +83,23 @@ service cloud.firestore {
         data.role in ['passenger', 'driver', 'admin'] &&
         (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500)) &&
         data.active is bool &&
+        (!('moderationStatus' in data) || data.moderationStatus in ['active', 'warned', 'temporarily_blocked', 'suspended', 'banned']) &&
+        (!('moderationReason' in data) || (data.moderationReason is string && data.moderationReason.size() <= 300)) &&
+        (!('moderationStartsAt' in data) || data.moderationStartsAt is timestamp) &&
+        (!('moderationEndsAt' in data) || data.moderationEndsAt is timestamp) &&
+        (!('moderationUpdatedAt' in data) || data.moderationUpdatedAt is timestamp) &&
+        (!('moderationUpdatedBy' in data) || (data.moderationUpdatedBy is string && data.moderationUpdatedBy.size() <= 128)) &&
         data.createdAt is timestamp;
     }
 
     function isValidDriver(data, driverId) {
       return data.keys().hasAll(['uid', 'online', 'available', 'rating', 'totalRides', 'updatedAt']) &&
-        data.keys().hasOnly(['uid', 'name', 'photoURL', 'online', 'available', 'currentLocation', 'vehicleId', 'vehicleSummary', 'pixKey', 'rating', 'totalRides', 'totalEarnings', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'uid', 'name', 'photoURL', 'online', 'available', 'currentLocation',
+          'vehicleId', 'carVehicleId', 'motoVehicleId', 'activeVehicleType', 'vehicleSummary', 'pixKey',
+          'approvalStatus', 'submittedAt', 'reviewedAt', 'reviewedBy', 'reviewedByName', 'reviewNotes',
+          'rating', 'totalRides', 'totalEarnings', 'updatedAt'
+        ]) &&
         data.uid == driverId &&
         isValidId(data.uid) &&
         (!('name' in data) || isValidString(data.name, 2, 100)) &&
@@ -68,12 +107,21 @@ service cloud.firestore {
         data.online is bool &&
         data.available is bool &&
         (!('vehicleId' in data) || (data.vehicleId is string && data.vehicleId.size() <= 128)) &&
+        (!('carVehicleId' in data) || (data.carVehicleId is string && data.carVehicleId.size() <= 128)) &&
+        (!('motoVehicleId' in data) || (data.motoVehicleId is string && data.motoVehicleId.size() <= 128)) &&
+        (!('activeVehicleType' in data) || data.activeVehicleType in ['car', 'moto']) &&
         (!('vehicleSummary' in data) || (data.vehicleSummary is string && data.vehicleSummary.size() <= 160)) &&
         (!('pixKey' in data) || (data.pixKey is string && data.pixKey.size() <= 140)) &&
+        (!('approvalStatus' in data) || data.approvalStatus in ['pending_approval', 'approved', 'rejected', 'correction_requested']) &&
+        (!('submittedAt' in data) || data.submittedAt is timestamp) &&
+        (!('reviewedAt' in data) || data.reviewedAt is timestamp) &&
+        (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() <= 128)) &&
+        (!('reviewedByName' in data) || (data.reviewedByName is string && data.reviewedByName.size() <= 100)) &&
+        (!('reviewNotes' in data) || (data.reviewNotes is string && data.reviewNotes.size() <= 400)) &&
         data.rating is number && data.rating >= 0 && data.rating <= 5 &&
         data.totalRides is number && data.totalRides >= 0 &&
         (!('totalEarnings' in data) || (data.totalEarnings is number && data.totalEarnings >= 0)) &&
-        (!('currentLocation' in data) || (data.currentLocation is map && data.currentLocation.keys().hasOnly(['lat', 'lng', 'heading', 'updatedAt']))) &&
+        (!('currentLocation' in data) || (data.currentLocation is map && data.currentLocation.keys().hasOnly(['lat', 'lng', 'heading', 'accuracy', 'updatedAt']))) &&
         data.updatedAt is timestamp;
     }
 
@@ -119,24 +167,39 @@ service cloud.firestore {
     function isValidRide(data, rideId) {
       return data.keys().hasAll(['id', 'passengerId', 'origin', 'destination', 'estimatedPrice', 'paymentMethod', 'paymentStatus', 'status', 'createdAt']) &&
         data.keys().hasOnly([
-          'id', 'passengerId', 'passengerName', 'driverId', 'driverName', 'driverPhone', 'driverPhotoURL', 'driverPixKey',
-          'vehicleType', 'vehicleInfo', 'driverLocation', 'origin', 'destination', 'distanceKm',
-          'passengerCount', 'estimatedPrice', 'finalPrice', 'paymentMethod', 'paymentStatus', 'status',
-          'cancelReason', 'cancelledBy', 'declinedBy', 'expiresAt', 'rated',
+          'id', 'passengerId', 'passengerName', 'passengerRatingAverage', 'passengerRatingCount',
+          'driverId', 'driverName', 'driverPhone', 'driverPhotoURL', 'driverPixKey', 'driverRating',
+          'vehicleType', 'vehicleInfo', 'driverLocation', 'driverLocationUpdatedAt', 'lastDriverGpsAccuracyMeters',
+          'proximityNotifiedAt', 'arrivedNotifiedAt', 'trackingMetrics',
+          'origin', 'destination', 'distanceKm', 'passengerCount', 'estimatedPrice', 'finalPrice',
+          'paymentMethod', 'paymentStatus', 'status', 'cancelReason', 'cancelledBy', 'declinedBy',
+          'expiresAt', 'rated', 'passengerRated', 'driverRated',
           'createdAt', 'acceptedAt', 'startedAt', 'completedAt', 'cancelledAt', 'historyExpiresAt'
         ]) &&
         data.id == rideId &&
         isValidId(data.id) &&
         isValidId(data.passengerId) &&
         (!('passengerName' in data) || isValidString(data.passengerName, 1, 100)) &&
+        (!('passengerRatingAverage' in data) || (data.passengerRatingAverage is number && data.passengerRatingAverage >= 0 && data.passengerRatingAverage <= 5)) &&
+        (!('passengerRatingCount' in data) || (data.passengerRatingCount is number && data.passengerRatingCount >= 0)) &&
         (!('driverId' in data) || (data.driverId is string && data.driverId.size() <= 128)) &&
         (!('driverName' in data) || (data.driverName is string && data.driverName.size() <= 100)) &&
         (!('driverPhone' in data) || (data.driverPhone is string && data.driverPhone.size() <= 25)) &&
         (!('driverPhotoURL' in data) || (data.driverPhotoURL is string && data.driverPhotoURL.size() <= 500)) &&
         (!('driverPixKey' in data) || (data.driverPixKey is string && data.driverPixKey.size() <= 140)) &&
+        (!('driverRating' in data) || (data.driverRating is number && data.driverRating >= 0 && data.driverRating <= 5)) &&
         (!('vehicleType' in data) || data.vehicleType in ['car', 'moto']) &&
         (!('vehicleInfo' in data) || (data.vehicleInfo is map && data.vehicleInfo.keys().hasOnly(['vehicleType', 'brand', 'model', 'color', 'plate', 'year']))) &&
         (!('driverLocation' in data) || (data.driverLocation is map && data.driverLocation.keys().hasOnly(['lat', 'lng']))) &&
+        (!('driverLocationUpdatedAt' in data) || data.driverLocationUpdatedAt is timestamp) &&
+        (!('lastDriverGpsAccuracyMeters' in data) || (data.lastDriverGpsAccuracyMeters is number && data.lastDriverGpsAccuracyMeters >= 0)) &&
+        (!('proximityNotifiedAt' in data) || data.proximityNotifiedAt is timestamp) &&
+        (!('arrivedNotifiedAt' in data) || data.arrivedNotifiedAt is timestamp) &&
+        (!('trackingMetrics' in data) || (data.trackingMetrics is map && data.trackingMetrics.keys().hasOnly([
+          'updatesCount', 'skippedCount', 'skippedStaticCount', 'skippedLowAccuracyCount',
+          'gpsFailuresCount', 'notificationsSentCount', 'avgIntervalSeconds',
+          'estimatedWrites', 'estimatedReads'
+        ]))) &&
         isValidGeoPointMap(data.origin) &&
         isValidGeoPointMap(data.destination) &&
         (!('distanceKm' in data) || (data.distanceKm is number && data.distanceKm >= 0 && data.distanceKm <= 1500)) &&
@@ -145,12 +208,18 @@ service cloud.firestore {
         (!('finalPrice' in data) || (data.finalPrice is number && data.finalPrice >= 0 && data.finalPrice <= 25000)) &&
         data.paymentMethod in ['cash', 'pix'] &&
         data.paymentStatus in ['pending', 'paid'] &&
-        data.status in ['requested', 'searching_driver', 'accepted', 'driver_arriving', 'driver_arrived', 'in_progress', 'completed', 'cancelled', 'expired'] &&
+        data.status in [
+          'requested', 'searching_driver', 'accepted', 'driver_en_route',
+          'driver_arriving', 'driver_nearby', 'driver_arrived', 'in_progress',
+          'completed', 'cancelled', 'expired'
+        ] &&
         (!('cancelReason' in data) || (data.cancelReason is string && data.cancelReason.size() <= 240)) &&
         (!('cancelledBy' in data) || data.cancelledBy in ['passenger', 'driver', 'admin', 'system']) &&
         (!('declinedBy' in data) || (data.declinedBy is list && data.declinedBy.size() <= 50 && (data.declinedBy.size() == 0 || data.declinedBy[0] is string))) &&
         (!('expiresAt' in data) || data.expiresAt is number) &&
         (!('rated' in data) || data.rated is bool) &&
+        (!('passengerRated' in data) || data.passengerRated is bool) &&
+        (!('driverRated' in data) || data.driverRated is bool) &&
         (!('historyExpiresAt' in data) || data.historyExpiresAt is timestamp) &&
         data.createdAt is timestamp;
     }
@@ -184,14 +253,91 @@ service cloud.firestore {
 
     function isValidRating(data, ratingId) {
       return data.keys().hasAll(['id', 'rideId', 'passengerId', 'driverId', 'score', 'createdAt']) &&
-        data.keys().hasOnly(['id', 'rideId', 'passengerId', 'driverId', 'score', 'comment', 'createdAt']) &&
+        data.keys().hasOnly([
+          'id', 'rideId', 'passengerId', 'driverId', 'raterRole', 'targetUserId', 'raterName',
+          'score', 'comment', 'createdAt'
+        ]) &&
         data.id == ratingId &&
         isValidId(data.id) &&
         isValidId(data.rideId) &&
         isValidId(data.passengerId) &&
         isValidId(data.driverId) &&
+        (!('raterRole' in data) || data.raterRole in ['passenger', 'driver']) &&
+        (!('targetUserId' in data) || isValidId(data.targetUserId)) &&
+        (!('raterName' in data) || (data.raterName is string && data.raterName.size() <= 100)) &&
         data.score is number && data.score >= 1 && data.score <= 5 &&
         (!('comment' in data) || (data.comment is string && data.comment.size() <= 400)) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidUserRatingSummary(data, uid) {
+      return data.keys().hasAll(['uid', 'averageRating', 'totalRatings', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'averageRating', 'totalRatings', 'updatedAt']) &&
+        data.uid == uid &&
+        isValidId(data.uid) &&
+        data.averageRating is number && data.averageRating >= 1 && data.averageRating <= 5 &&
+        data.totalRatings is number && data.totalRatings >= 1 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidReport(data, reportId) {
+      return data.keys().hasAll([
+          'id', 'rideId', 'reporterId', 'reporterName', 'reporterRole',
+          'reportedUserId', 'reportedUserName', 'reportedUserRole',
+          'category', 'description', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'rideId', 'reporterId', 'reporterName', 'reporterRole',
+          'reportedUserId', 'reportedUserName', 'reportedUserRole',
+          'category', 'description', 'evidenceText', 'evidenceDataUrl',
+          'status', 'adminNotes', 'reviewedBy', 'reviewedByName', 'reviewedAt',
+          'penaltyApplied', 'penaltyStartsAt', 'penaltyEndsAt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id == reportId &&
+        isValidId(data.id) &&
+        isValidId(data.rideId) &&
+        isValidId(data.reporterId) &&
+        isValidString(data.reporterName, 1, 100) &&
+        data.reporterRole in ['passenger', 'driver'] &&
+        isValidId(data.reportedUserId) &&
+        isValidString(data.reportedUserName, 1, 100) &&
+        data.reportedUserRole in ['passenger', 'driver'] &&
+        data.category in [
+          'inappropriate_behavior', 'verbal_aggression', 'threats', 'harassment',
+          'discrimination', 'disrespect', 'payment_issues', 'false_information',
+          'app_misuse', 'other'
+        ] &&
+        isValidString(data.description, 5, 1000) &&
+        (!('evidenceText' in data) || (data.evidenceText is string && data.evidenceText.size() <= 500)) &&
+        (!('evidenceDataUrl' in data) || (data.evidenceDataUrl is string && data.evidenceDataUrl.size() <= 200000)) &&
+        data.status in ['open', 'in_review', 'upheld', 'dismissed', 'archived'] &&
+        (!('adminNotes' in data) || (data.adminNotes is string && data.adminNotes.size() <= 1000)) &&
+        (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() <= 128)) &&
+        (!('reviewedByName' in data) || (data.reviewedByName is string && data.reviewedByName.size() <= 100)) &&
+        (!('reviewedAt' in data) || data.reviewedAt is timestamp) &&
+        (!('penaltyApplied' in data) || data.penaltyApplied in ['warning', 'temporary_block', 'suspension', 'permanent_ban']) &&
+        (!('penaltyStartsAt' in data) || data.penaltyStartsAt is timestamp) &&
+        (!('penaltyEndsAt' in data) || data.penaltyEndsAt is timestamp) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAdminAuditLog(data, logId) {
+      return data.keys().hasAll(['id', 'actionType', 'targetUserId', 'adminId', 'adminEmail', 'summary', 'createdAt']) &&
+        data.keys().hasOnly([
+          'id', 'actionType', 'targetUserId', 'targetUserName', 'relatedId',
+          'adminId', 'adminEmail', 'summary', 'details', 'createdAt'
+        ]) &&
+        data.id == logId &&
+        isValidId(data.id) &&
+        isValidString(data.actionType, 2, 60) &&
+        isValidId(data.targetUserId) &&
+        (!('targetUserName' in data) || (data.targetUserName is string && data.targetUserName.size() <= 100)) &&
+        (!('relatedId' in data) || (data.relatedId is string && data.relatedId.size() <= 128)) &&
+        isValidId(data.adminId) &&
+        isValidString(data.adminEmail, 3, 150) &&
+        isValidString(data.summary, 2, 300) &&
+        (!('details' in data) || (data.details is string && data.details.size() <= 600)) &&
         data.createdAt is timestamp;
     }
 
@@ -200,7 +346,11 @@ service cloud.firestore {
         data.keys().hasOnly([
           'baseFare', 'pricePerKm', 'pricePerMinute', 'extraPassengerFeePercent', 'minimumFare',
           'motoBaseFare', 'motoPricePerKm', 'motoPricePerMinute', 'motoMinimumFare',
-          'currency', 'searchRadius', 'requestExpirationSeconds', 'updatedAt'
+          'currency', 'searchRadius', 'requestExpirationSeconds',
+          'proximityAlertMeters', 'arrivalRadiusMeters', 'maxGpsAccuracyMeters',
+          'distantUpdateIntervalSeconds', 'nearUpdateIntervalSeconds', 'inProgressUpdateIntervalSeconds',
+          'minDisplacementMeters', 'arrivalConsecutiveReadings', 'staleLocationThresholdSeconds',
+          'maxPlausibleSpeedMps', 'updatedAt'
         ]) &&
         data.baseFare is number && data.baseFare >= 0 && data.baseFare <= 500 &&
         data.pricePerKm is number && data.pricePerKm >= 0 && data.pricePerKm <= 100 &&
@@ -213,7 +363,63 @@ service cloud.firestore {
         (!('motoMinimumFare' in data) || (data.motoMinimumFare is number && data.motoMinimumFare >= 0 && data.motoMinimumFare <= 500)) &&
         isValidString(data.currency, 2, 10) &&
         data.searchRadius is number && data.searchRadius >= 1 && data.searchRadius <= 100 &&
-        data.requestExpirationSeconds is number && data.requestExpirationSeconds >= 10 && data.requestExpirationSeconds <= 300;
+        data.requestExpirationSeconds is number && data.requestExpirationSeconds >= 10 && data.requestExpirationSeconds <= 300 &&
+        (!('proximityAlertMeters' in data) || (data.proximityAlertMeters is number && data.proximityAlertMeters >= 50 && data.proximityAlertMeters <= 5000)) &&
+        (!('arrivalRadiusMeters' in data) || (data.arrivalRadiusMeters is number && data.arrivalRadiusMeters >= 10 && data.arrivalRadiusMeters <= 500)) &&
+        (!('maxGpsAccuracyMeters' in data) || (data.maxGpsAccuracyMeters is number && data.maxGpsAccuracyMeters >= 10 && data.maxGpsAccuracyMeters <= 500)) &&
+        (!('distantUpdateIntervalSeconds' in data) || (data.distantUpdateIntervalSeconds is number && data.distantUpdateIntervalSeconds >= 10 && data.distantUpdateIntervalSeconds <= 60)) &&
+        (!('nearUpdateIntervalSeconds' in data) || (data.nearUpdateIntervalSeconds is number && data.nearUpdateIntervalSeconds >= 5 && data.nearUpdateIntervalSeconds <= 20)) &&
+        (!('inProgressUpdateIntervalSeconds' in data) || (data.inProgressUpdateIntervalSeconds is number && data.inProgressUpdateIntervalSeconds >= 10 && data.inProgressUpdateIntervalSeconds <= 60)) &&
+        (!('minDisplacementMeters' in data) || (data.minDisplacementMeters is number && data.minDisplacementMeters >= 5 && data.minDisplacementMeters <= 200)) &&
+        (!('arrivalConsecutiveReadings' in data) || (data.arrivalConsecutiveReadings is number && data.arrivalConsecutiveReadings >= 1 && data.arrivalConsecutiveReadings <= 5)) &&
+        (!('staleLocationThresholdSeconds' in data) || (data.staleLocationThresholdSeconds is number && data.staleLocationThresholdSeconds >= 15 && data.staleLocationThresholdSeconds <= 180)) &&
+        (!('maxPlausibleSpeedMps' in data) || (data.maxPlausibleSpeedMps is number && data.maxPlausibleSpeedMps >= 15 && data.maxPlausibleSpeedMps <= 80));
+    }
+
+    function isValidRideTracking(data, rideId) {
+      return data.keys().hasAll([
+          'rideId', 'passengerId', 'driverId', 'lat', 'lng', 'accuracyMeters',
+          'status', 'trackingActive', 'updatesCount', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'rideId', 'passengerId', 'driverId', 'lat', 'lng', 'accuracyMeters',
+          'speedMps', 'heading', 'status', 'trackingActive',
+          'distanceToPickupMeters', 'distanceToDestMeters',
+          'etaMinutes', 'etaDistanceKm', 'etaUnavailable', 'etaUpdatedAt',
+          'updatesCount', 'skippedStaticCount', 'skippedLowAccuracyCount',
+          'gpsFailuresCount', 'intervalSumMs', 'intervalCount',
+          'notificationsSentCount', 'consecutiveArrivalReadings', 'updatedAt', 'expiresAt'
+        ]) &&
+        data.rideId == rideId &&
+        isValidId(data.rideId) &&
+        isValidId(data.passengerId) &&
+        isValidId(data.driverId) &&
+        data.lat is number && data.lat >= -90 && data.lat <= 90 &&
+        data.lng is number && data.lng >= -180 && data.lng <= 180 &&
+        data.accuracyMeters is number && data.accuracyMeters >= 0 && data.accuracyMeters <= 5000 &&
+        (!('speedMps' in data) || data.speedMps == null || (data.speedMps is number && data.speedMps >= 0 && data.speedMps <= 150)) &&
+        (!('heading' in data) || data.heading == null || (data.heading is number && data.heading >= 0 && data.heading <= 360)) &&
+        data.status in [
+          'accepted', 'driver_en_route', 'driver_arriving', 'driver_nearby',
+          'driver_arrived', 'in_progress', 'completed', 'cancelled', 'expired'
+        ] &&
+        data.trackingActive is bool &&
+        (!('distanceToPickupMeters' in data) || (data.distanceToPickupMeters is number && data.distanceToPickupMeters >= 0 && data.distanceToPickupMeters <= 2000000)) &&
+        (!('distanceToDestMeters' in data) || (data.distanceToDestMeters is number && data.distanceToDestMeters >= 0 && data.distanceToDestMeters <= 2000000)) &&
+        (!('etaMinutes' in data) || data.etaMinutes == null || (data.etaMinutes is number && data.etaMinutes >= 0 && data.etaMinutes <= 1500)) &&
+        (!('etaDistanceKm' in data) || data.etaDistanceKm == null || (data.etaDistanceKm is number && data.etaDistanceKm >= 0 && data.etaDistanceKm <= 2000)) &&
+        (!('etaUnavailable' in data) || data.etaUnavailable is bool) &&
+        (!('etaUpdatedAt' in data) || data.etaUpdatedAt is timestamp) &&
+        data.updatesCount is number && data.updatesCount >= 0 && data.updatesCount <= 50000 &&
+        (!('skippedStaticCount' in data) || (data.skippedStaticCount is number && data.skippedStaticCount >= 0)) &&
+        (!('skippedLowAccuracyCount' in data) || (data.skippedLowAccuracyCount is number && data.skippedLowAccuracyCount >= 0)) &&
+        (!('gpsFailuresCount' in data) || (data.gpsFailuresCount is number && data.gpsFailuresCount >= 0)) &&
+        (!('intervalSumMs' in data) || (data.intervalSumMs is number && data.intervalSumMs >= 0)) &&
+        (!('intervalCount' in data) || (data.intervalCount is number && data.intervalCount >= 0)) &&
+        (!('notificationsSentCount' in data) || (data.notificationsSentCount is number && data.notificationsSentCount >= 0)) &&
+        (!('consecutiveArrivalReadings' in data) || (data.consecutiveArrivalReadings is number && data.consecutiveArrivalReadings >= 0 && data.consecutiveArrivalReadings <= 10)) &&
+        (!('expiresAt' in data) || data.expiresAt is timestamp) &&
+        data.updatedAt is timestamp;
     }
 
     function isValidRideChatMessage(data, rideId, messageId) {
@@ -233,8 +439,9 @@ service cloud.firestore {
     }
 
     function isValidDriverTransition(fromStatus, toStatus) {
-      return (fromStatus == 'accepted' && toStatus == 'driver_arriving') ||
-        (fromStatus == 'driver_arriving' && toStatus == 'driver_arrived') ||
+      return (fromStatus == 'accepted' && toStatus in ['driver_en_route', 'driver_arriving', 'driver_nearby', 'driver_arrived', 'in_progress']) ||
+        (fromStatus in ['driver_en_route', 'driver_arriving'] && toStatus in ['driver_nearby', 'driver_arrived', 'in_progress']) ||
+        (fromStatus == 'driver_nearby' && toStatus in ['driver_arrived', 'in_progress']) ||
         (fromStatus == 'driver_arrived' && toStatus == 'in_progress') ||
         (fromStatus == 'in_progress' && toStatus == 'completed');
     }
@@ -247,7 +454,7 @@ service cloud.firestore {
       allow list, write: if false;
     }
 
-    // Users (PII isolated to owner or admin)
+    // Users (PII isolated to owner or admin; moderation fields strictly admin-controlled)
     match /users/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if isAdmin();
@@ -257,6 +464,7 @@ service cloud.firestore {
         isValidUser(incoming(), userId) &&
         incoming().role in ['passenger', 'driver'] &&
         incoming().active == true &&
+        (!('moderationStatus' in incoming()) || incoming().moderationStatus == 'active') &&
         incoming().createdAt == request.time;
       allow update: if isSignedIn() &&
         isValidId(userId) &&
@@ -264,14 +472,21 @@ service cloud.firestore {
         incoming().uid == existing().uid &&
         incoming().email == existing().email &&
         incoming().createdAt == existing().createdAt && (
-          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['active', 'name', 'phone'])) ||
-          (isOwner(userId) && incoming().role == existing().role && incoming().active == existing().active &&
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'active', 'name', 'phone',
+            'moderationStatus', 'moderationReason', 'moderationStartsAt', 'moderationEndsAt',
+            'moderationUpdatedAt', 'moderationUpdatedBy'
+          ])) ||
+          (isOwner(userId) &&
+            incoming().role == existing().role &&
+            incoming().active == existing().active &&
+            (!('moderationStatus' in incoming()) || incoming().moderationStatus == existing().moderationStatus) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'photoURL']))
         );
       allow delete: if false;
     }
 
-    // Drivers operational state
+    // Drivers operational & approval state (must start pending_approval, offline, and unapproved drivers cannot go online)
     match /drivers/{driverId} {
       allow get: if isValidId(driverId) && (isOwner(driverId) || isAdmin());
       allow list: if isAdmin();
@@ -279,6 +494,9 @@ service cloud.firestore {
         isValidId(driverId) &&
         isOwner(driverId) &&
         isValidDriver(incoming(), driverId) &&
+        incoming().approvalStatus == 'pending_approval' &&
+        incoming().online == false &&
+        incoming().available == false &&
         incoming().updatedAt == request.time;
       allow update: if isSignedIn() &&
         isValidId(driverId) &&
@@ -286,14 +504,31 @@ service cloud.firestore {
         incoming().uid == existing().uid &&
         incoming().updatedAt == request.time && (
           isAdmin() ||
-          (isOwner(driverId) && incoming().diff(existing()).affectedKeys().hasOnly([
-            'name', 'photoURL', 'online', 'available', 'currentLocation', 'vehicleId', 'vehicleSummary', 'pixKey', 'totalRides', 'totalEarnings', 'updatedAt'
-          ]))
+          (
+            isOwner(driverId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'photoURL', 'online', 'available', 'currentLocation',
+              'vehicleId', 'carVehicleId', 'motoVehicleId', 'activeVehicleType', 'vehicleSummary',
+              'pixKey', 'approvalStatus', 'submittedAt', 'totalRides', 'totalEarnings', 'updatedAt'
+            ]) &&
+            // Driver may never self-approve or go online unless approved and unrestricted
+            (
+              (!('approvalStatus' in existing()) && (!('approvalStatus' in incoming()) || incoming().approvalStatus == 'pending_approval')) ||
+              ('approvalStatus' in existing() && (
+                incoming().approvalStatus == existing().approvalStatus ||
+                (existing().approvalStatus == 'correction_requested' && incoming().approvalStatus == 'pending_approval')
+              ))
+            ) &&
+            (
+              (incoming().online == false && incoming().available == false) ||
+              ('approvalStatus' in existing() && existing().approvalStatus == 'approved' && !isCallerRestricted())
+            )
+          )
         );
       allow delete: if false;
     }
 
-    // Active Drivers Live Map Presence (non-PII coordinates only, readable by signed-in users)
+    // Active Drivers Live Map Presence (only approved and unrestricted drivers may broadcast online presence)
     match /activeDrivers/{driverId} {
       allow get: if isValidId(driverId) && isSignedIn();
       allow list: if isSignedIn();
@@ -301,11 +536,14 @@ service cloud.firestore {
         isValidId(driverId) &&
         isOwner(driverId) &&
         isValidActiveDriver(incoming(), driverId) &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time && (
+          incoming().online == false ||
+          (isDriverApproved(driverId) && !isCallerRestricted())
+        );
       allow delete: if isAdmin() || (isSignedIn() && isValidId(driverId) && isOwner(driverId));
     }
 
-    // Vehicles
+    // Independent Vehicles (Car & Moto stored separately per driver)
     match /vehicles/{vehicleId} {
       allow get: if isValidId(vehicleId) && (isAdmin() || (isSignedIn() && existing().driverId == request.auth.uid));
       allow list: if isAdmin() || (isSignedIn() && resource.data.driverId == request.auth.uid);
@@ -322,21 +560,22 @@ service cloud.firestore {
       allow delete: if isAdmin() || (isSignedIn() && isValidId(vehicleId) && existing().driverId == request.auth.uid);
     }
 
-    // Rides (state machine + exclusive acceptance)
+    // Rides (enforces caller restriction & driver approval gates, atomic acceptance, automated GPS updates, and rating flags)
     match /rides/{rideId} {
       allow get: if isValidId(rideId) && isSignedIn() && (
         isAdmin() ||
         existing().passengerId == request.auth.uid ||
         existing().driverId == request.auth.uid ||
-        existing().status in ['requested', 'searching_driver']
+        (existing().status in ['requested', 'searching_driver'] && isDriverApproved(request.auth.uid) && !isCallerRestricted())
       );
       allow list: if isSignedIn() && (
         isAdmin() ||
         resource.data.passengerId == request.auth.uid ||
         resource.data.driverId == request.auth.uid ||
-        resource.data.status in ['requested', 'searching_driver']
+        (resource.data.status in ['requested', 'searching_driver'] && isDriverApproved(request.auth.uid) && !isCallerRestricted())
       );
       allow create: if isSignedIn() &&
+        !isCallerRestricted() &&
         isValidId(rideId) &&
         isValidRide(incoming(), rideId) &&
         incoming().passengerId == request.auth.uid &&
@@ -350,47 +589,61 @@ service cloud.firestore {
         incoming().id == existing().id &&
         incoming().passengerId == existing().passengerId &&
         incoming().createdAt == existing().createdAt && (
-          // Admin override
           isAdmin() ||
-          // Action: Passenger marks completed ride as rated
+          // Passenger marks completed ride as rated
           (existing().status == 'completed' &&
             existing().passengerId == request.auth.uid &&
             incoming().status == 'completed' &&
             incoming().rated == true &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['rated'])) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['rated', 'passengerRated'])) ||
+          // Assigned Driver marks completed ride as driverRated
+          (existing().status == 'completed' &&
+            existing().driverId == request.auth.uid &&
+            incoming().status == 'completed' &&
+            incoming().driverRated == true &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['driverRated'])) ||
           // Non-terminal transitions only
           (!(existing().status in ['completed', 'cancelled', 'expired']) && (
-            // Action: Exclusive Driver Acceptance
+            // Exclusive Driver Acceptance (must be approved & unrestricted)
             (existing().status in ['requested', 'searching_driver'] &&
               (!('driverId' in existing()) || existing().driverId == '') &&
+              isDriverApproved(request.auth.uid) &&
+              !isCallerRestricted() &&
               incoming().driverId == request.auth.uid &&
               incoming().status == 'accepted' &&
               incoming().acceptedAt == request.time &&
               incoming().diff(existing()).affectedKeys().hasOnly([
-                'driverId', 'driverName', 'driverPhone', 'driverPhotoURL', 'driverPixKey', 'vehicleInfo', 'driverLocation', 'status', 'acceptedAt'
+                'driverId', 'driverName', 'driverPhone', 'driverPhotoURL', 'driverPixKey',
+                'driverRating', 'vehicleInfo', 'driverLocation', 'status', 'acceptedAt'
               ])) ||
-            // Action: Driver Declines Open Ride
+            // Driver Declines Open Ride
             (existing().status in ['requested', 'searching_driver'] &&
+              isDriverApproved(request.auth.uid) &&
               incoming().status == existing().status &&
               incoming().diff(existing()).affectedKeys().hasOnly(['declinedBy'])) ||
-            // Action: Assigned Driver Advances Ride Status
+            // Assigned Driver Advances Ride Status (including automated GPS approach & arrival)
             (existing().driverId == request.auth.uid &&
               incoming().driverId == existing().driverId &&
               isValidDriverTransition(existing().status, incoming().status) &&
               incoming().diff(existing()).affectedKeys().hasOnly([
-                'status', 'driverLocation', 'startedAt', 'completedAt', 'finalPrice', 'paymentStatus', 'historyExpiresAt'
+                'status', 'driverLocation', 'driverLocationUpdatedAt', 'lastDriverGpsAccuracyMeters',
+                'proximityNotifiedAt', 'arrivedNotifiedAt', 'trackingMetrics',
+                'startedAt', 'completedAt', 'finalPrice', 'paymentStatus', 'historyExpiresAt'
               ])) ||
-            // Action: Assigned Driver Updates Location
+            // Assigned Driver Updates Location & Proximity Notification Metadata
             (existing().driverId == request.auth.uid &&
               incoming().driverId == existing().driverId &&
               incoming().status == existing().status &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['driverLocation'])) ||
-            // Action: Passenger or Assigned Driver Cancels
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'driverLocation', 'driverLocationUpdatedAt', 'lastDriverGpsAccuracyMeters',
+                'proximityNotifiedAt', 'trackingMetrics'
+              ])) ||
+            // Passenger or Assigned Driver Cancels
             ((existing().passengerId == request.auth.uid || existing().driverId == request.auth.uid) &&
               incoming().status == 'cancelled' &&
               incoming().cancelledAt == request.time &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cancelReason', 'cancelledBy', 'cancelledAt', 'historyExpiresAt'])) ||
-            // Action: Ride Expiration
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cancelReason', 'cancelledBy', 'cancelledAt', 'historyExpiresAt', 'trackingMetrics'])) ||
+            // Ride Expiration
             (existing().passengerId == request.auth.uid &&
               existing().status in ['requested', 'searching_driver'] &&
               incoming().status == 'expired' &&
@@ -411,7 +664,7 @@ service cloud.firestore {
         )
       );
 
-      // Temporary in-ride chat messages (active only while ride is accepted or in progress)
+      // Temporary in-ride chat messages
       match /messages/{messageId} {
         allow get: if isValidId(rideId) &&
           isValidId(messageId) &&
@@ -432,7 +685,9 @@ service cloud.firestore {
           incoming().senderId == request.auth.uid &&
           incoming().createdAt == request.time &&
           exists(/databases/$(database)/documents/rides/$(rideId)) &&
-          get(/databases/$(database)/documents/rides/$(rideId)).data.status in ['accepted', 'driver_arriving', 'driver_arrived', 'in_progress'] &&
+          get(/databases/$(database)/documents/rides/$(rideId)).data.status in [
+            'accepted', 'driver_en_route', 'driver_arriving', 'driver_nearby', 'driver_arrived', 'in_progress'
+          ] &&
           get(/databases/$(database)/documents/rides/$(rideId)).data.passengerId == incoming().passengerId &&
           get(/databases/$(database)/documents/rides/$(rideId)).data.driverId == incoming().driverId &&
           (
@@ -448,6 +703,60 @@ service cloud.firestore {
             existing().driverId == request.auth.uid
           );
       }
+    }
+
+    // Live Single-Document Ride Tracking (1 mutable doc per active ride; strictly scoped to participants & admin)
+    match /rideTracking/{rideId} {
+      allow get: if isValidId(rideId) && isSignedIn() && (
+        isAdmin() ||
+        (resource != null && (existing().passengerId == request.auth.uid || existing().driverId == request.auth.uid)) ||
+        (resource == null && exists(/databases/$(database)/documents/rides/$(rideId)) && (
+          get(/databases/$(database)/documents/rides/$(rideId)).data.passengerId == request.auth.uid ||
+          get(/databases/$(database)/documents/rides/$(rideId)).data.driverId == request.auth.uid
+        ))
+      );
+      allow list: if isAdmin() || (
+        isSignedIn() && (
+          resource.data.passengerId == request.auth.uid ||
+          resource.data.driverId == request.auth.uid
+        )
+      );
+      allow create: if isSignedIn() &&
+        isValidId(rideId) &&
+        isValidRideTracking(incoming(), rideId) &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/rides/$(rideId)) &&
+        get(/databases/$(database)/documents/rides/$(rideId)).data.passengerId == incoming().passengerId &&
+        get(/databases/$(database)/documents/rides/$(rideId)).data.driverId == incoming().driverId &&
+        (
+          (incoming().driverId == request.auth.uid && isDriverApproved(request.auth.uid) && !isCallerRestricted()) ||
+          (incoming().passengerId == request.auth.uid && incoming().trackingActive == false && incoming().status in ['completed', 'cancelled', 'expired'])
+        );
+      allow update: if isSignedIn() &&
+        isValidId(rideId) &&
+        isValidRideTracking(incoming(), rideId) &&
+        incoming().rideId == existing().rideId &&
+        incoming().passengerId == existing().passengerId &&
+        incoming().driverId == existing().driverId &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (existing().driverId == request.auth.uid && isDriverApproved(request.auth.uid) && !isCallerRestricted()) ||
+          (existing().passengerId == request.auth.uid &&
+            incoming().trackingActive == false &&
+            incoming().status in ['completed', 'cancelled', 'expired'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['trackingActive', 'status', 'updatedAt', 'expiresAt']))
+        );
+      allow delete: if isValidId(rideId) && isSignedIn() && (
+        isAdmin() ||
+        (
+          (existing().passengerId == request.auth.uid || existing().driverId == request.auth.uid) &&
+          (
+            !existing().trackingActive ||
+            ('expiresAt' in existing() && existing().expiresAt is timestamp && request.time >= existing().expiresAt) ||
+            (request.time >= existing().updatedAt + duration.value(24, 'h'))
+          )
+        )
+      );
     }
 
     // Notifications
@@ -491,7 +800,7 @@ service cloud.firestore {
       allow delete: if isAdmin() || (isSignedIn() && isValidId(tokenId) && existing().userId == request.auth.uid);
     }
 
-    // Ratings
+    // Bidirectional Ratings (deterministic IDs prevent duplicate ratings per direction per ride)
     match /ratings/{ratingId} {
       allow get: if isValidId(ratingId) && isSignedIn() && (
         isAdmin() ||
@@ -505,14 +814,95 @@ service cloud.firestore {
       );
       allow create: if isSignedIn() &&
         isValidId(ratingId) &&
+        !exists(/databases/$(database)/documents/ratings/$(ratingId)) &&
         isValidRating(incoming(), ratingId) &&
-        incoming().passengerId == request.auth.uid &&
         incoming().createdAt == request.time &&
-        exists(/databases/$(database)/documents/rides/$(incoming().rideId));
+        exists(/databases/$(database)/documents/rides/$(incoming().rideId)) &&
+        get(/databases/$(database)/documents/rides/$(incoming().rideId)).data.status == 'completed' && (
+          (
+            (!('raterRole' in incoming()) || incoming().raterRole == 'passenger') &&
+            incoming().passengerId == request.auth.uid &&
+            get(/databases/$(database)/documents/rides/$(incoming().rideId)).data.passengerId == request.auth.uid &&
+            get(/databases/$(database)/documents/rides/$(incoming().rideId)).data.driverId == incoming().driverId
+          ) ||
+          (
+            incoming().raterRole == 'driver' &&
+            incoming().driverId == request.auth.uid &&
+            get(/databases/$(database)/documents/rides/$(incoming().rideId)).data.driverId == request.auth.uid &&
+            get(/databases/$(database)/documents/rides/$(incoming().rideId)).data.passengerId == incoming().passengerId
+          )
+        );
       allow update, delete: if isAdmin();
     }
 
-    // Global Settings (tariffs & expiration)
+    // Public/Non-PII Aggregated User Rating Summary
+    match /userRatings/{userId} {
+      allow get: if isValidId(userId) && isSignedIn();
+      allow list: if isAdmin();
+      allow create, update: if isSignedIn() &&
+        isValidId(userId) &&
+        isValidUserRatingSummary(incoming(), userId) &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          isDriverApproved(request.auth.uid) ||
+          isOwner(userId) ||
+          exists(/databases/$(database)/documents/drivers/$(userId))
+        );
+      allow delete: if false;
+    }
+
+    // Reports & Moderation Complaints (no anonymous reports; no automatic bans; preserved for history)
+    match /reports/{reportId} {
+      allow get: if isValidId(reportId) && isSignedIn() && (
+        isAdmin() ||
+        existing().reporterId == request.auth.uid
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        resource.data.reporterId == request.auth.uid
+      );
+      allow create: if isSignedIn() &&
+        !isCallerRestricted() &&
+        isValidId(reportId) &&
+        isValidReport(incoming(), reportId) &&
+        incoming().reporterId == request.auth.uid &&
+        incoming().reportedUserId != request.auth.uid &&
+        incoming().status == 'open' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/rides/$(incoming().rideId)) &&
+        (
+          (incoming().reporterRole == 'passenger' &&
+            get(/databases/$(database)/documents/rides/$(incoming().rideId)).data.passengerId == request.auth.uid &&
+            get(/databases/$(database)/documents/rides/$(incoming().rideId)).data.driverId == incoming().reportedUserId) ||
+          (incoming().reporterRole == 'driver' &&
+            get(/databases/$(database)/documents/rides/$(incoming().rideId)).data.driverId == request.auth.uid &&
+            get(/databases/$(database)/documents/rides/$(incoming().rideId)).data.passengerId == incoming().reportedUserId)
+        );
+      allow update: if isAdmin() &&
+        isValidId(reportId) &&
+        isValidReport(incoming(), reportId) &&
+        incoming().id == existing().id &&
+        incoming().rideId == existing().rideId &&
+        incoming().reporterId == existing().reporterId &&
+        incoming().reportedUserId == existing().reportedUserId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // Immutable Admin Audit Trail (approvals & moderation decisions)
+    match /adminAuditLogs/{logId} {
+      allow get, list: if isAdmin();
+      allow create: if isAdmin() &&
+        isValidId(logId) &&
+        isValidAdminAuditLog(incoming(), logId) &&
+        incoming().adminId == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // Global Settings (tariffs, expiration & GPS proximity thresholds)
     match /settings/{settingId} {
       allow get: if isValidId(settingId) && isSignedIn();
       allow list: if isAdmin();

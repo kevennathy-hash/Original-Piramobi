@@ -143,8 +143,10 @@ export function formatDateTimeBR(isoDate?: string): string {
 const VALID_TRANSITIONS: Record<RideStatus, RideStatus[]> = {
   requested: ['searching_driver', 'accepted', 'cancelled', 'expired'],
   searching_driver: ['accepted', 'cancelled', 'expired'],
-  accepted: ['driver_arriving', 'cancelled'],
-  driver_arriving: ['driver_arrived', 'cancelled'],
+  accepted: ['driver_en_route', 'driver_arriving', 'driver_nearby', 'driver_arrived', 'in_progress', 'cancelled'],
+  driver_en_route: ['driver_nearby', 'driver_arrived', 'in_progress', 'cancelled'],
+  driver_arriving: ['driver_nearby', 'driver_arrived', 'in_progress', 'cancelled'],
+  driver_nearby: ['driver_arrived', 'in_progress', 'cancelled'],
   driver_arrived: ['in_progress', 'cancelled'],
   in_progress: ['completed', 'cancelled'],
   completed: [],
@@ -161,7 +163,9 @@ export function isActiveRideStatus(status: RideStatus): boolean {
     status === 'requested' ||
     status === 'searching_driver' ||
     status === 'accepted' ||
+    status === 'driver_en_route' ||
     status === 'driver_arriving' ||
+    status === 'driver_nearby' ||
     status === 'driver_arrived' ||
     status === 'in_progress'
   );
@@ -177,8 +181,11 @@ export function getNextDriverStatus(current: RideStatus): {
 } | null {
   switch (current) {
     case 'accepted':
-      return { nextStatus: 'driver_arriving', actionLabel: 'Informar que estou a caminho' };
+      return { nextStatus: 'driver_en_route', actionLabel: 'Informar que estou a caminho' };
+    case 'driver_en_route':
     case 'driver_arriving':
+      return { nextStatus: 'driver_arrived', actionLabel: 'Informar chegada ao passageiro' };
+    case 'driver_nearby':
       return { nextStatus: 'driver_arrived', actionLabel: 'Informar chegada ao passageiro' };
     case 'driver_arrived':
       return { nextStatus: 'in_progress', actionLabel: 'Iniciar corrida' };

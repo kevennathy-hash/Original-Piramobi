@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Bell,
   Bike,
   Car,
@@ -15,6 +16,7 @@ import {
   MapPin,
   Navigation,
   Phone,
+  Radar,
   Star,
   User,
   Users,
@@ -23,6 +25,7 @@ import {
 import { LegalDocumentPage, type LegalDocType } from '../../components/LegalDocumentModal';
 import { OpenStreetMapView } from '../../components/OpenStreetMapView';
 import { PushNotificationPanel } from '../../components/PushNotificationPanel';
+import { ReportModal } from '../../components/ReportModal';
 import { RideChatPanel } from '../../components/RideChatPanel';
 import { ThemeToggleButton } from '../../components/ThemeToggleButton';
 import type { AppTheme } from '../../utils/theme';
@@ -50,10 +53,15 @@ import type {
   OnlineDriverPresence,
   PaymentMethod,
   PushTokenRecord,
+  RatingRecord,
+  ReportCategory,
   Ride,
   RideChatMessage,
+  RideLiveTracking,
+  RideStatus,
   TariffSettings,
   UserProfile,
+  UserRatingSummary,
   VehicleCategory,
 } from '../../types';
 import {
@@ -75,12 +83,27 @@ import {
   formatDateTimeBR,
   isActiveRideStatus,
 } from '../../utils/rideEngine';
+import {
+  formatCountdownMMSS,
+  getRemainingRequestSeconds,
+} from '../../utils/rideTimeout';
+import {
+  calculateDirectDistanceMeters,
+  getRemainingCompletionSummarySeconds,
+  isCompletionSummaryVisibleOnHome,
+} from '../../utils/rideTracking';
+import {
+  formatLastGpsUpdateBR,
+  formatPassengerTrackingStatusMessage,
+  isTrackingLocationStale,
+} from '../../utils/smartRideTracking';
 
 type PassengerTab = 'home' | 'history' | 'notifications' | 'profile';
 
 interface PassengerWorkspaceProps {
   user: UserProfile;
   rides: Ride[];
+  liveTracking?: RideLiveTracking | null;
   notifications: AppNotification[];
   pushTokens: PushTokenRecord[];
   onlineDrivers: OnlineDriverPresence[];
@@ -106,6 +129,21 @@ interface PassengerWorkspaceProps {
   onRegisterPushToken: () => Promise<void>;
   onRegisterExpoToken: (expoToken: string) => Promise<void>;
   onSendTestPush: () => Promise<{ ok: boolean; message: string }>;
+  receivedRatings?: RatingRecord[];
+  ratingSummary?: UserRatingSummary | null;
+  onSubmitReport: (payload: {
+    rideId: string;
+    reporterId: string;
+    reporterName: string;
+    reporterRole: 'passenger' | 'driver';
+    reportedUserId: string;
+    reportedUserName: string;
+    reportedUserRole: 'passenger' | 'driver';
+    category: ReportCategory;
+    description: string;
+    evidenceText?: string;
+    evidenceDataUrl?: string;
+  }) => Promise<void>;
   chatMessages?: RideChatMessage[];
   onSendChatMessage?: (ride: Ride, text: string) => Promise<void>;
   theme?: AppTheme;
@@ -115,6 +153,7 @@ interface PassengerWorkspaceProps {
 export function PassengerWorkspace({
   user,
   rides,
+  liveTracking = null,
   notifications,
   pushTokens,
   onlineDrivers,
@@ -127,6 +166,9 @@ export function PassengerWorkspace({
   onRegisterPushToken,
   onRegisterExpoToken,
   onSendTestPush,
+  receivedRatings = [],
+  ratingSummary = null,
+  onSubmitReport,
   chatMessages = [],
   onSendChatMessage,
   theme,
@@ -320,9 +362,20 @@ export function PassengerWorkspace({
   const [editPhone, setEditPhone] = useState(user.phone);
   const [profileSavedMsg, setProfileSavedMsg] = useState<string | null>(null);
 
+  // Report modal state
+  const [reportRide, setReportRide] = useState<Ride | null>(null);
+  const [reportFeedback, setReportFeedback] = useState<string | null>(null);
+
+  const [dismissedAutoCancelId, setDismissedAutoCancelId] = useState<string | null>(null);
+  const [waitNowMs, setWaitNowMs] = useState<number>(() => Date.now());
+
   const activeRide = useMemo(
     () => rides.find((r) => isActiveRideStatus(r.status)) || null,
     [rides]
+  );
+
+  const isSearchingDriver = Boolean(
+    activeRide && (activeRide.status === 'requested' || activeRide.status === 'searching_driver')
   );
 
   const lastCompletedRide = useMemo(
@@ -330,24 +383,199 @@ export function PassengerWorkspace({
     [rides]
   );
 
+  const homeSummaryVisible = useMemo(
+    () =>
+      Boolean(
+        !activeRide &&
+          lastCompletedRide &&
+          isCompletionSummaryVisibleOnHome(lastCompletedRide, waitNowMs)
+      ),
+    [activeRide, lastCompletedRide, waitNowMs]
+  );
+
+  const homeSummaryRemainingSec = useMemo(
+    () =>
+      lastCompletedRide
+        ? getRemainingCompletionSummarySeconds(lastCompletedRide, waitNowMs)
+        : 0,
+    [lastCompletedRide, waitNowMs]
+  );
+
+  const isTrackedActiveRide = Boolean(
+    activeRide &&
+      activeRide.driverId &&
+      (activeRide.status === 'accepted' ||
+        activeRide.status === 'driver_en_route' ||
+        activeRide.status === 'driver_arriving' ||
+        activeRide.status === 'driver_nearby' ||
+        activeRide.status === 'driver_arrived' ||
+        activeRide.status === 'in_progress')
+  );
+
+  useEffect(() => {
+    const shouldTickCompletion = Boolean(!activeRide && lastCompletedRide && homeSummaryRemainingSec > 0);
+    if (!isSearchingDriver && !isTrackedActiveRide && !shouldTickCompletion) return;
+    setWaitNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setWaitNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isSearchingDriver, isTrackedActiveRide, activeRide, lastCompletedRide?.id, homeSummaryRemainingSec > 0]);
+
+  const recentAutoCancelledRide = useMemo(() => {
+    if (activeRide || rides.length === 0) return null;
+    const latest = rides[0];
+    if (
+      latest.status === 'cancelled' &&
+      latest.cancelledBy === 'system' &&
+      latest.id !== dismissedAutoCancelId
+    ) {
+      return latest;
+    }
+    return null;
+  }, [activeRide, rides, dismissedAutoCancelId]);
+
   const unreadCount = useMemo(
     () => notifications.filter((n) => !n.read).length,
     [notifications]
   );
+
+  const passengerRatingStats = useMemo(() => {
+    if (ratingSummary && ratingSummary.totalRatings > 0) {
+      return {
+        average: ratingSummary.averageRating,
+        count: ratingSummary.totalRatings,
+      };
+    }
+    if (receivedRatings.length > 0) {
+      const sum = receivedRatings.reduce((acc, r) => acc + r.score, 0);
+      return {
+        average: Number((sum / receivedRatings.length).toFixed(2)),
+        count: receivedRatings.length,
+      };
+    }
+    return { average: 5.0, count: 0 };
+  }, [ratingSummary, receivedRatings]);
+
+  const matchedLiveTracking =
+    activeRide && liveTracking && liveTracking.rideId === activeRide.id ? liveTracking : null;
+
+  const activeRideLiveLocation = useMemo(() => {
+    if (!activeRide) return null;
+    if (
+      matchedLiveTracking &&
+      Number.isFinite(matchedLiveTracking.lat) &&
+      Number.isFinite(matchedLiveTracking.lng)
+    ) {
+      return { lat: matchedLiveTracking.lat, lng: matchedLiveTracking.lng };
+    }
+    return activeRide.driverLocation || null;
+  }, [activeRide, matchedLiveTracking]);
+
+  const lastGpsUpdatedAtIso = useMemo(() => {
+    if (!activeRide) return null;
+    return (
+      matchedLiveTracking?.updatedAt ||
+      activeRide.driverLocationUpdatedAt ||
+      activeRide.acceptedAt ||
+      null
+    );
+  }, [activeRide, matchedLiveTracking]);
+
+  const staleGpsState = useMemo(() => {
+    if (!isTrackedActiveRide) {
+      return { stale: false, ageSeconds: null, message: null };
+    }
+    return isTrackingLocationStale(
+      lastGpsUpdatedAtIso,
+      waitNowMs,
+      settings.staleLocationThresholdSeconds
+    );
+  }, [isTrackedActiveRide, lastGpsUpdatedAtIso, waitNowMs, settings.staleLocationThresholdSeconds]);
 
   const routeOrigin = activeRide ? activeRide.origin : originCoords;
   const routeDestination = activeRide ? activeRide.destination : destCoords;
   const { route: roadRoute, loading: routeLoading } = useRoadRoute(routeOrigin, routeDestination);
 
   const shouldFetchApproachRoute = Boolean(
-    activeRide?.driverLocation &&
+    activeRideLiveLocation &&
+      activeRide &&
       isPickupApproachPhase(activeRide.status) &&
-      isWithinSameCity(activeRide.driverLocation, activeRide.origin)
+      isWithinSameCity(activeRideLiveLocation, activeRide.origin)
   );
-  const { route: approachRoadRoute } = useRoadRoute(
-    shouldFetchApproachRoute ? activeRide?.driverLocation : null,
-    shouldFetchApproachRoute ? activeRide?.origin : null
+  const { route: approachRoadRoute, etaAvailable: approachEtaAvailable } = useRoadRoute(
+    shouldFetchApproachRoute ? activeRideLiveLocation : null,
+    shouldFetchApproachRoute ? activeRide?.origin : null,
+    { throttleMovingOrigin: true }
   );
+
+  const shouldFetchInProgressRoute = Boolean(
+    activeRideLiveLocation &&
+      activeRide &&
+      activeRide.status === 'in_progress' &&
+      isWithinSameCity(activeRideLiveLocation, activeRide.destination)
+  );
+  const { route: inProgressRoadRoute, etaAvailable: inProgressEtaAvailable } = useRoadRoute(
+    shouldFetchInProgressRoute ? activeRideLiveLocation : null,
+    shouldFetchInProgressRoute ? activeRide?.destination : null,
+    { throttleMovingOrigin: true }
+  );
+
+  const liveApproachDistanceMeters = useMemo(() => {
+    if (!activeRide || !activeRideLiveLocation) return null;
+    if (isPickupApproachPhase(activeRide.status)) {
+      return (
+        matchedLiveTracking?.distanceToPickupMeters ??
+        calculateDirectDistanceMeters(activeRideLiveLocation, activeRide.origin)
+      );
+    }
+    if (activeRide.status === 'in_progress') {
+      return (
+        matchedLiveTracking?.distanceToDestMeters ??
+        calculateDirectDistanceMeters(activeRideLiveLocation, activeRide.destination)
+      );
+    }
+    return null;
+  }, [activeRide, activeRideLiveLocation, matchedLiveTracking]);
+
+  const realTrackingEtaMinutes = useMemo(() => {
+    if (!activeRide) return null;
+    if (activeRide.status === 'in_progress') {
+      if (inProgressEtaAvailable && typeof inProgressRoadRoute?.durationMinutes === 'number') {
+        return inProgressRoadRoute.durationMinutes;
+      }
+      if (!matchedLiveTracking?.etaUnavailable && typeof matchedLiveTracking?.etaMinutes === 'number') {
+        return matchedLiveTracking.etaMinutes;
+      }
+      return null;
+    }
+    if (approachEtaAvailable && typeof approachRoadRoute?.durationMinutes === 'number') {
+      return approachRoadRoute.durationMinutes;
+    }
+    if (!matchedLiveTracking?.etaUnavailable && typeof matchedLiveTracking?.etaMinutes === 'number') {
+      return matchedLiveTracking.etaMinutes;
+    }
+    return null;
+  }, [
+    activeRide,
+    inProgressEtaAvailable,
+    inProgressRoadRoute?.durationMinutes,
+    approachEtaAvailable,
+    approachRoadRoute?.durationMinutes,
+    matchedLiveTracking,
+  ]);
+
+  const trackingStatusCopy = useMemo(() => {
+    if (!activeRide) {
+      return { headline: '', detail: '' };
+    }
+    return formatPassengerTrackingStatusMessage({
+      status: activeRide.status,
+      etaMinutes: realTrackingEtaMinutes,
+      etaAvailable: Boolean(realTrackingEtaMinutes !== null && realTrackingEtaMinutes > 0),
+      distanceMeters: liveApproachDistanceMeters,
+    });
+  }, [activeRide, realTrackingEtaMinutes, liveApproachDistanceMeters]);
 
   const estimatedDistanceKm = useMemo(() => {
     if (!destCoords) return null;
@@ -516,7 +744,7 @@ export function PassengerWorkspace({
                     ? { address: destAddress, ...destCoords }
                     : null
               }
-              driverLocation={activeRide?.driverLocation || null}
+              driverLocation={activeRideLiveLocation}
               assignedDriverId={activeRide?.driverId || null}
               assignedVehicleType={
                 activeRide?.vehicleInfo?.vehicleType || activeRide?.vehicleType || 'car'
@@ -534,20 +762,63 @@ export function PassengerWorkspace({
               <p className="text-xs pm-text-muted px-1">{geo.error}</p>
             )}
 
-            {/* Last Ride Summary & Direct Pix Payment Card when ride finishes */}
-            {!activeRide && lastCompletedRide && (
+            {/* Prominent banner when the last request was automatically cancelled after 2 minutes */}
+            {!activeRide && recentAutoCancelledRide && (
+              <div
+                data-testid="passenger-auto-cancelled-banner"
+                className="pm-card border border-amber-500/40 bg-amber-500/10 rounded-2xl p-5 space-y-3"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-bold text-amber-600 dark:text-amber-300">
+                        Solicitação cancelada automaticamente
+                      </span>
+                      <span className="text-[11px] px-2 py-0.5 rounded-md pm-subcard border font-semibold">
+                        {VEHICLE_CATEGORY_LABELS[recentAutoCancelledRide.vehicleType || 'car']}
+                      </span>
+                    </div>
+                    <p className="text-sm font-semibold">
+                      {recentAutoCancelledRide.destination.address}
+                    </p>
+                    <p className="text-xs pm-text-muted">
+                      {recentAutoCancelledRide.cancelReason ||
+                        'Cancelada automaticamente: nenhum motorista aceitou dentro de 2 minutos.'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="dismiss-auto-cancel-btn"
+                    onClick={() => setDismissedAutoCancelId(recentAutoCancelledRide.id)}
+                    className="min-h-[36px] px-3 rounded-xl border pm-subcard text-xs font-semibold hover:opacity-90 whitespace-nowrap"
+                  >
+                    Fechar
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Last Ride Summary & Direct Pix Payment Card — Strictly visible on Home for 5 minutes after completion */}
+            {homeSummaryVisible && lastCompletedRide && (
               <div
                 data-testid="passenger-completed-summary"
+                data-remaining-seconds={homeSummaryRemainingSec}
                 className="pm-card border rounded-2xl p-5 space-y-4"
               >
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                   <div className="space-y-1">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className="text-xs font-bold text-emerald-600 dark:text-emerald-400">
                         Corrida finalizada
                       </span>
                       <span className="text-[11px] px-2 py-0.5 rounded-md pm-subcard border font-semibold">
                         {VEHICLE_CATEGORY_LABELS[lastCompletedRide.vehicleType || 'car']}
+                      </span>
+                      <span
+                        data-testid="passenger-completion-window-badge"
+                        className="text-[11px] font-mono px-2 py-0.5 rounded-md bg-[#2563EB]/10 text-[#2563EB] dark:text-blue-300 font-semibold"
+                      >
+                        Visível por {formatCountdownMMSS(homeSummaryRemainingSec)}
                       </span>
                     </div>
                     <p className="text-sm font-semibold">
@@ -560,16 +831,32 @@ export function PassengerWorkspace({
                         {formatBRL(lastCompletedRide.finalPrice ?? lastCompletedRide.estimatedPrice)}
                       </span>
                     </p>
+                    <p className="text-[11px] pm-text-muted">
+                      Após 5 minutos este resumo sai da tela inicial e continua disponível em Histórico por 24 horas.
+                    </p>
                   </div>
-                  {!lastCompletedRide.rated && lastCompletedRide.driverId && (
-                    <button
-                      type="button"
-                      onClick={() => setRatingRide(lastCompletedRide)}
-                      className="min-h-[44px] px-4 rounded-xl bg-[#2563EB] text-white text-xs font-semibold hover:bg-[#1D4ED8] transition-colors whitespace-nowrap"
-                    >
-                      Avaliar motorista
-                    </button>
-                  )}
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {!lastCompletedRide.rated && lastCompletedRide.driverId && (
+                      <button
+                        type="button"
+                        onClick={() => setRatingRide(lastCompletedRide)}
+                        className="min-h-[42px] px-4 rounded-xl bg-[#2563EB] text-white text-xs font-semibold hover:bg-[#1D4ED8] transition-colors whitespace-nowrap"
+                      >
+                        Avaliar motorista
+                      </button>
+                    )}
+                    {lastCompletedRide.driverId && (
+                      <button
+                        type="button"
+                        data-testid="passenger-completed-report-btn"
+                        onClick={() => setReportRide(lastCompletedRide)}
+                        className="min-h-[42px] px-3.5 rounded-xl border pm-subcard text-xs font-semibold flex items-center gap-1.5 hover:opacity-90 whitespace-nowrap"
+                      >
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-500" />
+                        Denunciar
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {lastCompletedRide.paymentMethod === 'pix' && (
@@ -632,6 +919,22 @@ export function PassengerWorkspace({
 
           {/* Control / Active Ride Column */}
           <div className="lg:col-span-5 space-y-5">
+            {reportFeedback && (
+              <div
+                role="status"
+                className="p-3.5 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-700 dark:text-emerald-300 flex items-center justify-between gap-2"
+              >
+                <span>{reportFeedback}</span>
+                <button
+                  type="button"
+                  onClick={() => setReportFeedback(null)}
+                  className="font-bold underline"
+                >
+                  Fechar
+                </button>
+              </div>
+            )}
+
             {activeRide ? (
               <section
                 aria-label="Acompanhamento da corrida ativa"
@@ -654,26 +957,71 @@ export function PassengerWorkspace({
                   </span>
                 </div>
 
-                {/* Progress Steps */}
-                <div className="grid grid-cols-4 gap-1.5" aria-label="Progresso da corrida">
+                {/* Automated Live GPS Tracking Banner with Timestamp & Stale Warning */}
+                <div
+                  data-testid="passenger-auto-approach-banner"
+                  className="p-3.5 rounded-xl bg-[#2563EB]/10 border border-[#2563EB]/30 space-y-2 text-xs"
+                >
+                  <div className="flex items-start gap-2.5">
+                    <Radar className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0 mt-0.5" />
+                    <div className="space-y-0.5 flex-1 min-w-0">
+                      <p className="font-bold text-[#2563EB] dark:text-blue-300">
+                        {trackingStatusCopy.headline}
+                      </p>
+                      <p className="text-[var(--pm-text)] font-medium leading-relaxed">
+                        {trackingStatusCopy.detail}
+                      </p>
+                      {isTrackedActiveRide && (
+                        <p className="text-[11px] pm-text-muted pt-0.5 tabular-nums">
+                          Última atualização GPS:{' '}
+                          <strong className="text-[var(--pm-text)]">
+                            {formatLastGpsUpdateBR(lastGpsUpdatedAtIso)}
+                          </strong>
+                          {realTrackingEtaMinutes === null &&
+                            activeRide.status !== 'driver_arrived' && (
+                              <> · Previsão de rota indisponível no momento</>
+                            )}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  {isTrackedActiveRide && staleGpsState.stale && staleGpsState.message && (
+                    <div
+                      data-testid="passenger-stale-gps-warning"
+                      role="status"
+                      className="p-2.5 rounded-lg bg-amber-500/15 border border-amber-500/35 text-amber-700 dark:text-amber-300 flex items-start gap-2 text-[11px] font-medium"
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <span>{staleGpsState.message}</span>
+                    </div>
+                  )}
+                </div>
+
+                {/* 6-Stage Ride Lifecycle Progress Steps */}
+                <div className="grid grid-cols-6 gap-1" aria-label="Progresso da corrida">
                   {[
-                    { key: 'searching_driver', label: 'Busca' },
-                    { key: 'accepted', label: 'Aceita' },
-                    { key: 'driver_arrived', label: 'No local' },
-                    { key: 'in_progress', label: 'Viagem' },
-                  ].map((step, idx) => {
-                    const order = [
-                      'requested',
-                      'searching_driver',
-                      'accepted',
-                      'driver_arriving',
-                      'driver_arrived',
-                      'in_progress',
-                      'completed',
-                    ];
-                    const currentIdx = order.indexOf(activeRide.status);
-                    const stepThresholds = [1, 2, 4, 5];
-                    const reached = currentIdx >= stepThresholds[idx];
+                    { key: 'searching_driver', label: 'Busca', threshold: 1 },
+                    { key: 'accepted', label: 'Aceita', threshold: 2 },
+                    { key: 'driver_en_route', label: 'A caminho', threshold: 3 },
+                    { key: 'driver_nearby', label: 'Próximo', threshold: 4 },
+                    { key: 'driver_arrived', label: 'No local', threshold: 5 },
+                    { key: 'in_progress', label: 'Viagem', threshold: 6 },
+                  ].map((step) => {
+                    const rankMap: Partial<Record<RideStatus, number>> = {
+                      requested: 1,
+                      searching_driver: 1,
+                      accepted: 2,
+                      driver_en_route: 3,
+                      driver_arriving: 3,
+                      driver_nearby: 4,
+                      driver_arrived: 5,
+                      in_progress: 6,
+                      completed: 6,
+                    };
+                    const currentRank = rankMap[activeRide.status] ?? 1;
+                    const reached = currentRank >= step.threshold;
+                    const isCurrent = currentRank === step.threshold;
                     return (
                       <div key={step.key} className="space-y-1">
                         <div
@@ -681,7 +1029,13 @@ export function PassengerWorkspace({
                             reached ? 'bg-[#2563EB]' : 'pm-muted-well'
                           }`}
                         />
-                        <p className="text-[11px] font-medium pm-text-muted">{step.label}</p>
+                        <p
+                          className={`text-[10px] font-semibold truncate ${
+                            isCurrent ? 'text-[#2563EB] dark:text-blue-400' : 'pm-text-muted'
+                          }`}
+                        >
+                          {step.label}
+                        </p>
                       </div>
                     );
                   })}
@@ -691,24 +1045,46 @@ export function PassengerWorkspace({
                 {activeRide.driverId ? (
                   <div className="p-4 rounded-xl pm-subcard border space-y-3">
                     <div className="flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-3">
-                        <div className="w-11 h-11 rounded-full bg-[#2563EB] text-white flex items-center justify-center font-display font-bold text-sm">
-                          {(activeRide.driverName || 'M').slice(0, 2).toUpperCase()}
-                        </div>
-                        <div>
-                          <p className="text-sm font-bold">
-                            {activeRide.driverName}
-                          </p>
+                      <div className="flex items-center gap-3 min-w-0">
+                        {activeRide.driverPhotoURL ? (
+                          <img
+                            src={activeRide.driverPhotoURL}
+                            alt={activeRide.driverName || 'Foto do motorista'}
+                            referrerPolicy="no-referrer"
+                            className="w-11 h-11 rounded-full object-cover border border-[var(--pm-border)] shrink-0"
+                          />
+                        ) : (
+                          <div className="w-11 h-11 rounded-full bg-[#2563EB] text-white flex items-center justify-center font-display font-bold text-sm shrink-0">
+                            {(activeRide.driverName || 'M').slice(0, 2).toUpperCase()}
+                          </div>
+                        )}
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <p className="text-sm font-bold truncate">{activeRide.driverName}</p>
+                            {typeof activeRide.driverRating === 'number' && (
+                              <span className="inline-flex items-center gap-1 text-[11px] font-mono font-bold shrink-0">
+                                <Star className="w-3 h-3 fill-amber-400 text-amber-400" />
+                                {activeRide.driverRating.toFixed(1)}
+                              </span>
+                            )}
+                          </div>
                           {activeRide.vehicleInfo && (
-                            <p className="text-xs pm-text-muted">
-                              {activeRide.vehicleInfo.brand} {activeRide.vehicleInfo.model} ·{' '}
+                            <p className="text-xs pm-text-muted truncate">
+                              {
+                                VEHICLE_CATEGORY_LABELS[
+                                  activeRide.vehicleInfo.vehicleType ||
+                                    activeRide.vehicleType ||
+                                    'car'
+                                ]
+                              }{' '}
+                              · {activeRide.vehicleInfo.brand} {activeRide.vehicleInfo.model} ·{' '}
                               {activeRide.vehicleInfo.color}
                             </p>
                           )}
                         </div>
                       </div>
                       {activeRide.vehicleInfo && (
-                        <span className="font-mono text-xs font-bold px-2.5 py-1 rounded-lg pm-card border">
+                        <span className="font-mono text-xs font-bold px-2.5 py-1 rounded-lg pm-card border shrink-0">
                           {activeRide.vehicleInfo.plate}
                         </span>
                       )}
@@ -726,18 +1102,43 @@ export function PassengerWorkspace({
                       </div>
                     )}
                   </div>
-                ) : (
-                  <div className="p-4 rounded-xl pm-subcard border text-xs pm-text-muted flex items-center gap-3">
-                    <Clock className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0" />
-                    <span>
-                      Notificando motoristas disponíveis. Tempo limite configurado:{' '}
-                      <strong className="font-mono tabular-nums text-[var(--pm-text)]">
-                        {settings.requestExpirationSeconds}s
-                      </strong>
-                      .
-                    </span>
-                  </div>
-                )}
+                ) : (() => {
+                  const totalSec = Math.max(10, settings.requestExpirationSeconds || 120);
+                  const remainingSec = getRemainingRequestSeconds(
+                    activeRide,
+                    waitNowMs,
+                    totalSec
+                  );
+                  const progressPct = Math.max(
+                    0,
+                    Math.min(100, Math.round((remainingSec / totalSec) * 100))
+                  );
+                  return (
+                    <div
+                      data-testid="passenger-wait-countdown"
+                      data-remaining-seconds={remainingSec}
+                      className="p-4 rounded-xl pm-subcard border text-xs pm-text-muted space-y-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="flex items-center gap-2">
+                          <Clock className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0" />
+                          <span>
+                            Notificando motoristas disponíveis. Cancelamento automático se ninguém aceitar em:
+                          </span>
+                        </span>
+                        <strong className="font-mono text-sm tabular-nums text-[var(--pm-text)] shrink-0">
+                          {formatCountdownMMSS(remainingSec)}
+                        </strong>
+                      </div>
+                      <div className="w-full h-1.5 rounded-full bg-slate-500/20 overflow-hidden">
+                        <div
+                          className="h-full bg-[#2563EB] transition-all duration-500"
+                          style={{ width: `${progressPct}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* Temporary In-Ride Chat (only when accepted or in progress) */}
                 {onSendChatMessage && (
@@ -825,17 +1226,30 @@ export function PassengerWorkspace({
                   </a>
                 </div>
 
-                {/* Cancel Button */}
-                {activeRide.status !== 'in_progress' && (
-                  <button
-                    type="button"
-                    onClick={() => setCancelModalOpen(true)}
-                    className="w-full min-h-[44px] rounded-xl border border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-300 text-sm font-semibold hover:bg-red-500/15 transition-colors flex items-center justify-center gap-2"
-                  >
-                    <XCircle className="w-4 h-4" />
-                    Cancelar corrida
-                  </button>
-                )}
+                {/* Cancel & Report Actions */}
+                <div className="space-y-2">
+                  {activeRide.status !== 'in_progress' && (
+                    <button
+                      type="button"
+                      onClick={() => setCancelModalOpen(true)}
+                      className="w-full min-h-[44px] rounded-xl border border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-300 text-sm font-semibold hover:bg-red-500/15 transition-colors flex items-center justify-center gap-2"
+                    >
+                      <XCircle className="w-4 h-4" />
+                      Cancelar corrida
+                    </button>
+                  )}
+                  {activeRide.driverId && (
+                    <button
+                      type="button"
+                      data-testid="passenger-report-driver-btn"
+                      onClick={() => setReportRide(activeRide)}
+                      className="w-full min-h-[42px] rounded-xl border pm-subcard text-xs font-semibold hover:opacity-90 transition-opacity flex items-center justify-center gap-1.5"
+                    >
+                      <AlertTriangle className="w-4 h-4 text-amber-500" />
+                      Denunciar motorista
+                    </button>
+                  )}
+                </div>
               </section>
             ) : (
               <form
@@ -1253,7 +1667,7 @@ export function PassengerWorkspace({
                     )}
                   </div>
 
-                  <div className="flex items-center gap-3 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2.5 shrink-0">
                     <span className="font-mono text-base font-bold tabular-nums">
                       {formatBRL(ride.finalPrice ?? ride.estimatedPrice)}
                     </span>
@@ -1261,7 +1675,7 @@ export function PassengerWorkspace({
                       <button
                         type="button"
                         onClick={() => setRatingRide(ride)}
-                        className="min-h-[40px] px-3.5 rounded-xl bg-[#2563EB] text-white text-xs font-semibold hover:bg-[#1D4ED8] transition-colors"
+                        className="min-h-[38px] px-3.5 rounded-xl bg-[#2563EB] text-white text-xs font-semibold hover:bg-[#1D4ED8] transition-colors"
                       >
                         Avaliar
                       </button>
@@ -1270,6 +1684,16 @@ export function PassengerWorkspace({
                       <span className="text-xs font-medium text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
                         <CheckCircle2 className="w-3.5 h-3.5" /> Avaliada
                       </span>
+                    )}
+                    {ride.driverId && (
+                      <button
+                        type="button"
+                        onClick={() => setReportRide(ride)}
+                        className="min-h-[38px] px-3 rounded-xl border pm-subcard text-xs font-semibold flex items-center gap-1 hover:opacity-90"
+                      >
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-500" />
+                        Denunciar
+                      </button>
                     )}
                   </div>
                 </div>
@@ -1410,6 +1834,54 @@ export function PassengerWorkspace({
           </form>
 
           <div className="space-y-6">
+            {/* Passenger Ratings Summary & History */}
+            <section
+              data-testid="passenger-rating-history-card"
+              className="pm-card border rounded-2xl p-5 sm:p-6 space-y-4"
+            >
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h2 className="font-display text-lg font-bold">Minha avaliação</h2>
+                  <p className="text-xs pm-text-muted mt-0.5">
+                    Notas e comentários recebidos dos motoristas nas corridas concluídas.
+                  </p>
+                </div>
+                <div className="text-right">
+                  <p className="font-mono text-xl font-bold flex items-center justify-end gap-1">
+                    <Star className="w-5 h-5 fill-amber-400 text-amber-400" />
+                    {passengerRatingStats.average.toFixed(1)}
+                  </p>
+                  <p className="text-[11px] pm-text-muted">
+                    {passengerRatingStats.count}{' '}
+                    {passengerRatingStats.count === 1 ? 'avaliação' : 'avaliações'}
+                  </p>
+                </div>
+              </div>
+
+              {receivedRatings.length === 0 ? (
+                <p className="text-xs pm-text-muted py-3 text-center pm-subcard border rounded-xl">
+                  Você ainda não recebeu avaliações de motoristas.
+                </p>
+              ) : (
+                <div className="space-y-2.5 max-h-60 overflow-y-auto pr-1">
+                  {receivedRatings.map((rat) => (
+                    <div key={rat.id} className="p-3 rounded-xl pm-subcard border space-y-1 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono font-bold flex items-center gap-1">
+                          <Star className="w-3.5 h-3.5 fill-amber-400 text-amber-400" />
+                          {rat.score.toFixed(1)}
+                        </span>
+                        <span className="pm-text-muted">{formatDateTimeBR(rat.createdAt)}</span>
+                      </div>
+                      <p className="text-[var(--pm-text)]">
+                        {rat.comment || 'Sem comentário adicional.'}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
             {theme && onToggleTheme && (
               <section className="pm-card border rounded-2xl p-5 flex items-center justify-between gap-4">
                 <div>
@@ -1650,6 +2122,26 @@ export function PassengerWorkspace({
           );
         })}
       </nav>
+
+      {/* Report Driver Modal */}
+      {reportRide && reportRide.driverId && (
+        <ReportModal
+          ride={reportRide}
+          reporterId={user.uid}
+          reporterName={user.name}
+          reporterRole="passenger"
+          reportedUserId={reportRide.driverId}
+          reportedUserName={reportRide.driverName || 'Motorista'}
+          reportedUserRole="driver"
+          onSubmit={async (payload) => {
+            await onSubmitReport(payload);
+            setReportFeedback(
+              'Denúncia registrada com sucesso e enviada para análise da administração.'
+            );
+          }}
+          onClose={() => setReportRide(null)}
+        />
+      )}
 
       {openLegalDoc && (
         <LegalDocumentPage

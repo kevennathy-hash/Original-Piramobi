@@ -13,6 +13,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getCountFromServer,
   getDoc,
   getDocs,
   onSnapshot,
@@ -28,18 +29,29 @@ import {
 import { ADMIN_EMAIL, DEFAULT_TARIFF_SETTINGS } from '../constants';
 import { auth, db, handleFirestoreError, OperationType } from '../firebase/config';
 import type {
+  AdminAuditLog,
   AppNotification,
+  DriverApprovalStatus,
   DriverProfile,
+  FirebaseCollectionCount,
   GeoPointData,
+  ModerationPenaltyType,
   OnlineDriverPresence,
   PaymentMethod,
   PushTokenRecord,
   RatingRecord,
+  ReportCategory,
+  ReportRecord,
+  ReportStatus,
   Ride,
   RideChatMessage,
+  RideLiveTracking,
   RideStatus,
+  RideTrackingMetrics,
   TariffSettings,
+  UserModerationStatus,
   UserProfile,
+  UserRatingSummary,
   UserRole,
   Vehicle,
   VehicleCategory,
@@ -116,22 +128,59 @@ export async function logoutFirebase(): Promise<void> {
   await signOut(auth);
 }
 
+function mapUserDoc(d: Record<string, unknown>): UserProfile {
+  return {
+    uid: String(d.uid),
+    name: String(d.name),
+    email: String(d.email),
+    phone: String(d.phone),
+    role: d.email === ADMIN_EMAIL ? 'admin' : (d.role as UserRole),
+    photoURL: d.photoURL ? String(d.photoURL) : '',
+    createdAt: tsToIso(d.createdAt),
+    active: Boolean(d.active),
+    moderationStatus: (d.moderationStatus as UserModerationStatus) || 'active',
+    moderationReason: d.moderationReason ? String(d.moderationReason) : undefined,
+    moderationStartsAt: d.moderationStartsAt ? tsToIso(d.moderationStartsAt) : undefined,
+    moderationEndsAt: d.moderationEndsAt ? tsToIso(d.moderationEndsAt) : undefined,
+    moderationUpdatedAt: d.moderationUpdatedAt ? tsToIso(d.moderationUpdatedAt) : undefined,
+    moderationUpdatedBy: d.moderationUpdatedBy ? String(d.moderationUpdatedBy) : undefined,
+  };
+}
+
+function mapDriverDoc(d: Record<string, unknown>): DriverProfile {
+  return {
+    uid: String(d.uid),
+    name: String(d.name || 'Motorista'),
+    photoURL: d.photoURL ? String(d.photoURL) : undefined,
+    pixKey: d.pixKey ? String(d.pixKey) : undefined,
+    online: Boolean(d.online),
+    available: Boolean(d.available),
+    currentLocation: d.currentLocation as DriverProfile['currentLocation'],
+    vehicleId: d.vehicleId ? String(d.vehicleId) : undefined,
+    carVehicleId: d.carVehicleId ? String(d.carVehicleId) : undefined,
+    motoVehicleId: d.motoVehicleId ? String(d.motoVehicleId) : undefined,
+    activeVehicleType:
+      d.activeVehicleType === 'moto' ? 'moto' : d.activeVehicleType === 'car' ? 'car' : undefined,
+    vehicleSummary: d.vehicleSummary ? String(d.vehicleSummary) : undefined,
+    approvalStatus: (d.approvalStatus as DriverApprovalStatus) || 'pending_approval',
+    submittedAt: d.submittedAt ? tsToIso(d.submittedAt) : undefined,
+    reviewedAt: d.reviewedAt ? tsToIso(d.reviewedAt) : undefined,
+    reviewedBy: d.reviewedBy ? String(d.reviewedBy) : undefined,
+    reviewedByName: d.reviewedByName ? String(d.reviewedByName) : undefined,
+    reviewNotes: d.reviewNotes ? String(d.reviewNotes) : undefined,
+    rating: Number(d.rating ?? 5),
+    totalRides: Number(d.totalRides ?? 0),
+    totalEarnings: Number(d.totalEarnings ?? 0),
+    updatedAt: tsToIso(d.updatedAt),
+  };
+}
+
 export async function fetchUserProfile(uid: string): Promise<UserProfile | null> {
   const path = `users/${uid}`;
   try {
     const snap = await getDoc(doc(db, 'users', uid));
     if (!snap.exists()) return null;
-    const d = snap.data();
-    return {
-      uid: d.uid,
-      name: d.name,
-      email: d.email,
-      phone: d.phone,
-      role: d.email === ADMIN_EMAIL ? 'admin' : (d.role as UserRole),
-      photoURL: d.photoURL || '',
-      createdAt: tsToIso(d.createdAt),
-      active: Boolean(d.active),
-    };
+    return mapUserDoc(snap.data());
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, path);
   }
@@ -195,10 +244,10 @@ export async function saveDriverAndVehicle(params: {
   vehicle: Omit<Vehicle, 'id' | 'driverId'>;
   existingVehicleId?: string;
 }): Promise<string> {
-  const vehicleId = params.existingVehicleId || generateSafeId('veh');
+  const vehicleType: VehicleCategory = params.vehicle.vehicleType === 'moto' ? 'moto' : 'car';
+  const vehicleId = params.existingVehicleId || `veh_${vehicleType}_${params.uid}`;
   const vehiclePath = `vehicles/${vehicleId}`;
   const driverPath = `drivers/${params.uid}`;
-  const vehicleType: VehicleCategory = params.vehicle.vehicleType === 'moto' ? 'moto' : 'car';
   try {
     await setDoc(doc(db, 'vehicles', vehicleId), {
       id: vehicleId,
@@ -222,14 +271,34 @@ export async function saveDriverAndVehicle(params: {
     );
     const driverRef = doc(db, 'drivers', params.uid);
     const existing = await getDoc(driverRef);
+    const categoryKeyField = vehicleType === 'moto' ? 'motoVehicleId' : 'carVehicleId';
     if (existing.exists()) {
-      await updateDoc(driverRef, {
+      const existingData = existing.data();
+      const currentActiveType =
+        existingData.activeVehicleType === 'moto' || existingData.activeVehicleType === 'car'
+          ? (existingData.activeVehicleType as VehicleCategory)
+          : undefined;
+      const shouldUpdateSummary = !currentActiveType || currentActiveType === vehicleType;
+      const updatePayload: Record<string, unknown> = {
         name: params.name.trim().slice(0, 100),
         photoURL: (params.photoURL || '').slice(0, 500),
-        vehicleId,
-        vehicleSummary: summary,
+        [categoryKeyField]: vehicleId,
         updatedAt: serverTimestamp(),
-      });
+      };
+      if (!currentActiveType) {
+        updatePayload.activeVehicleType = vehicleType;
+      }
+      if (shouldUpdateSummary) {
+        updatePayload.vehicleId = vehicleId;
+        updatePayload.vehicleSummary = summary;
+      }
+      if (!existingData.approvalStatus) {
+        updatePayload.approvalStatus = 'pending_approval';
+        updatePayload.submittedAt = serverTimestamp();
+        updatePayload.online = false;
+        updatePayload.available = false;
+      }
+      await updateDoc(driverRef, updatePayload);
     } else {
       await setDoc(driverRef, {
         uid: params.uid,
@@ -238,7 +307,11 @@ export async function saveDriverAndVehicle(params: {
         online: false,
         available: false,
         vehicleId,
+        [categoryKeyField]: vehicleId,
+        activeVehicleType: vehicleType,
         vehicleSummary: summary,
+        approvalStatus: 'pending_approval',
+        submittedAt: serverTimestamp(),
         rating: 5.0,
         totalRides: 0,
         totalEarnings: 0,
@@ -248,6 +321,109 @@ export async function saveDriverAndVehicle(params: {
     return vehicleId;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, driverPath);
+  }
+}
+
+export async function switchDriverActiveVehicle(params: {
+  uid: string;
+  targetType: VehicleCategory;
+  vehicle: Vehicle;
+  isOnline: boolean;
+}): Promise<void> {
+  const path = `drivers/${params.uid}`;
+  const categoryLabel = params.targetType === 'moto' ? 'Moto' : 'Carro';
+  const summary = `${categoryLabel} · ${params.vehicle.brand} ${params.vehicle.model} · ${params.vehicle.color} · ${params.vehicle.plate.toUpperCase()}`.slice(
+    0,
+    160
+  );
+  try {
+    await updateDoc(doc(db, 'drivers', params.uid), {
+      activeVehicleType: params.targetType,
+      vehicleId: params.vehicle.id,
+      vehicleSummary: summary,
+      updatedAt: serverTimestamp(),
+    });
+    if (params.isOnline) {
+      await updateDoc(doc(db, 'activeDrivers', params.uid), {
+        vehicleType: params.targetType,
+        vehicleLabel: `${params.vehicle.brand} ${params.vehicle.model} (${params.vehicle.plate})`.slice(0, 80),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function resubmitDriverForApproval(uid: string): Promise<void> {
+  const path = `drivers/${uid}`;
+  try {
+    await updateDoc(doc(db, 'drivers', uid), {
+      approvalStatus: 'pending_approval',
+      submittedAt: serverTimestamp(),
+      online: false,
+      available: false,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function reviewDriverApproval(params: {
+  driverId: string;
+  driverName: string;
+  decision: Exclude<DriverApprovalStatus, 'pending_approval'>;
+  adminId: string;
+  adminEmail: string;
+  adminName: string;
+  notes?: string;
+}): Promise<void> {
+  const path = `drivers/${params.driverId}`;
+  const logId = generateSafeId('aud');
+  try {
+    const updatePayload: Record<string, unknown> = {
+      approvalStatus: params.decision,
+      reviewedAt: serverTimestamp(),
+      reviewedBy: params.adminId,
+      reviewedByName: params.adminName.slice(0, 100),
+      reviewNotes: (params.notes || '').trim().slice(0, 400),
+      updatedAt: serverTimestamp(),
+    };
+    if (params.decision !== 'approved') {
+      updatePayload.online = false;
+      updatePayload.available = false;
+    }
+    await updateDoc(doc(db, 'drivers', params.driverId), updatePayload);
+    if (params.decision !== 'approved') {
+      await deleteDoc(doc(db, 'activeDrivers', params.driverId)).catch(() => {});
+    }
+    const actionType =
+      params.decision === 'approved'
+        ? 'driver_approved'
+        : params.decision === 'rejected'
+          ? 'driver_rejected'
+          : 'driver_correction_requested';
+    const summaryLabel =
+      params.decision === 'approved'
+        ? `Motorista ${params.driverName} aprovado para operar no PiraMobi.`
+        : params.decision === 'rejected'
+          ? `Cadastro do motorista ${params.driverName} rejeitado.`
+          : `Solicitada correção de cadastro para ${params.driverName}.`;
+    await setDoc(doc(db, 'adminAuditLogs', logId), {
+      id: logId,
+      actionType,
+      targetUserId: params.driverId,
+      targetUserName: params.driverName.slice(0, 100),
+      relatedId: params.driverId,
+      adminId: params.adminId,
+      adminEmail: params.adminEmail.slice(0, 150),
+      summary: summaryLabel.slice(0, 300),
+      details: (params.notes || '').trim().slice(0, 600),
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 
@@ -320,6 +496,8 @@ export async function syncActiveDriverPresence(params: {
 export async function createRideRequest(params: {
   passengerId: string;
   passengerName: string;
+  passengerRatingAverage?: number;
+  passengerRatingCount?: number;
   origin: GeoPointData;
   destination: GeoPointData;
   distanceKm: number;
@@ -335,7 +513,7 @@ export async function createRideRequest(params: {
   const safePassengerCount =
     vehicleType === 'moto' ? 1 : Math.max(1, Math.min(6, Math.round(params.passengerCount ?? 1)));
   try {
-    await setDoc(doc(db, 'rides', rideId), {
+    const payload: Record<string, unknown> = {
       id: rideId,
       passengerId: params.passengerId,
       passengerName: params.passengerName.slice(0, 100),
@@ -360,8 +538,17 @@ export async function createRideRequest(params: {
       declinedBy: [],
       expiresAt: Date.now() + params.expirationSeconds * 1000,
       rated: false,
+      passengerRated: false,
+      driverRated: false,
       createdAt: serverTimestamp(),
-    });
+    };
+    if (typeof params.passengerRatingAverage === 'number' && params.passengerRatingAverage > 0) {
+      payload.passengerRatingAverage = params.passengerRatingAverage;
+    }
+    if (typeof params.passengerRatingCount === 'number' && params.passengerRatingCount >= 0) {
+      payload.passengerRatingCount = params.passengerRatingCount;
+    }
+    await setDoc(doc(db, 'rides', rideId), payload);
     return rideId;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
@@ -379,6 +566,7 @@ export async function acceptRideAtomic(params: {
   driverPhone: string;
   driverPhotoURL?: string;
   driverPixKey?: string;
+  driverRating?: number;
   vehicle: Vehicle;
   driverLocation?: { lat: number; lng: number };
 }): Promise<{ accepted: boolean; reason?: string }> {
@@ -400,6 +588,12 @@ export async function acceptRideAtomic(params: {
           reason: 'Outro motorista já aceitou esta corrida ou ela não está mais disponível.',
         };
       }
+      if (typeof data.expiresAt === 'number' && Date.now() >= data.expiresAt) {
+        return {
+          accepted: false,
+          reason: 'Solicitação cancelada automaticamente por falta de motorista dentro do tempo limite.',
+        };
+      }
       const vehicleType: VehicleCategory = params.vehicle.vehicleType === 'moto' ? 'moto' : 'car';
       tx.update(rideRef, {
         driverId: params.driverId,
@@ -407,6 +601,7 @@ export async function acceptRideAtomic(params: {
         driverPhone: params.driverPhone.slice(0, 25),
         driverPhotoURL: (params.driverPhotoURL || '').slice(0, 500),
         driverPixKey: sanitizePixKey(params.driverPixKey || ''),
+        driverRating: typeof params.driverRating === 'number' ? params.driverRating : 5.0,
         vehicleInfo: {
           vehicleType,
           brand: params.vehicle.brand,
@@ -437,12 +632,205 @@ export async function declineRideRequest(rideId: string, driverId: string): Prom
   }
 }
 
+export async function updateDriverApproachTracking(params: {
+  rideId: string;
+  driverLocation: { lat: number; lng: number };
+  accuracyMeters: number;
+  nextStatus?: 'driver_en_route' | 'driver_nearby' | 'driver_arriving' | 'driver_arrived';
+  markProximityNotified?: boolean;
+  markArrivedNotified?: boolean;
+  trackingMetrics?: RideTrackingMetrics;
+}): Promise<void> {
+  const path = `rides/${params.rideId}`;
+  try {
+    const payload: Record<string, unknown> = {
+      driverLocation: params.driverLocation,
+      driverLocationUpdatedAt: serverTimestamp(),
+      lastDriverGpsAccuracyMeters: Math.max(0, Math.round(params.accuracyMeters)),
+    };
+    if (params.nextStatus) {
+      payload.status = params.nextStatus;
+    }
+    if (params.markProximityNotified) {
+      payload.proximityNotifiedAt = serverTimestamp();
+    }
+    if (params.markArrivedNotified) {
+      payload.arrivedNotifiedAt = serverTimestamp();
+    }
+    if (params.trackingMetrics) {
+      payload.trackingMetrics = params.trackingMetrics;
+    }
+    await updateDoc(doc(db, 'rides', params.rideId), payload);
+  } catch {
+    // Non-blocking background GPS sync
+  }
+}
+
+export async function upsertRideLiveTracking(params: {
+  rideId: string;
+  passengerId: string;
+  driverId: string;
+  lat: number;
+  lng: number;
+  accuracyMeters: number;
+  speedMps?: number | null;
+  heading?: number | null;
+  status: RideStatus;
+  trackingActive: boolean;
+  distanceToPickupMeters?: number;
+  distanceToDestMeters?: number;
+  etaMinutes?: number | null;
+  etaDistanceKm?: number | null;
+  etaUnavailable?: boolean;
+  etaUpdatedAt?: string;
+  updatesCount: number;
+  skippedStaticCount: number;
+  skippedLowAccuracyCount: number;
+  gpsFailuresCount: number;
+  intervalSumMs: number;
+  intervalCount: number;
+  notificationsSentCount: number;
+  consecutiveArrivalReadings: number;
+}): Promise<void> {
+  const path = `rideTracking/${params.rideId}`;
+  try {
+    const payload: Record<string, unknown> = {
+      rideId: params.rideId,
+      passengerId: params.passengerId,
+      driverId: params.driverId,
+      lat: Number(params.lat.toFixed(6)),
+      lng: Number(params.lng.toFixed(6)),
+      accuracyMeters: Math.max(0, Math.round(params.accuracyMeters)),
+      speedMps:
+        typeof params.speedMps === 'number' && Number.isFinite(params.speedMps)
+          ? Math.max(0, Number(params.speedMps.toFixed(2)))
+          : null,
+      heading:
+        typeof params.heading === 'number' && Number.isFinite(params.heading)
+          ? Math.min(360, Math.max(0, Number(params.heading.toFixed(1))))
+          : null,
+      status: params.status,
+      trackingActive: Boolean(params.trackingActive),
+      updatesCount: Math.max(0, Math.round(params.updatesCount)),
+      skippedStaticCount: Math.max(0, Math.round(params.skippedStaticCount)),
+      skippedLowAccuracyCount: Math.max(0, Math.round(params.skippedLowAccuracyCount)),
+      gpsFailuresCount: Math.max(0, Math.round(params.gpsFailuresCount)),
+      intervalSumMs: Math.max(0, Math.round(params.intervalSumMs)),
+      intervalCount: Math.max(0, Math.round(params.intervalCount)),
+      notificationsSentCount: Math.max(0, Math.round(params.notificationsSentCount)),
+      consecutiveArrivalReadings: Math.min(10, Math.max(0, Math.round(params.consecutiveArrivalReadings))),
+      updatedAt: serverTimestamp(),
+      expiresAt: Timestamp.fromMillis(Date.now() + RIDE_HISTORY_RETENTION_MS),
+    };
+    if (typeof params.distanceToPickupMeters === 'number' && Number.isFinite(params.distanceToPickupMeters)) {
+      payload.distanceToPickupMeters = Math.max(0, Math.round(params.distanceToPickupMeters));
+    }
+    if (typeof params.distanceToDestMeters === 'number' && Number.isFinite(params.distanceToDestMeters)) {
+      payload.distanceToDestMeters = Math.max(0, Math.round(params.distanceToDestMeters));
+    }
+    if (params.etaMinutes !== undefined) {
+      payload.etaMinutes =
+        typeof params.etaMinutes === 'number' && Number.isFinite(params.etaMinutes)
+          ? Math.max(0, Math.round(params.etaMinutes))
+          : null;
+    }
+    if (params.etaDistanceKm !== undefined) {
+      payload.etaDistanceKm =
+        typeof params.etaDistanceKm === 'number' && Number.isFinite(params.etaDistanceKm)
+          ? Math.max(0, Number(params.etaDistanceKm.toFixed(2)))
+          : null;
+    }
+    if (typeof params.etaUnavailable === 'boolean') {
+      payload.etaUnavailable = params.etaUnavailable;
+    }
+    if (params.etaUpdatedAt) {
+      const parsed = new Date(params.etaUpdatedAt);
+      if (!Number.isNaN(parsed.getTime())) {
+        payload.etaUpdatedAt = Timestamp.fromDate(parsed);
+      }
+    }
+    await setDoc(doc(db, 'rideTracking', params.rideId), payload, { merge: true });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deactivateRideLiveTracking(params: {
+  rideId: string;
+  status: 'completed' | 'cancelled' | 'expired';
+}): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'rideTracking', params.rideId), {
+      trackingActive: false,
+      status: params.status,
+      updatedAt: serverTimestamp(),
+      expiresAt: Timestamp.fromMillis(Date.now() + RIDE_HISTORY_RETENTION_MS),
+    });
+  } catch {
+    // Doc may not exist if ride ended before driver sent first GPS point
+  }
+}
+
+function mapRideTrackingDoc(d: Record<string, unknown>): RideLiveTracking {
+  return {
+    rideId: String(d.rideId),
+    passengerId: String(d.passengerId),
+    driverId: String(d.driverId),
+    lat: Number(d.lat),
+    lng: Number(d.lng),
+    accuracyMeters: Number(d.accuracyMeters ?? 0),
+    speedMps: typeof d.speedMps === 'number' ? d.speedMps : null,
+    heading: typeof d.heading === 'number' ? d.heading : null,
+    status: d.status as RideStatus,
+    trackingActive: Boolean(d.trackingActive),
+    distanceToPickupMeters:
+      d.distanceToPickupMeters !== undefined ? Number(d.distanceToPickupMeters) : undefined,
+    distanceToDestMeters:
+      d.distanceToDestMeters !== undefined ? Number(d.distanceToDestMeters) : undefined,
+    etaMinutes: typeof d.etaMinutes === 'number' ? d.etaMinutes : null,
+    etaDistanceKm: typeof d.etaDistanceKm === 'number' ? d.etaDistanceKm : null,
+    etaUnavailable: Boolean(d.etaUnavailable),
+    etaUpdatedAt: d.etaUpdatedAt ? tsToIso(d.etaUpdatedAt) : undefined,
+    updatesCount: Number(d.updatesCount ?? 0),
+    skippedStaticCount: Number(d.skippedStaticCount ?? 0),
+    skippedLowAccuracyCount: Number(d.skippedLowAccuracyCount ?? 0),
+    gpsFailuresCount: Number(d.gpsFailuresCount ?? 0),
+    intervalSumMs: Number(d.intervalSumMs ?? 0),
+    intervalCount: Number(d.intervalCount ?? 0),
+    notificationsSentCount: Number(d.notificationsSentCount ?? 0),
+    consecutiveArrivalReadings: Number(d.consecutiveArrivalReadings ?? 0),
+    updatedAt: tsToIso(d.updatedAt),
+    expiresAt: d.expiresAt ? tsToIso(d.expiresAt) : undefined,
+  };
+}
+
+export function subscribeRideLiveTracking(
+  rideId: string,
+  cb: (tracking: RideLiveTracking | null) => void
+): () => void {
+  const path = `rideTracking/${rideId}`;
+  return onSnapshot(
+    doc(db, 'rideTracking', rideId),
+    (snap) => {
+      if (!snap.exists()) {
+        cb(null);
+      } else {
+        cb(mapRideTrackingDoc(snap.data()));
+      }
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.GET, path);
+    }
+  );
+}
+
 export async function advanceRideStatus(params: {
   rideId: string;
   currentStatus: RideStatus;
   nextStatus: RideStatus;
   finalPrice?: number;
   driverLocation?: { lat: number; lng: number };
+  trackingMetrics?: RideTrackingMetrics;
 }): Promise<void> {
   if (!canTransitionRideStatus(params.currentStatus, params.nextStatus)) {
     throw new Error(`Transição inválida de ${params.currentStatus} para ${params.nextStatus}.`);
@@ -450,7 +838,13 @@ export async function advanceRideStatus(params: {
   const path = `rides/${params.rideId}`;
   try {
     const payload: Record<string, unknown> = { status: params.nextStatus };
-    if (params.driverLocation) payload.driverLocation = params.driverLocation;
+    if (params.driverLocation) {
+      payload.driverLocation = params.driverLocation;
+      payload.driverLocationUpdatedAt = serverTimestamp();
+    }
+    if (params.trackingMetrics) {
+      payload.trackingMetrics = params.trackingMetrics;
+    }
     if (params.nextStatus === 'in_progress') payload.startedAt = serverTimestamp();
     if (params.nextStatus === 'completed') {
       payload.completedAt = serverTimestamp();
@@ -459,6 +853,9 @@ export async function advanceRideStatus(params: {
       payload.paymentStatus = 'paid';
     }
     await updateDoc(doc(db, 'rides', params.rideId), payload);
+    if (params.nextStatus === 'completed') {
+      await deactivateRideLiveTracking({ rideId: params.rideId, status: 'completed' });
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -466,18 +863,24 @@ export async function advanceRideStatus(params: {
 
 export async function cancelRideRequest(params: {
   rideId: string;
-  cancelledBy: 'passenger' | 'driver' | 'admin';
+  cancelledBy: 'passenger' | 'driver' | 'admin' | 'system';
   reason: string;
+  trackingMetrics?: RideTrackingMetrics;
 }): Promise<void> {
   const path = `rides/${params.rideId}`;
   try {
-    await updateDoc(doc(db, 'rides', params.rideId), {
+    const payload: Record<string, unknown> = {
       status: 'cancelled',
       cancelledBy: params.cancelledBy,
       cancelReason: params.reason.trim().slice(0, 240),
       cancelledAt: serverTimestamp(),
       historyExpiresAt: Timestamp.fromMillis(Date.now() + RIDE_HISTORY_RETENTION_MS),
-    });
+    };
+    if (params.trackingMetrics) {
+      payload.trackingMetrics = params.trackingMetrics;
+    }
+    await updateDoc(doc(db, 'rides', params.rideId), payload);
+    await deactivateRideLiveTracking({ rideId: params.rideId, status: 'cancelled' });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -551,14 +954,18 @@ export async function registerDevicePushToken(
   }
 }
 
-export async function submitDriverRating(params: {
+export async function submitBidirectionalRating(params: {
   rideId: string;
   passengerId: string;
   driverId: string;
+  raterRole: 'passenger' | 'driver';
+  raterName: string;
   score: number;
   comment: string;
 }): Promise<void> {
-  const ratingId = generateSafeId('rat');
+  const safeScore = Math.min(5, Math.max(1, Math.round(params.score)));
+  const ratingId = `rat_${params.raterRole === 'driver' ? 'd' : 'p'}_${params.rideId}`;
+  const targetUserId = params.raterRole === 'driver' ? params.passengerId : params.driverId;
   const path = `ratings/${ratingId}`;
   try {
     await setDoc(doc(db, 'ratings', ratingId), {
@@ -566,14 +973,115 @@ export async function submitDriverRating(params: {
       rideId: params.rideId,
       passengerId: params.passengerId,
       driverId: params.driverId,
-      score: Math.min(5, Math.max(1, Math.round(params.score))),
+      raterRole: params.raterRole,
+      targetUserId,
+      raterName: params.raterName.trim().slice(0, 100),
+      score: safeScore,
       comment: params.comment.trim().slice(0, 400),
       createdAt: serverTimestamp(),
     });
-    await updateDoc(doc(db, 'rides', params.rideId), { rated: true });
+
+    await updateDoc(
+      doc(db, 'rides', params.rideId),
+      params.raterRole === 'passenger'
+        ? { rated: true, passengerRated: true }
+        : { driverRated: true }
+    );
+
+    const summaryRef = doc(db, 'userRatings', targetUserId);
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(summaryRef);
+      if (!snap.exists()) {
+        tx.set(summaryRef, {
+          uid: targetUserId,
+          averageRating: safeScore,
+          totalRatings: 1,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        const prev = snap.data();
+        const prevAvg = Number(prev.averageRating ?? safeScore);
+        const prevCount = Number(prev.totalRatings ?? 0);
+        const nextCount = prevCount + 1;
+        const nextAvg = Number(((prevAvg * prevCount + safeScore) / nextCount).toFixed(2));
+        tx.set(summaryRef, {
+          uid: targetUserId,
+          averageRating: Math.min(5, Math.max(1, nextAvg)),
+          totalRatings: nextCount,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }
+}
+
+export async function submitDriverRating(params: {
+  rideId: string;
+  passengerId: string;
+  driverId: string;
+  score: number;
+  comment: string;
+}): Promise<void> {
+  return submitBidirectionalRating({
+    ...params,
+    raterRole: 'passenger',
+    raterName: 'Passageiro',
+  });
+}
+
+export async function fetchUserRatingSummary(uid: string): Promise<UserRatingSummary | null> {
+  const path = `userRatings/${uid}`;
+  try {
+    const snap = await getDoc(doc(db, 'userRatings', uid));
+    if (!snap.exists()) return null;
+    const d = snap.data();
+    return {
+      uid: String(d.uid),
+      averageRating: Number(d.averageRating ?? 5),
+      totalRatings: Number(d.totalRatings ?? 0),
+      updatedAt: tsToIso(d.updatedAt),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function subscribeUserReceivedRatings(params: {
+  uid: string;
+  role: 'passenger' | 'driver';
+  cb: (ratings: RatingRecord[]) => void;
+}): () => void {
+  const path = 'ratings';
+  const field = params.role === 'passenger' ? 'passengerId' : 'driverId';
+  const expectedRaterRole = params.role === 'passenger' ? 'driver' : 'passenger';
+  const q = query(collection(db, 'ratings'), where(field, '==', params.uid));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs
+        .map((s) => {
+          const d = s.data();
+          return {
+            id: String(d.id),
+            rideId: String(d.rideId),
+            passengerId: String(d.passengerId),
+            driverId: String(d.driverId),
+            raterRole: (d.raterRole as 'passenger' | 'driver') || 'passenger',
+            targetUserId: d.targetUserId ? String(d.targetUserId) : undefined,
+            raterName: d.raterName ? String(d.raterName) : undefined,
+            score: Number(d.score),
+            comment: d.comment ? String(d.comment) : '',
+            createdAt: tsToIso(d.createdAt),
+          };
+        })
+        .filter((item) => item.raterRole === expectedRaterRole)
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      params.cb(items);
+    },
+    (error) => handleFirestoreError(error, OperationType.LIST, path)
+  );
 }
 
 export async function saveTariffSettings(settings: TariffSettings): Promise<void> {
@@ -596,6 +1104,38 @@ export async function saveTariffSettings(settings: TariffSettings): Promise<void
       currency: settings.currency || 'BRL',
       searchRadius: Number(settings.searchRadius),
       requestExpirationSeconds: Number(settings.requestExpirationSeconds),
+      proximityAlertMeters: Number(
+        settings.proximityAlertMeters ?? DEFAULT_TARIFF_SETTINGS.proximityAlertMeters
+      ),
+      arrivalRadiusMeters: Number(
+        settings.arrivalRadiusMeters ?? DEFAULT_TARIFF_SETTINGS.arrivalRadiusMeters
+      ),
+      maxGpsAccuracyMeters: Number(
+        settings.maxGpsAccuracyMeters ?? DEFAULT_TARIFF_SETTINGS.maxGpsAccuracyMeters
+      ),
+      distantUpdateIntervalSeconds: Number(
+        settings.distantUpdateIntervalSeconds ?? DEFAULT_TARIFF_SETTINGS.distantUpdateIntervalSeconds
+      ),
+      nearUpdateIntervalSeconds: Number(
+        settings.nearUpdateIntervalSeconds ?? DEFAULT_TARIFF_SETTINGS.nearUpdateIntervalSeconds
+      ),
+      inProgressUpdateIntervalSeconds: Number(
+        settings.inProgressUpdateIntervalSeconds ??
+          DEFAULT_TARIFF_SETTINGS.inProgressUpdateIntervalSeconds
+      ),
+      minDisplacementMeters: Number(
+        settings.minDisplacementMeters ?? DEFAULT_TARIFF_SETTINGS.minDisplacementMeters
+      ),
+      arrivalConsecutiveReadings: Number(
+        settings.arrivalConsecutiveReadings ?? DEFAULT_TARIFF_SETTINGS.arrivalConsecutiveReadings
+      ),
+      staleLocationThresholdSeconds: Number(
+        settings.staleLocationThresholdSeconds ??
+          DEFAULT_TARIFF_SETTINGS.staleLocationThresholdSeconds
+      ),
+      maxPlausibleSpeedMps: Number(
+        settings.maxPlausibleSpeedMps ?? DEFAULT_TARIFF_SETTINGS.maxPlausibleSpeedMps
+      ),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -610,6 +1150,219 @@ export async function toggleUserActiveAdmin(uid: string, active: boolean): Promi
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
+}
+
+export async function submitReport(params: {
+  rideId: string;
+  reporterId: string;
+  reporterName: string;
+  reporterRole: 'passenger' | 'driver';
+  reportedUserId: string;
+  reportedUserName: string;
+  reportedUserRole: 'passenger' | 'driver';
+  category: ReportCategory;
+  description: string;
+  evidenceText?: string;
+  evidenceDataUrl?: string;
+}): Promise<string> {
+  const reportId = generateSafeId('rep');
+  const path = `reports/${reportId}`;
+  try {
+    const payload: Record<string, unknown> = {
+      id: reportId,
+      rideId: params.rideId,
+      reporterId: params.reporterId,
+      reporterName: params.reporterName.trim().slice(0, 100),
+      reporterRole: params.reporterRole,
+      reportedUserId: params.reportedUserId,
+      reportedUserName: params.reportedUserName.trim().slice(0, 100),
+      reportedUserRole: params.reportedUserRole,
+      category: params.category,
+      description: params.description.trim().slice(0, 1000),
+      status: 'open',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (params.evidenceText?.trim()) {
+      payload.evidenceText = params.evidenceText.trim().slice(0, 500);
+    }
+    if (params.evidenceDataUrl?.trim()) {
+      payload.evidenceDataUrl = params.evidenceDataUrl.trim().slice(0, 195000);
+    }
+    await setDoc(doc(db, 'reports', reportId), payload);
+    return reportId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateReportReview(params: {
+  reportId: string;
+  status: ReportStatus;
+  adminNotes: string;
+  adminId: string;
+  adminEmail: string;
+  adminName: string;
+  targetUserId: string;
+  targetUserName: string;
+}): Promise<void> {
+  const path = `reports/${params.reportId}`;
+  const logId = generateSafeId('aud');
+  try {
+    await updateDoc(doc(db, 'reports', params.reportId), {
+      status: params.status,
+      adminNotes: params.adminNotes.trim().slice(0, 1000),
+      reviewedBy: params.adminId,
+      reviewedByName: params.adminName.trim().slice(0, 100),
+      reviewedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await setDoc(doc(db, 'adminAuditLogs', logId), {
+      id: logId,
+      actionType: 'report_status_updated',
+      targetUserId: params.targetUserId,
+      targetUserName: params.targetUserName.slice(0, 100),
+      relatedId: params.reportId,
+      adminId: params.adminId,
+      adminEmail: params.adminEmail.slice(0, 150),
+      summary: `Denúncia ${params.reportId} alterada para status "${params.status}".`.slice(0, 300),
+      details: params.adminNotes.trim().slice(0, 600),
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function applyUserModerationPenalty(params: {
+  targetUserId: string;
+  targetUserName: string;
+  targetRole: UserRole;
+  penaltyType: ModerationPenaltyType | 'reactivate';
+  reason: string;
+  startsAtIso?: string;
+  endsAtIso?: string;
+  relatedReportId?: string;
+  adminId: string;
+  adminEmail: string;
+  adminName: string;
+}): Promise<void> {
+  const path = `users/${params.targetUserId}`;
+  const logId = generateSafeId('aud');
+  try {
+    let nextModerationStatus: UserModerationStatus = 'active';
+    let nextActive = true;
+    if (params.penaltyType === 'warning') {
+      nextModerationStatus = 'warned';
+      nextActive = true;
+    } else if (params.penaltyType === 'temporary_block') {
+      nextModerationStatus = 'temporarily_blocked';
+      nextActive = false;
+    } else if (params.penaltyType === 'suspension') {
+      nextModerationStatus = 'suspended';
+      nextActive = false;
+    } else if (params.penaltyType === 'permanent_ban') {
+      nextModerationStatus = 'banned';
+      nextActive = false;
+    }
+
+    const userUpdate: Record<string, unknown> = {
+      active: nextActive,
+      moderationStatus: nextModerationStatus,
+      moderationReason: params.reason.trim().slice(0, 300),
+      moderationUpdatedAt: serverTimestamp(),
+      moderationUpdatedBy: params.adminId,
+    };
+    if (params.startsAtIso) {
+      userUpdate.moderationStartsAt = Timestamp.fromDate(new Date(params.startsAtIso));
+    }
+    if (params.endsAtIso) {
+      userUpdate.moderationEndsAt = Timestamp.fromDate(new Date(params.endsAtIso));
+    }
+    await updateDoc(doc(db, 'users', params.targetUserId), userUpdate);
+
+    if (params.targetRole === 'driver' && !nextActive) {
+      await updateDoc(doc(db, 'drivers', params.targetUserId), {
+        online: false,
+        available: false,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+      await deleteDoc(doc(db, 'activeDrivers', params.targetUserId)).catch(() => {});
+    }
+
+    if (params.relatedReportId && params.penaltyType !== 'reactivate') {
+      const reportUpdate: Record<string, unknown> = {
+        status: 'upheld',
+        penaltyApplied: params.penaltyType,
+        reviewedBy: params.adminId,
+        reviewedByName: params.adminName.trim().slice(0, 100),
+        reviewedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (params.startsAtIso) {
+        reportUpdate.penaltyStartsAt = Timestamp.fromDate(new Date(params.startsAtIso));
+      }
+      if (params.endsAtIso) {
+        reportUpdate.penaltyEndsAt = Timestamp.fromDate(new Date(params.endsAtIso));
+      }
+      await updateDoc(doc(db, 'reports', params.relatedReportId), reportUpdate);
+    }
+
+    await setDoc(doc(db, 'adminAuditLogs', logId), {
+      id: logId,
+      actionType: params.penaltyType === 'reactivate' ? 'account_reactivated' : 'penalty_applied',
+      targetUserId: params.targetUserId,
+      targetUserName: params.targetUserName.slice(0, 100),
+      relatedId: params.relatedReportId || params.targetUserId,
+      adminId: params.adminId,
+      adminEmail: params.adminEmail.slice(0, 150),
+      summary:
+        params.penaltyType === 'reactivate'
+          ? `Conta de ${params.targetUserName} reativada pelo administrador.`
+          : `Medida "${params.penaltyType}" aplicada a ${params.targetUserName}.`,
+      details: params.reason.trim().slice(0, 600),
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function fetchFirestoreCollectionCounts(): Promise<FirebaseCollectionCount[]> {
+  const targets = [
+    { collection: 'users', label: 'Usuários (users)' },
+    { collection: 'drivers', label: 'Motoristas (drivers)' },
+    { collection: 'vehicles', label: 'Veículos (vehicles)' },
+    { collection: 'activeDrivers', label: 'Online agora (activeDrivers)' },
+    { collection: 'rides', label: 'Corridas (rides)' },
+    { collection: 'rideTracking', label: 'Rastreamento ativo (rideTracking)' },
+    { collection: 'notifications', label: 'Notificações (notifications)' },
+    { collection: 'ratings', label: 'Avaliações (ratings)' },
+    { collection: 'reports', label: 'Denúncias (reports)' },
+    { collection: 'adminAuditLogs', label: 'Trilha de Auditoria (adminAuditLogs)' },
+  ];
+
+  return Promise.all(
+    targets.map(async (item) => {
+      try {
+        const snap = await getCountFromServer(collection(db, item.collection));
+        return {
+          collection: item.collection,
+          label: item.label,
+          count: snap.data().count,
+          available: true,
+        };
+      } catch (err) {
+        return {
+          collection: item.collection,
+          label: item.label,
+          count: null,
+          available: false,
+          reason: err instanceof Error ? err.message : 'Métrica indisponível',
+        };
+      }
+    })
+  );
 }
 
 export function subscribeTariffSettings(cb: (settings: TariffSettings) => void): () => void {
@@ -638,6 +1391,38 @@ export function subscribeTariffSettings(cb: (settings: TariffSettings) => void):
           requestExpirationSeconds: Number(
             d.requestExpirationSeconds ?? DEFAULT_TARIFF_SETTINGS.requestExpirationSeconds
           ),
+          proximityAlertMeters: Number(
+            d.proximityAlertMeters ?? DEFAULT_TARIFF_SETTINGS.proximityAlertMeters
+          ),
+          arrivalRadiusMeters: Number(
+            d.arrivalRadiusMeters ?? DEFAULT_TARIFF_SETTINGS.arrivalRadiusMeters
+          ),
+          maxGpsAccuracyMeters: Number(
+            d.maxGpsAccuracyMeters ?? DEFAULT_TARIFF_SETTINGS.maxGpsAccuracyMeters
+          ),
+          distantUpdateIntervalSeconds: Number(
+            d.distantUpdateIntervalSeconds ?? DEFAULT_TARIFF_SETTINGS.distantUpdateIntervalSeconds
+          ),
+          nearUpdateIntervalSeconds: Number(
+            d.nearUpdateIntervalSeconds ?? DEFAULT_TARIFF_SETTINGS.nearUpdateIntervalSeconds
+          ),
+          inProgressUpdateIntervalSeconds: Number(
+            d.inProgressUpdateIntervalSeconds ??
+              DEFAULT_TARIFF_SETTINGS.inProgressUpdateIntervalSeconds
+          ),
+          minDisplacementMeters: Number(
+            d.minDisplacementMeters ?? DEFAULT_TARIFF_SETTINGS.minDisplacementMeters
+          ),
+          arrivalConsecutiveReadings: Number(
+            d.arrivalConsecutiveReadings ?? DEFAULT_TARIFF_SETTINGS.arrivalConsecutiveReadings
+          ),
+          staleLocationThresholdSeconds: Number(
+            d.staleLocationThresholdSeconds ??
+              DEFAULT_TARIFF_SETTINGS.staleLocationThresholdSeconds
+          ),
+          maxPlausibleSpeedMps: Number(
+            d.maxPlausibleSpeedMps ?? DEFAULT_TARIFF_SETTINGS.maxPlausibleSpeedMps
+          ),
           updatedAt: d.updatedAt ? tsToIso(d.updatedAt) : undefined,
         });
       } else {
@@ -655,14 +1440,29 @@ function mapRideDoc(d: Record<string, unknown>): Ride {
     id: String(d.id),
     passengerId: String(d.passengerId),
     passengerName: String(d.passengerName || 'Passageiro'),
+    passengerRatingAverage:
+      d.passengerRatingAverage !== undefined ? Number(d.passengerRatingAverage) : undefined,
+    passengerRatingCount:
+      d.passengerRatingCount !== undefined ? Number(d.passengerRatingCount) : undefined,
     driverId: d.driverId ? String(d.driverId) : undefined,
     driverName: d.driverName ? String(d.driverName) : undefined,
     driverPhone: d.driverPhone ? String(d.driverPhone) : undefined,
     driverPhotoURL: d.driverPhotoURL ? String(d.driverPhotoURL) : undefined,
     driverPixKey: d.driverPixKey ? String(d.driverPixKey) : undefined,
+    driverRating: d.driverRating !== undefined ? Number(d.driverRating) : undefined,
     vehicleType: d.vehicleType === 'moto' ? 'moto' : 'car',
     vehicleInfo: d.vehicleInfo as Ride['vehicleInfo'],
     driverLocation: d.driverLocation as Ride['driverLocation'],
+    driverLocationUpdatedAt: d.driverLocationUpdatedAt
+      ? tsToIso(d.driverLocationUpdatedAt)
+      : undefined,
+    lastDriverGpsAccuracyMeters:
+      d.lastDriverGpsAccuracyMeters !== undefined
+        ? Number(d.lastDriverGpsAccuracyMeters)
+        : undefined,
+    proximityNotifiedAt: d.proximityNotifiedAt ? tsToIso(d.proximityNotifiedAt) : undefined,
+    arrivedNotifiedAt: d.arrivedNotifiedAt ? tsToIso(d.arrivedNotifiedAt) : undefined,
+    trackingMetrics: d.trackingMetrics as Ride['trackingMetrics'],
     origin: d.origin as GeoPointData,
     destination: d.destination as GeoPointData,
     distanceKm: Number(d.distanceKm ?? 0),
@@ -676,7 +1476,9 @@ function mapRideDoc(d: Record<string, unknown>): Ride {
     cancelledBy: d.cancelledBy as Ride['cancelledBy'],
     declinedBy: Array.isArray(d.declinedBy) ? (d.declinedBy as string[]) : [],
     expiresAt: typeof d.expiresAt === 'number' ? d.expiresAt : undefined,
-    rated: Boolean(d.rated),
+    rated: Boolean(d.rated || d.passengerRated),
+    passengerRated: Boolean(d.rated || d.passengerRated),
+    driverRated: Boolean(d.driverRated),
     createdAt: tsToIso(d.createdAt),
     acceptedAt: d.acceptedAt ? tsToIso(d.acceptedAt) : undefined,
     startedAt: d.startedAt ? tsToIso(d.startedAt) : undefined,
@@ -762,27 +1564,30 @@ export function subscribeUserNotifications(
   );
 }
 
-export function subscribeDriverVehicle(uid: string, cb: (vehicle: Vehicle | null) => void): () => void {
+export function subscribeDriverVehicles(
+  uid: string,
+  cb: (vehicles: Vehicle[]) => void
+): () => void {
   const path = 'vehicles';
   const q = query(collection(db, 'vehicles'), where('driverId', '==', uid));
   return onSnapshot(
     q,
     (snap) => {
-      if (snap.empty) {
-        cb(null);
-      } else {
-        const d = snap.docs[0].data();
-        cb({
-          id: String(d.id),
-          driverId: String(d.driverId),
-          vehicleType: d.vehicleType === 'moto' ? 'moto' : 'car',
-          brand: String(d.brand),
-          model: String(d.model),
-          color: String(d.color),
-          plate: String(d.plate),
-          year: Number(d.year),
-        });
-      }
+      cb(
+        snap.docs.map((docSnap) => {
+          const d = docSnap.data();
+          return {
+            id: String(d.id),
+            driverId: String(d.driverId),
+            vehicleType: d.vehicleType === 'moto' ? 'moto' : 'car',
+            brand: String(d.brand),
+            model: String(d.model),
+            color: String(d.color),
+            plate: String(d.plate),
+            year: Number(d.year),
+          };
+        })
+      );
     },
     (error) => handleFirestoreError(error, OperationType.LIST, path)
   );
@@ -799,22 +1604,7 @@ export function subscribeDriverProfile(
       if (!snap.exists()) {
         cb(null);
       } else {
-        const d = snap.data();
-        cb({
-          uid: String(d.uid),
-          name: String(d.name || 'Motorista'),
-          photoURL: d.photoURL ? String(d.photoURL) : undefined,
-          pixKey: d.pixKey ? String(d.pixKey) : undefined,
-          online: Boolean(d.online),
-          available: Boolean(d.available),
-          currentLocation: d.currentLocation,
-          vehicleId: d.vehicleId,
-          vehicleSummary: d.vehicleSummary,
-          rating: Number(d.rating ?? 5),
-          totalRides: Number(d.totalRides ?? 0),
-          totalEarnings: Number(d.totalEarnings ?? 0),
-          updatedAt: tsToIso(d.updatedAt),
-        });
+        cb(mapDriverDoc(snap.data()));
       }
     },
     (error) => handleFirestoreError(error, OperationType.GET, path)
@@ -884,27 +1674,17 @@ export function subscribeUserPushTokens(
 export function subscribeAdminAllCollections(callbacks: {
   onUsers: (users: UserProfile[]) => void;
   onDrivers: (drivers: DriverProfile[]) => void;
+  onVehicles?: (vehicles: Vehicle[]) => void;
   onRides: (rides: Ride[]) => void;
   onRatings: (ratings: RatingRecord[]) => void;
+  onReports?: (reports: ReportRecord[]) => void;
+  onAuditLogs?: (logs: AdminAuditLog[]) => void;
+  onLiveTrackings?: (trackings: RideLiveTracking[]) => void;
 }): () => void {
   const unsubUsers = onSnapshot(
     collection(db, 'users'),
     (snap) => {
-      callbacks.onUsers(
-        snap.docs.map((s) => {
-          const d = s.data();
-          return {
-            uid: String(d.uid),
-            name: String(d.name),
-            email: String(d.email),
-            phone: String(d.phone),
-            role: d.role as UserRole,
-            photoURL: d.photoURL,
-            createdAt: tsToIso(d.createdAt),
-            active: Boolean(d.active),
-          };
-        })
-      );
+      callbacks.onUsers(snap.docs.map((s) => mapUserDoc(s.data())));
     },
     (error) => handleFirestoreError(error, OperationType.LIST, 'users')
   );
@@ -912,29 +1692,34 @@ export function subscribeAdminAllCollections(callbacks: {
   const unsubDrivers = onSnapshot(
     collection(db, 'drivers'),
     (snap) => {
-      callbacks.onDrivers(
-        snap.docs.map((s) => {
-          const d = s.data();
-          return {
-            uid: String(d.uid),
-            name: String(d.name || 'Motorista'),
-            photoURL: d.photoURL,
-            pixKey: d.pixKey ? String(d.pixKey) : undefined,
-            online: Boolean(d.online),
-            available: Boolean(d.available),
-            currentLocation: d.currentLocation,
-            vehicleId: d.vehicleId,
-            vehicleSummary: d.vehicleSummary,
-            rating: Number(d.rating ?? 5),
-            totalRides: Number(d.totalRides ?? 0),
-            totalEarnings: Number(d.totalEarnings ?? 0),
-            updatedAt: tsToIso(d.updatedAt),
-          };
-        })
-      );
+      callbacks.onDrivers(snap.docs.map((s) => mapDriverDoc(s.data())));
     },
     (error) => handleFirestoreError(error, OperationType.LIST, 'drivers')
   );
+
+  const unsubVehicles = callbacks.onVehicles
+    ? onSnapshot(
+        collection(db, 'vehicles'),
+        (snap) => {
+          callbacks.onVehicles?.(
+            snap.docs.map((s) => {
+              const d = s.data();
+              return {
+                id: String(d.id),
+                driverId: String(d.driverId),
+                vehicleType: d.vehicleType === 'moto' ? 'moto' : 'car',
+                brand: String(d.brand),
+                model: String(d.model),
+                color: String(d.color),
+                plate: String(d.plate),
+                year: Number(d.year),
+              };
+            })
+          );
+        },
+        (error) => handleFirestoreError(error, OperationType.LIST, 'vehicles')
+      )
+    : () => {};
 
   const unsubRides = onSnapshot(
     collection(db, 'rides'),
@@ -960,6 +1745,9 @@ export function subscribeAdminAllCollections(callbacks: {
               rideId: String(d.rideId),
               passengerId: String(d.passengerId),
               driverId: String(d.driverId),
+              raterRole: (d.raterRole as 'passenger' | 'driver') || 'passenger',
+              targetUserId: d.targetUserId ? String(d.targetUserId) : undefined,
+              raterName: d.raterName ? String(d.raterName) : undefined,
               score: Number(d.score),
               comment: d.comment ? String(d.comment) : '',
               createdAt: tsToIso(d.createdAt),
@@ -971,11 +1759,93 @@ export function subscribeAdminAllCollections(callbacks: {
     (error) => handleFirestoreError(error, OperationType.LIST, 'ratings')
   );
 
+  const unsubReports = callbacks.onReports
+    ? onSnapshot(
+        collection(db, 'reports'),
+        (snap) => {
+          callbacks.onReports?.(
+            snap.docs
+              .map((s) => {
+                const d = s.data();
+                return {
+                  id: String(d.id),
+                  rideId: String(d.rideId),
+                  reporterId: String(d.reporterId),
+                  reporterName: String(d.reporterName),
+                  reporterRole: d.reporterRole === 'driver' ? 'driver' : 'passenger',
+                  reportedUserId: String(d.reportedUserId),
+                  reportedUserName: String(d.reportedUserName),
+                  reportedUserRole: d.reportedUserRole === 'driver' ? 'driver' : 'passenger',
+                  category: d.category as ReportCategory,
+                  description: String(d.description),
+                  evidenceText: d.evidenceText ? String(d.evidenceText) : undefined,
+                  evidenceDataUrl: d.evidenceDataUrl ? String(d.evidenceDataUrl) : undefined,
+                  status: d.status as ReportStatus,
+                  adminNotes: d.adminNotes ? String(d.adminNotes) : undefined,
+                  reviewedBy: d.reviewedBy ? String(d.reviewedBy) : undefined,
+                  reviewedByName: d.reviewedByName ? String(d.reviewedByName) : undefined,
+                  reviewedAt: d.reviewedAt ? tsToIso(d.reviewedAt) : undefined,
+                  penaltyApplied: d.penaltyApplied as ModerationPenaltyType | undefined,
+                  penaltyStartsAt: d.penaltyStartsAt ? tsToIso(d.penaltyStartsAt) : undefined,
+                  penaltyEndsAt: d.penaltyEndsAt ? tsToIso(d.penaltyEndsAt) : undefined,
+                  createdAt: tsToIso(d.createdAt),
+                  updatedAt: tsToIso(d.updatedAt),
+                } as ReportRecord;
+              })
+              .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+          );
+        },
+        (error) => handleFirestoreError(error, OperationType.LIST, 'reports')
+      )
+    : () => {};
+
+  const unsubAudit = callbacks.onAuditLogs
+    ? onSnapshot(
+        collection(db, 'adminAuditLogs'),
+        (snap) => {
+          callbacks.onAuditLogs?.(
+            snap.docs
+              .map((s) => {
+                const d = s.data();
+                return {
+                  id: String(d.id),
+                  actionType: d.actionType as AdminAuditLog['actionType'],
+                  targetUserId: String(d.targetUserId),
+                  targetUserName: d.targetUserName ? String(d.targetUserName) : undefined,
+                  relatedId: d.relatedId ? String(d.relatedId) : undefined,
+                  adminId: String(d.adminId),
+                  adminEmail: String(d.adminEmail),
+                  summary: String(d.summary),
+                  details: d.details ? String(d.details) : undefined,
+                  createdAt: tsToIso(d.createdAt),
+                };
+              })
+              .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+          );
+        },
+        (error) => handleFirestoreError(error, OperationType.LIST, 'adminAuditLogs')
+      )
+    : () => {};
+
+  const unsubLiveTrackings = callbacks.onLiveTrackings
+    ? onSnapshot(
+        collection(db, 'rideTracking'),
+        (snap) => {
+          callbacks.onLiveTrackings?.(snap.docs.map((s) => mapRideTrackingDoc(s.data())));
+        },
+        (error) => handleFirestoreError(error, OperationType.LIST, 'rideTracking')
+      )
+    : () => {};
+
   return () => {
     unsubUsers();
     unsubDrivers();
+    unsubVehicles();
     unsubRides();
     unsubRatings();
+    unsubReports();
+    unsubAudit();
+    unsubLiveTrackings();
   };
 }
 
@@ -1076,6 +1946,7 @@ export async function deleteExpiredRideRecord(params: {
   uid: string;
 }): Promise<void> {
   await deleteRideChatMessages(params);
+  await deleteDoc(doc(db, 'rideTracking', params.rideId)).catch(() => {});
   try {
     await deleteDoc(doc(db, 'rides', params.rideId));
   } catch {

@@ -5,6 +5,10 @@ export interface GeolocationState {
   lat: number;
   lng: number;
   accuracy?: number;
+  speed?: number | null;
+  heading?: number | null;
+  timestampMs?: number | null;
+  failureCount: number;
   source: 'gps' | 'default';
   loading: boolean;
   error: string | null;
@@ -22,6 +26,10 @@ export function useGeolocation(watch = false) {
   const [geo, setGeo] = useState<GeolocationState>({
     lat: DEFAULT_CITY_CENTER.lat,
     lng: DEFAULT_CITY_CENTER.lng,
+    speed: null,
+    heading: null,
+    timestampMs: null,
+    failureCount: 0,
     source: 'default',
     loading: false,
     error: null,
@@ -35,6 +43,7 @@ export function useGeolocation(watch = false) {
         ...prev,
         source: 'default',
         loading: false,
+        failureCount: prev.failureCount + 1,
         error,
       }));
       return Promise.resolve({
@@ -71,14 +80,18 @@ export function useGeolocation(watch = false) {
         const lat = Number(position.coords.latitude.toFixed(6));
         const lng = Number(position.coords.longitude.toFixed(6));
         const accuracy = Math.round(position.coords.accuracy || 0);
-        setGeo({
+        setGeo((prev) => ({
           lat,
           lng,
           accuracy,
+          speed: typeof position.coords.speed === 'number' ? position.coords.speed : null,
+          heading: typeof position.coords.heading === 'number' ? position.coords.heading : null,
+          timestampMs: position.timestamp || Date.now(),
+          failureCount: prev.failureCount,
           source: 'gps',
           loading: false,
           error: null,
-        });
+        }));
         resolve({ ok: true, lat, lng, accuracy });
       };
 
@@ -97,6 +110,7 @@ export function useGeolocation(watch = false) {
         setGeo((prev) => ({
           ...prev,
           loading: false,
+          failureCount: prev.failureCount + 1,
           error,
         }));
         resolve({
@@ -115,14 +129,18 @@ export function useGeolocation(watch = false) {
           const acc = position.coords.accuracy ?? 9999;
           if (!bestPosition || acc < (bestPosition.coords.accuracy ?? 9999)) {
             bestPosition = position;
-            setGeo({
+            setGeo((prev) => ({
               lat: Number(position.coords.latitude.toFixed(6)),
               lng: Number(position.coords.longitude.toFixed(6)),
               accuracy: Math.round(acc),
+              speed: typeof position.coords.speed === 'number' ? position.coords.speed : null,
+              heading: typeof position.coords.heading === 'number' ? position.coords.heading : null,
+              timestampMs: position.timestamp || Date.now(),
+              failureCount: prev.failureCount,
               source: 'gps',
               loading: acc > 50,
               error: null,
-            });
+            }));
           }
 
           if (acc <= 50) {
@@ -158,19 +176,30 @@ export function useGeolocation(watch = false) {
     if (!watch || typeof navigator === 'undefined' || !navigator.geolocation) return;
     const watchId = navigator.geolocation.watchPosition(
       (position) => {
-        setGeo({
+        setGeo((prev) => ({
           lat: Number(position.coords.latitude.toFixed(6)),
           lng: Number(position.coords.longitude.toFixed(6)),
           accuracy: Math.round(position.coords.accuracy || 0),
+          speed: typeof position.coords.speed === 'number' ? position.coords.speed : null,
+          heading: typeof position.coords.heading === 'number' ? position.coords.heading : null,
+          timestampMs: position.timestamp || Date.now(),
+          failureCount: prev.failureCount,
           source: 'gps',
           loading: false,
           error: null,
-        });
+        }));
       },
-      () => {
-        // Keep current fallback coordinates silently
+      (err) => {
+        setGeo((prev) => ({
+          ...prev,
+          failureCount: prev.failureCount + 1,
+          error:
+            err?.code === 1
+              ? 'Permissão GPS negada pelo dispositivo.'
+              : 'Sinal GPS temporariamente instável.',
+        }));
       },
-      { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }
+      { enableHighAccuracy: true, maximumAge: 8000, timeout: 15000 }
     );
     return () => navigator.geolocation.clearWatch(watchId);
   }, [watch]);

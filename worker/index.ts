@@ -6,7 +6,13 @@
  *   Deploy command: npx wrangler deploy
  */
 
-interface WorkerEnv {
+import {
+  buildFirebaseMonitoringReport,
+  verifyFirebaseAdminBearer,
+  type ServerMonitoringEnv,
+} from '../src/services/cloudMonitoringServer';
+
+interface WorkerEnv extends ServerMonitoringEnv {
   ASSETS: {
     fetch(request: Request): Promise<Response>;
   };
@@ -95,6 +101,17 @@ function toOneSignalUuid(input: string): string {
   return `${raw.slice(0, 8)}-${raw.slice(8, 12)}-4${raw.slice(13, 16)}-${variantNibble}${raw.slice(17, 20)}-${raw.slice(20, 32)}`;
 }
 
+  const privilegedEvents = new Set(['driver_approved', 'moderation_notice', 'broadcast']);
+  if (payload.eventType && privilegedEvents.has(payload.eventType)) {
+    const authResult = await verifyFirebaseAdminBearer(
+      request.headers.get('Authorization'),
+      env.FIREBASE_WEB_API_KEY
+    );
+    if (!authResult.ok) {
+      return jsonResponse({ ok: false, error: authResult.error }, authResult.status);
+    }
+  }
+
   const appUrl = new URL(request.url).origin;
 
   const oneSignalBody: Record<string, unknown> = {
@@ -106,7 +123,7 @@ function toOneSignalUuid(input: string): string {
     chrome_web_icon: `${appUrl}/pwa-192x192.png`,
     chrome_web_badge: `${appUrl}/pwa-192x192.png`,
     android_accent_color: 'FF2563EB',
-    ttl: payload.eventType === 'broadcast' ? 86400 : 300,
+    ttl: payload.eventType && privilegedEvents.has(payload.eventType) ? 86400 : 300,
     data: {
       eventType: payload.eventType || 'system',
       rideId: payload.rideId || '',
@@ -184,6 +201,21 @@ export default {
 
     if (url.pathname === '/api/health') {
       return jsonResponse({ ok: true, service: 'piramobi-beta-cloudflare' });
+    }
+
+    if (url.pathname === '/api/firebase/monitoring' && request.method === 'GET') {
+      const authResult = await verifyFirebaseAdminBearer(
+        request.headers.get('Authorization'),
+        env.FIREBASE_WEB_API_KEY
+      );
+      if (!authResult.ok) {
+        return jsonResponse({ ok: false, error: authResult.error }, authResult.status);
+      }
+      const report = await buildFirebaseMonitoringReport({
+        periodParam: url.searchParams.get('period'),
+        env,
+      });
+      return jsonResponse(report as unknown as Record<string, unknown>, 200);
     }
 
     if (url.pathname === '/api/onesignal/send' && request.method === 'POST') {

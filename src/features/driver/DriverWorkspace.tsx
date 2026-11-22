@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Bell,
   Bike,
   Car,
@@ -12,6 +13,7 @@ import {
   MapPin,
   Navigation,
   Power,
+  Radar,
   Star,
   User,
   Volume2,
@@ -21,6 +23,7 @@ import {
 import { LegalDocumentPage, type LegalDocType } from '../../components/LegalDocumentModal';
 import { OpenStreetMapView } from '../../components/OpenStreetMapView';
 import { PushNotificationPanel } from '../../components/PushNotificationPanel';
+import { ReportModal } from '../../components/ReportModal';
 import { RideChatPanel } from '../../components/RideChatPanel';
 import { ThemeToggleButton } from '../../components/ThemeToggleButton';
 import type { AppTheme } from '../../utils/theme';
@@ -33,22 +36,24 @@ import {
 } from '../../constants';
 import { useGeolocation } from '../../hooks/useGeolocation';
 import { useRoadRoute } from '../../hooks/useRoadRoute';
+import { getMedianBackgroundGpsStatusNotice } from '../../services/medianBridge';
 import type {
   AppNotification,
   DriverProfile,
   OnlineDriverPresence,
   PushTokenRecord,
+  ReportCategory,
   Ride,
   RideChatMessage,
+  RideLiveTracking,
   RideStatus,
+  RideTrackingMetrics,
+  TariffSettings,
   UserProfile,
   Vehicle,
   VehicleCategory,
 } from '../../types';
-import {
-  isPickupApproachPhase,
-  isWithinSameCity,
-} from '../../utils/mapFraming';
+import { isPickupApproachPhase, isWithinSameCity } from '../../utils/mapFraming';
 import {
   formatRemainingHistoryTtlBR,
   formatRemainingNotificationTtlBR,
@@ -59,7 +64,6 @@ import {
   doesRideMatchDriverVehicle,
   formatBRL,
   formatDateTimeBR,
-  getNextDriverStatus,
   isActiveRideStatus,
   isValidBrazilianPlate,
   isValidPixKey,
@@ -71,35 +75,122 @@ import {
   playDriverRideAlertTone,
   unlockRideAlertAudio,
 } from '../../utils/rideSoundAlert';
+import { formatCountdownMMSS } from '../../utils/rideTimeout';
+import { calculateDirectDistanceMeters } from '../../utils/rideTracking';
+import {
+  DEFAULT_ARRIVAL_CONSECUTIVE_READINGS,
+  evaluateAutomatedRideLifecycle,
+  evaluateLocationSampleGate,
+  selectAdaptiveTrackingIntervalMs,
+} from '../../utils/smartRideTracking';
+import {
+  canSwitchVehicleMode,
+  getActiveDriverVehicle,
+  isVehicleComplete,
+} from '../../utils/vehicleSwitch';
 
 type DriverTab = 'operation' | 'earnings' | 'vehicle' | 'notifications' | 'profile';
+
+interface VehicleDraft {
+  brand: string;
+  model: string;
+  color: string;
+  plate: string;
+  year: string;
+}
+
+function toDraft(vehicle: Vehicle | null): VehicleDraft {
+  return {
+    brand: vehicle?.brand || '',
+    model: vehicle?.model || '',
+    color: vehicle?.color || '',
+    plate: vehicle?.plate || '',
+    year: String(vehicle?.year || 2023),
+  };
+}
 
 interface DriverWorkspaceProps {
   user: UserProfile;
   driver: DriverProfile;
-  vehicle: Vehicle | null;
+  vehicles: Vehicle[];
   driverRides: Ride[];
+  liveTracking?: RideLiveTracking | null;
   openRides: Ride[];
   notifications: AppNotification[];
   pushTokens: PushTokenRecord[];
   onlineDrivers: OnlineDriverPresence[];
+  settings: TariffSettings;
   onToggleOnline: (
     online: boolean,
     location?: { lat: number; lng: number },
     gpsActive?: boolean
   ) => Promise<void>;
   onSyncDriverGps: (location: { lat: number; lng: number }, gpsActive: boolean) => Promise<void>;
-  onAcceptRide: (rideId: string, location?: { lat: number; lng: number }) => Promise<{ accepted: boolean; reason?: string }>;
+  onSyncApproachTracking: (params: {
+    ride: Ride;
+    driverLocation: { lat: number; lng: number };
+    accuracyMeters: number;
+    speedMps?: number | null;
+    heading?: number | null;
+    nextStatus?: 'driver_en_route' | 'driver_arriving' | 'driver_nearby' | 'driver_arrived';
+    triggerProximityPush: boolean;
+    triggerArrivalPush: boolean;
+    distanceToPickupMeters?: number;
+    distanceToDestMeters?: number;
+    etaMinutes?: number | null;
+    etaDistanceKm?: number | null;
+    etaUnavailable?: boolean;
+    etaUpdatedAt?: string;
+    updatesCount?: number;
+    skippedStaticCount?: number;
+    skippedLowAccuracyCount?: number;
+    gpsFailuresCount?: number;
+    intervalSumMs?: number;
+    intervalCount?: number;
+    consecutiveArrivalReadings?: number;
+    trackingMetrics?: RideTrackingMetrics;
+  }) => Promise<void>;
+  onAcceptRide: (
+    rideId: string,
+    location?: { lat: number; lng: number }
+  ) => Promise<{ accepted: boolean; reason?: string }>;
   onDeclineRide: (rideId: string) => Promise<void>;
-  onAdvanceRideStatus: (ride: Ride, nextStatus: RideStatus, location?: { lat: number; lng: number }) => Promise<void>;
+  onAdvanceRideStatus: (
+    ride: Ride,
+    nextStatus: RideStatus,
+    location?: { lat: number; lng: number }
+  ) => Promise<void>;
   onCancelRide: (rideId: string, reason: string) => Promise<void>;
   onSaveVehicle: (vehicle: Omit<Vehicle, 'id' | 'driverId'>) => Promise<void>;
+  onSwitchVehicleMode: (
+    targetType: VehicleCategory,
+    hasActiveRide: boolean
+  ) => Promise<{ ok: boolean; error?: string }>;
   onUpdateProfile: (updates: { name: string; phone: string }) => Promise<void>;
   onUpdatePixKey?: (pixKey: string) => Promise<void>;
   onMarkNotificationRead: (id: string) => Promise<void>;
   onRegisterPushToken: () => Promise<void>;
   onRegisterExpoToken: (expoToken: string) => Promise<void>;
   onSendTestPush: () => Promise<{ ok: boolean; message: string }>;
+  onSubmitPassengerRating: (params: {
+    rideId: string;
+    passengerId: string;
+    score: number;
+    comment: string;
+  }) => Promise<void>;
+  onSubmitReport: (payload: {
+    rideId: string;
+    reporterId: string;
+    reporterName: string;
+    reporterRole: 'passenger' | 'driver';
+    reportedUserId: string;
+    reportedUserName: string;
+    reportedUserRole: 'passenger' | 'driver';
+    category: ReportCategory;
+    description: string;
+    evidenceText?: string;
+    evidenceDataUrl?: string;
+  }) => Promise<void>;
   chatMessages?: RideChatMessage[];
   onSendChatMessage?: (ride: Ride, text: string) => Promise<void>;
   theme?: AppTheme;
@@ -109,25 +200,31 @@ interface DriverWorkspaceProps {
 export function DriverWorkspace({
   user,
   driver,
-  vehicle,
+  vehicles,
   driverRides,
+  liveTracking = null,
   openRides,
   notifications,
   pushTokens,
   onlineDrivers,
+  settings,
   onToggleOnline,
   onSyncDriverGps,
+  onSyncApproachTracking,
   onAcceptRide,
   onDeclineRide,
   onAdvanceRideStatus,
   onCancelRide,
   onSaveVehicle,
+  onSwitchVehicleMode,
   onUpdateProfile,
   onUpdatePixKey,
   onMarkNotificationRead,
   onRegisterPushToken,
   onRegisterExpoToken,
   onSendTestPush,
+  onSubmitPassengerRating,
+  onSubmitReport,
   chatMessages = [],
   onSendChatMessage,
   theme,
@@ -135,10 +232,25 @@ export function DriverWorkspace({
 }: DriverWorkspaceProps) {
   const [tab, setTab] = useState<DriverTab>('operation');
   const [openLegalDoc, setOpenLegalDoc] = useState<LegalDocType | null>(null);
-  const geo = useGeolocation(driver.online);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [busyRideId, setBusyRideId] = useState<string | null>(null);
+  const [switchingVehicle, setSwitchingVehicle] = useState(false);
+
+  const activeRide = useMemo(
+    () => driverRides.find((r) => isActiveRideStatus(r.status)) || null,
+    [driverRides]
+  );
+
+  const geo = useGeolocation(Boolean(driver.online || activeRide));
+
+  // Separate registered vehicles cleanly into Car & Moto
+  const {
+    activeType: driverVehicleType,
+    activeVehicle,
+    car: carVehicle,
+    moto: motoVehicle,
+  } = useMemo(() => getActiveDriverVehicle(vehicles, driver), [vehicles, driver]);
 
   // Continuous incoming ride alert sound state
   const [soundMutedGlobal, setSoundMutedGlobal] = useState(false);
@@ -149,14 +261,23 @@ export function DriverWorkspace({
   const [cancelModalOpen, setCancelModalOpen] = useState(false);
   const [cancelReason, setCancelReason] = useState(DRIVER_CANCEL_REASONS[0]);
 
-  // Vehicle form
-  const [vehicleType, setVehicleType] = useState<VehicleCategory>(vehicle?.vehicleType || 'car');
-  const [brand, setBrand] = useState(vehicle?.brand || '');
-  const [model, setModel] = useState(vehicle?.model || '');
-  const [color, setColor] = useState(vehicle?.color || '');
-  const [plate, setPlate] = useState(vehicle?.plate || '');
-  const [year, setYear] = useState(String(vehicle?.year || 2023));
-  const [vehicleFeedback, setVehicleFeedback] = useState<string | null>(null);
+  // Passenger rating modal (after ride completion)
+  const [ratingRide, setRatingRide] = useState<Ride | null>(null);
+  const [ratingScore, setRatingScore] = useState(5);
+  const [ratingComment, setRatingComment] = useState('');
+  const [submittingRating, setSubmittingRating] = useState(false);
+
+  // Report modal
+  const [reportRide, setReportRide] = useState<Ride | null>(null);
+  const [reportFeedback, setReportFeedback] = useState<string | null>(null);
+
+  // Independent Car and Moto forms so data never collides or overwrites
+  const [carDraft, setCarDraft] = useState<VehicleDraft>(() => toDraft(carVehicle));
+  const [motoDraft, setMotoDraft] = useState<VehicleDraft>(() => toDraft(motoVehicle));
+  const [savingCar, setSavingCar] = useState(false);
+  const [savingMoto, setSavingMoto] = useState(false);
+  const [carFeedback, setCarFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [motoFeedback, setMotoFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Profile & Pix form
   const [editName, setEditName] = useState(user.name);
@@ -164,16 +285,53 @@ export function DriverWorkspace({
   const [editPixKey, setEditPixKey] = useState(driver.pixKey || '');
   const [profileSavedMsg, setProfileSavedMsg] = useState<string | null>(null);
 
+  const trackingTelemetryRef = useRef<{
+    rideId: string;
+    lastSentSample: { lat: number; lng: number; timestampMs: number } | null;
+    proximitySent: boolean;
+    arrivalSent: boolean;
+    lastStatus?: RideStatus;
+    consecutiveArrivalReadings: number;
+    updatesCount: number;
+    skippedStaticCount: number;
+    skippedLowAccuracyCount: number;
+    intervalSumMs: number;
+    intervalCount: number;
+  } | null>(null);
+
+  const [telemetrySnapshot, setTelemetrySnapshot] = useState<{
+    updatesCount: number;
+    skippedCount: number;
+    consecutiveArrivalReadings: number;
+    intervalLabel: string;
+  }>({
+    updatesCount: 0,
+    skippedCount: 0,
+    consecutiveArrivalReadings: 0,
+    intervalLabel: 'Rastreamento em espera',
+  });
+
   useEffect(() => {
-    if (vehicle) {
-      setVehicleType(vehicle.vehicleType || 'car');
-      setBrand(vehicle.brand);
-      setModel(vehicle.model);
-      setColor(vehicle.color);
-      setPlate(vehicle.plate);
-      setYear(String(vehicle.year));
-    }
-  }, [vehicle?.id, vehicle?.vehicleType, vehicle?.brand, vehicle?.model, vehicle?.color, vehicle?.plate, vehicle?.year]);
+    setCarDraft(toDraft(carVehicle));
+  }, [
+    carVehicle?.id,
+    carVehicle?.brand,
+    carVehicle?.model,
+    carVehicle?.color,
+    carVehicle?.plate,
+    carVehicle?.year,
+  ]);
+
+  useEffect(() => {
+    setMotoDraft(toDraft(motoVehicle));
+  }, [
+    motoVehicle?.id,
+    motoVehicle?.brand,
+    motoVehicle?.model,
+    motoVehicle?.color,
+    motoVehicle?.plate,
+    motoVehicle?.year,
+  ]);
 
   useEffect(() => {
     setEditPixKey(driver.pixKey || '');
@@ -185,21 +343,289 @@ export function DriverWorkspace({
     return () => window.clearInterval(id);
   }, []);
 
-  // Sync live GPS coordinates to map presence whenever driver is online with GPS active
+  // Sync live GPS coordinates to map presence ONLY when online without an active tracked ride
+  // (active rides write exclusively to single-doc rideTracking/{rideId} via adaptive gatekeeper)
   useEffect(() => {
-    if (!driver.online) return;
+    if (!driver.online || activeRide) return;
     const timer = window.setTimeout(() => {
       onSyncDriverGps({ lat: geo.lat, lng: geo.lng }, geo.source === 'gps');
     }, 800);
     return () => window.clearTimeout(timer);
-  }, [driver.online, geo.lat, geo.lng, geo.source]);
+  }, [driver.online, activeRide?.id, geo.lat, geo.lng, geo.source]);
 
-  const activeRide = useMemo(
-    () => driverRides.find((r) => isActiveRideStatus(r.status)) || null,
-    [driverRides]
+  const driverPoint = useMemo(() => ({ lat: geo.lat, lng: geo.lng }), [geo.lat, geo.lng]);
+  const shouldFetchDriverApproach = Boolean(
+    activeRide &&
+      isPickupApproachPhase(activeRide.status) &&
+      isWithinSameCity(driverPoint, activeRide.origin)
+  );
+  const {
+    route: driverApproachRoute,
+    etaAvailable: driverApproachEtaAvailable,
+    fetchedAtMs: driverApproachEtaFetchedAtMs,
+  } = useRoadRoute(
+    shouldFetchDriverApproach ? driverPoint : null,
+    shouldFetchDriverApproach ? activeRide?.origin : null,
+    { throttleMovingOrigin: true }
   );
 
-  const driverVehicleType: VehicleCategory = vehicle?.vehicleType || 'car';
+  const shouldFetchInProgressRoute = Boolean(
+    activeRide &&
+      activeRide.status === 'in_progress' &&
+      isWithinSameCity(driverPoint, activeRide.destination)
+  );
+  const {
+    route: driverInProgressRoute,
+    etaAvailable: driverInProgressEtaAvailable,
+    fetchedAtMs: driverInProgressEtaFetchedAtMs,
+  } = useRoadRoute(
+    shouldFetchInProgressRoute ? driverPoint : null,
+    shouldFetchInProgressRoute ? activeRide?.destination : null,
+    { throttleMovingOrigin: true }
+  );
+
+  // Adaptive GPS tracking + gatekeeper + automated 6-step lifecycle for active tracked rides
+  useEffect(() => {
+    if (
+      !activeRide ||
+      (activeRide.status !== 'accepted' &&
+        activeRide.status !== 'driver_en_route' &&
+        activeRide.status !== 'driver_arriving' &&
+        activeRide.status !== 'driver_nearby' &&
+        activeRide.status !== 'driver_arrived' &&
+        activeRide.status !== 'in_progress')
+    ) {
+      trackingTelemetryRef.current = null;
+      return;
+    }
+
+    const prevState =
+      trackingTelemetryRef.current?.rideId === activeRide.id
+        ? trackingTelemetryRef.current
+        : {
+            rideId: activeRide.id,
+            lastSentSample: null,
+            proximitySent: Boolean(activeRide.proximityNotifiedAt),
+            arrivalSent: Boolean(activeRide.arrivedNotifiedAt),
+            lastStatus: activeRide.status,
+            consecutiveArrivalReadings: liveTracking?.consecutiveArrivalReadings ?? 0,
+            updatesCount: liveTracking?.updatesCount ?? activeRide.trackingMetrics?.updatesCount ?? 0,
+            skippedStaticCount:
+              liveTracking?.skippedStaticCount ?? activeRide.trackingMetrics?.skippedStaticCount ?? 0,
+            skippedLowAccuracyCount:
+              liveTracking?.skippedLowAccuracyCount ??
+              activeRide.trackingMetrics?.skippedLowAccuracyCount ??
+              0,
+            intervalSumMs: liveTracking?.intervalSumMs ?? 0,
+            intervalCount: liveTracking?.intervalCount ?? 0,
+          };
+
+    trackingTelemetryRef.current = prevState;
+
+    const targetPoint =
+      activeRide.status === 'in_progress' ? activeRide.destination : activeRide.origin;
+    const distanceToTargetMeters = calculateDirectDistanceMeters(
+      { lat: geo.lat, lng: geo.lng },
+      targetPoint
+    );
+    const distanceToPickupMeters = calculateDirectDistanceMeters(
+      { lat: geo.lat, lng: geo.lng },
+      activeRide.origin
+    );
+    const distanceToDestMeters = calculateDirectDistanceMeters(
+      { lat: geo.lat, lng: geo.lng },
+      activeRide.destination
+    );
+
+    const isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
+    const networkEffectiveType =
+      typeof navigator !== 'undefined'
+        ? (navigator as Navigator & { connection?: { effectiveType?: string } }).connection
+            ?.effectiveType ?? null
+        : null;
+
+    const intervalDecision = selectAdaptiveTrackingIntervalMs({
+      status: activeRide.status,
+      distanceToTargetMeters,
+      settings,
+      isOnline,
+      networkEffectiveType,
+    });
+
+    if (geo.source !== 'gps') {
+      setTelemetrySnapshot({
+        updatesCount: prevState.updatesCount,
+        skippedCount: prevState.skippedStaticCount + prevState.skippedLowAccuracyCount,
+        consecutiveArrivalReadings: prevState.consecutiveArrivalReadings,
+        intervalLabel: intervalDecision.label,
+      });
+      return;
+    }
+
+    const lifecycle = isPickupApproachPhase(activeRide.status)
+      ? evaluateAutomatedRideLifecycle({
+          ride: activeRide,
+          driverLocation: { lat: geo.lat, lng: geo.lng },
+          gpsAccuracyMeters: geo.accuracy,
+          gpsSource: geo.source,
+          previousConsecutiveArrivalReadings: prevState.consecutiveArrivalReadings,
+          settings,
+        })
+      : {
+          nextStatus: null,
+          nextConsecutiveArrivalReadings: prevState.consecutiveArrivalReadings,
+          triggerNearbyPush: false,
+          triggerArrivedPush: false,
+          distanceToPickupMeters,
+        };
+
+    const nextTransition =
+      lifecycle.nextStatus && lifecycle.nextStatus !== prevState.lastStatus
+        ? (lifecycle.nextStatus as
+            | 'driver_en_route'
+            | 'driver_arriving'
+            | 'driver_nearby'
+            | 'driver_arrived')
+        : undefined;
+    const triggerProximityPush = lifecycle.triggerNearbyPush && !prevState.proximitySent;
+    const triggerArrivalPush = lifecycle.triggerArrivedPush && !prevState.arrivalSent;
+    const forceMilestoneTransition = Boolean(
+      nextTransition || triggerProximityPush || triggerArrivalPush
+    );
+
+    const sampleTimestampMs = geo.timestampMs || Date.now();
+    const gate = evaluateLocationSampleGate({
+      sample: {
+        lat: geo.lat,
+        lng: geo.lng,
+        accuracyMeters: geo.accuracy,
+        speedMps: geo.speed ?? null,
+        timestampMs: sampleTimestampMs,
+        gpsSource: geo.source,
+      },
+      lastSentSample: prevState.lastSentSample,
+      requiredIntervalMs: intervalDecision.intervalMs,
+      forceMilestoneTransition,
+      settings,
+    });
+
+    if (!gate.acceptForTrackingWrite) {
+      if (gate.reason === 'stationary_or_small_move') {
+        prevState.skippedStaticCount += 1;
+      } else if (gate.reason === 'low_accuracy' || gate.reason === 'implausible_jump') {
+        prevState.skippedLowAccuracyCount += 1;
+      }
+      if (lifecycle.blockedReason === 'low_gps_accuracy') {
+        prevState.consecutiveArrivalReadings = 0;
+      }
+      setTelemetrySnapshot({
+        updatesCount: prevState.updatesCount,
+        skippedCount: prevState.skippedStaticCount + prevState.skippedLowAccuracyCount,
+        consecutiveArrivalReadings: prevState.consecutiveArrivalReadings,
+        intervalLabel: intervalDecision.label,
+      });
+      return;
+    }
+
+    prevState.updatesCount += 1;
+    if (gate.elapsedMs > 0) {
+      prevState.intervalSumMs += gate.elapsedMs;
+      prevState.intervalCount += 1;
+    }
+    prevState.lastSentSample = {
+      lat: geo.lat,
+      lng: geo.lng,
+      timestampMs: sampleTimestampMs,
+    };
+    prevState.consecutiveArrivalReadings = lifecycle.nextConsecutiveArrivalReadings;
+    if (triggerProximityPush) prevState.proximitySent = true;
+    if (triggerArrivalPush) prevState.arrivalSent = true;
+    if (nextTransition) prevState.lastStatus = nextTransition;
+
+    setTelemetrySnapshot({
+      updatesCount: prevState.updatesCount,
+      skippedCount: prevState.skippedStaticCount + prevState.skippedLowAccuracyCount,
+      consecutiveArrivalReadings: prevState.consecutiveArrivalReadings,
+      intervalLabel: intervalDecision.label,
+    });
+
+    const routeState =
+      activeRide.status === 'in_progress'
+        ? {
+            route: driverInProgressRoute,
+            etaAvailable: driverInProgressEtaAvailable,
+            fetchedAtMs: driverInProgressEtaFetchedAtMs,
+          }
+        : {
+            route: driverApproachRoute,
+            etaAvailable: driverApproachEtaAvailable,
+            fetchedAtMs: driverApproachEtaFetchedAtMs,
+          };
+
+    const avgIntervalSeconds =
+      prevState.intervalCount > 0
+        ? Number((prevState.intervalSumMs / prevState.intervalCount / 1000).toFixed(1))
+        : 0;
+    const notificationsSentCount =
+      (liveTracking?.rideId === activeRide.id ? liveTracking.notificationsSentCount : 1) +
+      (triggerProximityPush ? 1 : 0) +
+      (triggerArrivalPush ? 1 : 0);
+
+    onSyncApproachTracking({
+      ride: activeRide,
+      driverLocation: { lat: geo.lat, lng: geo.lng },
+      accuracyMeters: geo.accuracy ?? 50,
+      speedMps: gate.computedSpeedMps ?? geo.speed ?? null,
+      heading: geo.heading ?? null,
+      nextStatus: nextTransition,
+      triggerProximityPush,
+      triggerArrivalPush,
+      distanceToPickupMeters,
+      distanceToDestMeters,
+      etaMinutes: routeState.etaAvailable ? routeState.route?.durationMinutes ?? null : null,
+      etaDistanceKm: routeState.etaAvailable ? routeState.route?.distanceKm ?? null : null,
+      etaUnavailable: !routeState.etaAvailable,
+      etaUpdatedAt: routeState.fetchedAtMs
+        ? new Date(routeState.fetchedAtMs).toISOString()
+        : undefined,
+      updatesCount: prevState.updatesCount,
+      skippedStaticCount: prevState.skippedStaticCount,
+      skippedLowAccuracyCount: prevState.skippedLowAccuracyCount,
+      gpsFailuresCount: geo.failureCount,
+      intervalSumMs: prevState.intervalSumMs,
+      intervalCount: prevState.intervalCount,
+      consecutiveArrivalReadings: prevState.consecutiveArrivalReadings,
+      trackingMetrics: {
+        updatesCount: prevState.updatesCount,
+        skippedCount: prevState.skippedStaticCount + prevState.skippedLowAccuracyCount,
+        skippedStaticCount: prevState.skippedStaticCount,
+        skippedLowAccuracyCount: prevState.skippedLowAccuracyCount,
+        gpsFailuresCount: geo.failureCount,
+        notificationsSentCount,
+        avgIntervalSeconds,
+        estimatedWrites: prevState.updatesCount + notificationsSentCount + 1,
+        estimatedReads: prevState.updatesCount + 2,
+      },
+    }).catch(() => {});
+  }, [
+    activeRide,
+    geo.lat,
+    geo.lng,
+    geo.accuracy,
+    geo.speed,
+    geo.heading,
+    geo.timestampMs,
+    geo.failureCount,
+    geo.source,
+    settings,
+    driverApproachRoute,
+    driverApproachEtaAvailable,
+    driverApproachEtaFetchedAtMs,
+    driverInProgressRoute,
+    driverInProgressEtaAvailable,
+    driverInProgressEtaFetchedAtMs,
+    onSyncApproachTracking,
+  ]);
 
   const eligibleOpenRides = useMemo(() => {
     if (!driver.online || activeRide) return [];
@@ -246,20 +672,14 @@ export function DriverWorkspace({
     displayedRide?.destination || null
   );
 
-  const driverPoint = useMemo(() => ({ lat: geo.lat, lng: geo.lng }), [geo.lat, geo.lng]);
-  const shouldFetchDriverApproach = Boolean(
-    activeRide &&
-      isPickupApproachPhase(activeRide.status) &&
-      isWithinSameCity(driverPoint, activeRide.origin)
-  );
-  const { route: driverApproachRoute } = useRoadRoute(
-    shouldFetchDriverApproach ? driverPoint : null,
-    shouldFetchDriverApproach ? activeRide?.origin : null
-  );
-
   const completedRides = useMemo(
     () => driverRides.filter((r) => r.status === 'completed'),
     [driverRides]
+  );
+
+  const pendingPassengerRatingRide = useMemo(
+    () => completedRides.find((r) => !r.driverRated && r.passengerId) || null,
+    [completedRides]
   );
 
   const totalEarnings = useMemo(
@@ -276,10 +696,51 @@ export function DriverWorkspace({
     [notifications]
   );
 
+  const gpsNotice = useMemo(() => getMedianBackgroundGpsStatusNotice(), []);
+
+  const liveDistanceToPickupMeters = useMemo(() => {
+    if (!activeRide || !isPickupApproachPhase(activeRide.status) || geo.source !== 'gps') {
+      return null;
+    }
+    return calculateDirectDistanceMeters(driverPoint, activeRide.origin);
+  }, [activeRide, geo.source, driverPoint]);
+
+  const handleModeSwitch = async (targetType: VehicleCategory) => {
+    setActionMsg(null);
+    if (targetType === driverVehicleType && isVehicleComplete(activeVehicle)) {
+      return;
+    }
+    const check = canSwitchVehicleMode({
+      targetType,
+      carVehicle,
+      motoVehicle,
+      hasActiveRide: Boolean(activeRide),
+    });
+    if (!check.allowed) {
+      setActionMsg(check.reason || 'Não foi possível alternar modalidade.');
+      return;
+    }
+    setSwitchingVehicle(true);
+    try {
+      const res = await onSwitchVehicleMode(targetType, Boolean(activeRide));
+      if (!res.ok && res.error) {
+        setActionMsg(res.error);
+      } else {
+        setActionMsg(
+          `Modalidade ativa alterada para ${VEHICLE_CATEGORY_LABELS[targetType]}.`
+        );
+      }
+    } finally {
+      setSwitchingVehicle(false);
+    }
+  };
+
   const handleAccept = async (rideId: string) => {
     setActionMsg(null);
-    if (!vehicle) {
-      setActionMsg('Cadastre seu veículo na aba Veículo antes de aceitar corridas.');
+    if (!isVehicleComplete(activeVehicle)) {
+      setActionMsg(
+        `Cadastre os dados completos do seu veículo (${VEHICLE_CATEGORY_LABELS[driverVehicleType]}) na aba Veículo antes de aceitar corridas.`
+      );
       setTab('vehicle');
       return;
     }
@@ -315,13 +776,26 @@ export function DriverWorkspace({
     }
   };
 
-  const handleAdvance = async () => {
+  const handleStartOrFinishRide = async () => {
     if (!activeRide) return;
-    const next = getNextDriverStatus(activeRide.status);
-    if (!next) return;
+    const nextStatus: RideStatus | null =
+      activeRide.status === 'in_progress'
+        ? 'completed'
+        : activeRide.status === 'accepted' ||
+            activeRide.status === 'driver_en_route' ||
+            activeRide.status === 'driver_arriving' ||
+            activeRide.status === 'driver_nearby' ||
+            activeRide.status === 'driver_arrived'
+          ? 'in_progress'
+          : null;
+    if (!nextStatus) return;
+
     setBusyRideId(activeRide.id);
     try {
-      await onAdvanceRideStatus(activeRide, next.nextStatus, { lat: geo.lat, lng: geo.lng });
+      await onAdvanceRideStatus(activeRide, nextStatus, { lat: geo.lat, lng: geo.lng });
+      if (nextStatus === 'completed' && activeRide.passengerId) {
+        setRatingRide({ ...activeRide, status: 'completed' });
+      }
     } finally {
       setBusyRideId(null);
     }
@@ -333,24 +807,52 @@ export function DriverWorkspace({
     setCancelModalOpen(false);
   };
 
-  const handleVehicleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setVehicleFeedback(null);
-    if (!isValidBrazilianPlate(plate)) {
-      setVehicleFeedback('Placa inválida. Use o formato Mercosul (ABC1D23) ou antigo (ABC-1234).');
+  const handleSaveCategoryVehicle = async (
+    category: VehicleCategory,
+    draft: VehicleDraft,
+    setBusy: (v: boolean) => void,
+    setFeedback: (v: { ok: boolean; text: string } | null) => void
+  ) => {
+    setFeedback(null);
+    if (!draft.brand.trim() || !draft.model.trim() || !draft.color.trim()) {
+      setFeedback({ ok: false, text: 'Preencha marca, modelo e cor do veículo.' });
       return;
     }
-    await onSaveVehicle({
-      vehicleType,
-      brand: brand.trim(),
-      model: model.trim(),
-      color: color.trim(),
-      plate: normalizePlate(plate),
-      year: Number(year),
-    });
-    setVehicleFeedback(
-      `Veículo (${VEHICLE_CATEGORY_LABELS[vehicleType]}) salvo com sucesso.`
-    );
+    if (!isValidBrazilianPlate(draft.plate)) {
+      setFeedback({
+        ok: false,
+        text: 'Placa inválida. Use o formato Mercosul (ABC1D23) ou antigo (ABC-1234).',
+      });
+      return;
+    }
+    const yearNum = Number(draft.year);
+    if (!Number.isFinite(yearNum) || yearNum < 1995 || yearNum > 2030) {
+      setFeedback({ ok: false, text: 'Informe um ano válido entre 1995 e 2030.' });
+      return;
+    }
+
+    setBusy(true);
+    try {
+      await onSaveVehicle({
+        vehicleType: category,
+        brand: draft.brand.trim(),
+        model: draft.model.trim(),
+        color: draft.color.trim(),
+        plate: normalizePlate(draft.plate),
+        year: yearNum,
+      });
+      setFeedback({
+        ok: true,
+        text: `Cadastro independente de ${VEHICLE_CATEGORY_LABELS[category]} salvo com sucesso.`,
+      });
+    } catch (err) {
+      setFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Erro ao salvar veículo.',
+      });
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleProfileSubmit = async (e: React.FormEvent) => {
@@ -358,7 +860,9 @@ export function DriverWorkspace({
     setProfileSavedMsg(null);
     const cleanedPix = sanitizePixKey(editPixKey);
     if (!isValidPixKey(cleanedPix)) {
-      setProfileSavedMsg('Chave Pix inválida. Informe pelo menos 5 caracteres (CPF, telefone, e-mail ou aleatória).');
+      setProfileSavedMsg(
+        'Chave Pix inválida. Informe pelo menos 5 caracteres (CPF, telefone, e-mail ou aleatória).'
+      );
       return;
     }
     await onUpdateProfile({ name: editName, phone: editPhone });
@@ -369,7 +873,24 @@ export function DriverWorkspace({
     setProfileSavedMsg('Perfil e chave Pix do motorista atualizados.');
   };
 
-  const nextAction = activeRide ? getNextDriverStatus(activeRide.status) : null;
+  const handleConfirmPassengerRating = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!ratingRide) return;
+    setSubmittingRating(true);
+    try {
+      await onSubmitPassengerRating({
+        rideId: ratingRide.id,
+        passengerId: ratingRide.passengerId,
+        score: ratingScore,
+        comment: ratingComment,
+      });
+      setRatingRide(null);
+      setRatingScore(5);
+      setRatingComment('');
+    } finally {
+      setSubmittingRating(false);
+    }
+  };
 
   return (
     <div className="pb-24 lg:pb-10">
@@ -377,8 +898,12 @@ export function DriverWorkspace({
       <div className="hidden lg:flex items-center gap-2 mb-6 border-b pm-divider pb-3">
         {[
           { id: 'operation' as const, label: 'Operação ao Vivo', icon: Navigation },
-          { id: 'earnings' as const, label: `Ganhos e Histórico (${driverRides.length})`, icon: DollarSign },
-          { id: 'vehicle' as const, label: 'Veículo', icon: Car },
+          {
+            id: 'earnings' as const,
+            label: `Ganhos e Histórico (${driverRides.length})`,
+            icon: DollarSign,
+          },
+          { id: 'vehicle' as const, label: 'Veículos (Carro e Moto)', icon: Car },
           {
             id: 'notifications' as const,
             label: `Notificações${unreadCount > 0 ? ` (${unreadCount})` : ''}`,
@@ -441,7 +966,7 @@ export function DriverWorkspace({
               center={{ lat: geo.lat, lng: geo.lng }}
               origin={activeRide?.origin || eligibleOpenRides[0]?.origin || null}
               destination={activeRide?.destination || eligibleOpenRides[0]?.destination || null}
-              driverLocation={driver.online ? driverPoint : null}
+              driverLocation={driver.online || Boolean(activeRide) ? driverPoint : null}
               assignedDriverId={user.uid}
               assignedVehicleType={driverVehicleType}
               onlineDrivers={onlineDrivers}
@@ -452,11 +977,67 @@ export function DriverWorkspace({
               onRequestGps={geo.requestLocation}
               gpsSource={geo.source}
             />
+
+            {(driver.online || activeRide) && (
+              <div className="p-3.5 rounded-2xl pm-card border text-xs pm-text-muted flex items-start gap-2.5">
+                <Radar className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0 mt-0.5" />
+                <div className="space-y-0.5">
+                  <p className="font-semibold text-[var(--pm-text)]">
+                    GPS {geo.source === 'gps' ? `ativo (precisão ~${geo.accuracy ?? 0} m)` : 'em standby'}
+                  </p>
+                  <p>{gpsNotice.message}</p>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Right Operation Column */}
           <div className="lg:col-span-5 space-y-5">
-            {/* Online/Offline Control */}
+            {reportFeedback && (
+              <div
+                role="status"
+                className="p-3.5 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-700 dark:text-emerald-300 flex items-center justify-between gap-2"
+              >
+                <span>{reportFeedback}</span>
+                <button
+                  type="button"
+                  onClick={() => setReportFeedback(null)}
+                  className="font-bold underline"
+                >
+                  Fechar
+                </button>
+              </div>
+            )}
+
+            {/* Pending Passenger Rating Callout */}
+            {!activeRide && pendingPassengerRatingRide && (
+              <section
+                data-testid="driver-pending-passenger-rating"
+                className="pm-card border border-[#2563EB]/35 bg-[#2563EB]/5 rounded-2xl p-4 flex items-center justify-between gap-3"
+              >
+                <div className="min-w-0">
+                  <p className="text-xs font-bold text-[#2563EB] dark:text-blue-400">
+                    Corrida finalizada · Avalie o passageiro
+                  </p>
+                  <p className="text-sm font-semibold truncate">
+                    {pendingPassengerRatingRide.passengerName}
+                  </p>
+                  <p className="text-xs pm-text-muted truncate">
+                    {pendingPassengerRatingRide.destination.address}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  data-testid="driver-open-rate-passenger-btn"
+                  onClick={() => setRatingRide(pendingPassengerRatingRide)}
+                  className="min-h-[40px] px-4 rounded-xl bg-[#2563EB] text-white text-xs font-bold hover:bg-[#1D4ED8] whitespace-nowrap"
+                >
+                  Avaliar passageiro
+                </button>
+              </section>
+            )}
+
+            {/* Online/Offline & Mode Switcher Control */}
             <section className="pm-card border rounded-2xl p-5 space-y-4">
               <div className="flex items-center justify-between gap-3">
                 <div>
@@ -465,9 +1046,9 @@ export function DriverWorkspace({
                   </h2>
                   <p className="text-xs pm-text-muted mt-0.5">
                     {VEHICLE_CATEGORY_LABELS[driverVehicleType]} ·{' '}
-                    {vehicle
-                      ? `${vehicle.brand} ${vehicle.model} · ${vehicle.plate}`
-                      : 'Nenhum veículo cadastrado'}
+                    {activeVehicle
+                      ? `${activeVehicle.brand} ${activeVehicle.model} · ${activeVehicle.plate}`
+                      : 'Nenhum veículo cadastrado nesta modalidade'}
                   </p>
                 </div>
                 <button
@@ -490,6 +1071,48 @@ export function DriverWorkspace({
                   <Power className="w-4 h-4" />
                   {driver.online ? 'Ficar offline' : 'Ficar online'}
                 </button>
+              </div>
+
+              {/* Switch Active Work Category (Car vs Moto) */}
+              <div className="pt-3 border-t pm-divider space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs font-bold pm-text-muted">Modalidade de atendimento</p>
+                  {activeRide && (
+                    <span className="text-[11px] font-semibold text-amber-600 dark:text-amber-400">
+                      Bloqueado durante corrida
+                    </span>
+                  )}
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    data-testid="switch-work-car"
+                    disabled={switchingVehicle || Boolean(activeRide)}
+                    onClick={() => handleModeSwitch('car')}
+                    className={`min-h-[42px] px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition-colors disabled:opacity-55 ${
+                      driverVehicleType === 'car'
+                        ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                        : 'pm-subcard pm-text-muted hover:opacity-90'
+                    }`}
+                  >
+                    <Car className="w-4 h-4" />
+                    Trabalhar com carro
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="switch-work-moto"
+                    disabled={switchingVehicle || Boolean(activeRide)}
+                    onClick={() => handleModeSwitch('moto')}
+                    className={`min-h-[42px] px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition-colors disabled:opacity-55 ${
+                      driverVehicleType === 'moto'
+                        ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                        : 'pm-subcard pm-text-muted hover:opacity-90'
+                    }`}
+                  >
+                    <Bike className="w-4 h-4" />
+                    Trabalhar com moto
+                  </button>
+                </div>
               </div>
 
               {actionMsg && (
@@ -525,14 +1148,53 @@ export function DriverWorkspace({
                   </span>
                 </div>
 
+                {/* Automated GPS Approach & Adaptive Economy Telemetry Banner */}
+                {(isPickupApproachPhase(activeRide.status) ||
+                  activeRide.status === 'in_progress') && (
+                  <div
+                    data-testid="driver-auto-approach-info"
+                    className="p-3.5 rounded-xl bg-[#2563EB]/10 border border-[#2563EB]/30 text-xs space-y-1.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="font-bold text-[#2563EB] dark:text-blue-300 flex items-center gap-1.5">
+                        <Radar className="w-4 h-4 shrink-0" />
+                        {activeRide.status === 'in_progress'
+                          ? 'Rastreamento adaptativo em corrida'
+                          : 'Aproximação e chegada automáticas por GPS'}
+                      </p>
+                      <span className="text-[11px] font-mono px-2 py-0.5 rounded-md pm-card border">
+                        {telemetrySnapshot.intervalLabel}
+                      </span>
+                    </div>
+                    <p className="pm-text-muted">
+                      {activeRide.status === 'in_progress'
+                        ? `Economia ativa: ${telemetrySnapshot.updatesCount} envio(s) reais · ${telemetrySnapshot.skippedCount} leitura(s) redundante(s) filtrada(s).`
+                        : liveDistanceToPickupMeters !== null
+                          ? `Distância atual até o embarque: ~${liveDistanceToPickupMeters} m (precisão ${geo.accuracy ?? 0} m · leituras na chegada: ${telemetrySnapshot.consecutiveArrivalReadings}/${settings.arrivalConsecutiveReadings ?? DEFAULT_ARRIVAL_CONSECUTIVE_READINGS}). Filtradas: ${telemetrySnapshot.skippedCount}.`
+                          : 'Ative o GPS de alta precisão para atualizar automaticamente a aproximação e a chegada ao passageiro.'}
+                    </p>
+                  </div>
+                )}
+
                 <div className="p-4 rounded-xl pm-subcard border space-y-2 text-sm">
-                  <p className="text-xs font-semibold pm-text-muted">
-                    Passageiro: <span className="text-[var(--pm-text)]">{activeRide.passengerName}</span> ·{' '}
-                    {(activeRide.passengerCount ?? 1) === 1
-                      ? '1 pessoa'
-                      : `${activeRide.passengerCount} pessoas`}{' '}
-                    · {activeRide.paymentMethod === 'pix' ? 'Pix' : 'Dinheiro'}
-                  </p>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-semibold pm-text-muted">
+                      Passageiro:{' '}
+                      <span className="text-[var(--pm-text)]">{activeRide.passengerName}</span> ·{' '}
+                      {(activeRide.passengerCount ?? 1) === 1
+                        ? '1 pessoa'
+                        : `${activeRide.passengerCount} pessoas`}{' '}
+                      · {activeRide.paymentMethod === 'pix' ? 'Pix' : 'Dinheiro'}
+                    </p>
+                    {typeof activeRide.passengerRatingAverage === 'number' &&
+                      (activeRide.passengerRatingCount ?? 0) > 0 && (
+                        <span className="inline-flex items-center gap-1 text-xs font-mono font-bold px-2 py-0.5 rounded-lg pm-card border">
+                          <Star className="w-3.5 h-3.5 fill-amber-400 text-amber-400" />
+                          {activeRide.passengerRatingAverage.toFixed(1)} (
+                          {activeRide.passengerRatingCount})
+                        </span>
+                      )}
+                  </div>
                   <div className="flex items-start gap-2">
                     <MapPin className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
                     <span className="text-xs">{activeRide.origin.address}</span>
@@ -585,35 +1247,49 @@ export function DriverWorkspace({
                   </a>
                 </div>
 
-                {/* Primary State Machine Progression Button */}
-                {nextAction && (
-                  <button
-                    type="button"
-                    disabled={busyRideId === activeRide.id}
-                    onClick={handleAdvance}
-                    className="w-full min-h-[52px] rounded-xl bg-[#2563EB] text-white text-sm font-bold hover:bg-[#1D4ED8] disabled:opacity-60 transition-colors"
-                  >
-                    {busyRideId === activeRide.id ? 'Atualizando...' : nextAction.actionLabel}
-                  </button>
-                )}
-
+                {/* Primary Start / Complete Trip Button */}
                 <button
                   type="button"
-                  onClick={() => setCancelModalOpen(true)}
-                  className="w-full min-h-[44px] rounded-xl border border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-300 text-xs font-semibold hover:bg-red-500/15 transition-colors flex items-center justify-center gap-1.5"
+                  data-testid="driver-primary-ride-action"
+                  disabled={busyRideId === activeRide.id}
+                  onClick={handleStartOrFinishRide}
+                  className="w-full min-h-[52px] rounded-xl bg-[#2563EB] text-white text-sm font-bold hover:bg-[#1D4ED8] disabled:opacity-60 transition-colors"
                 >
-                  <XCircle className="w-4 h-4" />
-                  Cancelar com justificativa
+                  {busyRideId === activeRide.id
+                    ? 'Atualizando...'
+                    : activeRide.status === 'in_progress'
+                      ? 'Finalizar corrida'
+                      : activeRide.status === 'driver_arrived'
+                        ? 'Iniciar corrida'
+                        : 'Confirmar embarque e iniciar corrida'}
                 </button>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setCancelModalOpen(true)}
+                    className="min-h-[44px] rounded-xl border border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-300 text-xs font-semibold hover:bg-red-500/15 transition-colors flex items-center justify-center gap-1.5"
+                  >
+                    <XCircle className="w-4 h-4" />
+                    Cancelar
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="driver-report-passenger-btn"
+                    onClick={() => setReportRide(activeRide)}
+                    className="min-h-[44px] rounded-xl border pm-subcard text-xs font-semibold hover:opacity-90 transition-colors flex items-center justify-center gap-1.5"
+                  >
+                    <AlertTriangle className="w-4 h-4 text-amber-500" />
+                    Denunciar passageiro
+                  </button>
+                </div>
               </section>
             ) : (
               /* Incoming Ride Requests List */
               <section className="pm-card border rounded-2xl p-5 sm:p-6 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <h3 className="font-display text-base font-bold">
-                      Solicitações disponíveis
-                    </h3>
+                    <h3 className="font-display text-base font-bold">Solicitações disponíveis</h3>
                     <p className="text-[11px] pm-text-muted">
                       Categoria ativa: {VEHICLE_CATEGORY_LABELS[driverVehicleType]} ·{' '}
                       <span className="font-mono tabular-nums">
@@ -714,19 +1390,22 @@ export function DriverWorkspace({
                         ? Math.max(0, Math.ceil((ride.expiresAt - nowMs) / 1000))
                         : null;
                       return (
-                        <div
-                          key={ride.id}
-                          className="p-4 rounded-xl border pm-subcard space-y-3"
-                        >
+                        <div key={ride.id} className="p-4 rounded-xl border pm-subcard space-y-3">
                           <div className="flex items-start justify-between gap-2">
                             <div>
-                              <div className="flex items-center gap-2">
-                                <p className="text-sm font-bold">
-                                  {ride.passengerName}
-                                </p>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <p className="text-sm font-bold">{ride.passengerName}</p>
                                 <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-[#2563EB]/15 text-[#2563EB] dark:text-blue-300">
                                   {ride.vehicleType === 'moto' ? 'Mototáxi' : 'Carro'}
                                 </span>
+                                {typeof ride.passengerRatingAverage === 'number' &&
+                                  (ride.passengerRatingCount ?? 0) > 0 && (
+                                    <span className="inline-flex items-center gap-1 text-[11px] font-mono font-bold px-1.5 py-0.5 rounded-md pm-card border">
+                                      <Star className="w-3 h-3 fill-amber-400 text-amber-400" />
+                                      {ride.passengerRatingAverage.toFixed(1)} (
+                                      {ride.passengerRatingCount})
+                                    </span>
+                                  )}
                               </div>
                               <p className="text-xs pm-text-muted tabular-nums">
                                 ~{ride.distanceKm.toFixed(1)} km ·{' '}
@@ -743,7 +1422,7 @@ export function DriverWorkspace({
                               {remainingSec !== null && (
                                 <p className="font-mono text-[11px] text-amber-600 dark:text-amber-400 tabular-nums flex items-center justify-end gap-1">
                                   <Clock className="w-3 h-3" />
-                                  {remainingSec}s
+                                  {formatCountdownMMSS(remainingSec)}
                                 </p>
                               )}
                             </div>
@@ -751,10 +1430,12 @@ export function DriverWorkspace({
 
                           <div className="space-y-1.5 text-xs pm-text-muted">
                             <p>
-                              <strong className="text-[var(--pm-text)]">Origem:</strong> {ride.origin.address}
+                              <strong className="text-[var(--pm-text)]">Origem:</strong>{' '}
+                              {ride.origin.address}
                             </p>
                             <p>
-                              <strong className="text-[var(--pm-text)]">Destino:</strong> {ride.destination.address}
+                              <strong className="text-[var(--pm-text)]">Destino:</strong>{' '}
+                              {ride.destination.address}
                             </p>
                           </div>
 
@@ -812,9 +1493,7 @@ export function DriverWorkspace({
 
           <section className="pm-card border rounded-2xl p-5 sm:p-6 space-y-4">
             <div>
-              <h2 className="font-display text-lg font-bold">
-                Histórico de corridas do motorista
-              </h2>
+              <h2 className="font-display text-lg font-bold">Histórico de corridas do motorista</h2>
               <p className="text-xs pm-text-muted mt-0.5">
                 Histórico das últimas 24h · Corridas finalizadas ou canceladas são apagadas automaticamente após 24 horas para economizar dados.
               </p>
@@ -828,41 +1507,72 @@ export function DriverWorkspace({
                 {driverRides.map((ride) => {
                   const ttlLabel = formatRemainingHistoryTtlBR(ride);
                   return (
-                  <div
-                    key={ride.id}
-                    className="py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
-                  >
-                    <div className="space-y-1">
-                      <div className="flex flex-wrap items-center gap-2 text-xs pm-text-muted">
-                        <strong className="text-[var(--pm-text)]">
-                          {RIDE_STATUS_LABELS[ride.status]}
-                        </strong>
-                        <span aria-hidden="true">·</span>
-                        <span>{formatDateTimeBR(ride.createdAt)}</span>
-                        <span aria-hidden="true">·</span>
-                        <span>{ride.paymentMethod === 'pix' ? 'Pix' : 'Dinheiro'}</span>
-                        {ttlLabel && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span
-                              data-testid="driver-ride-history-ttl"
-                              className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-600 dark:text-amber-400"
-                            >
-                              <Clock className="w-3 h-3" />
-                              {ttlLabel}
-                            </span>
-                          </>
+                    <div
+                      key={ride.id}
+                      className="py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2 text-xs pm-text-muted">
+                          <strong className="text-[var(--pm-text)]">
+                            {RIDE_STATUS_LABELS[ride.status]}
+                          </strong>
+                          <span aria-hidden="true">·</span>
+                          <span>{formatDateTimeBR(ride.createdAt)}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{ride.paymentMethod === 'pix' ? 'Pix' : 'Dinheiro'}</span>
+                          {ttlLabel && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span
+                                data-testid="driver-ride-history-ttl"
+                                className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-600 dark:text-amber-400"
+                              >
+                                <Clock className="w-3 h-3" />
+                                {ttlLabel}
+                              </span>
+                            </>
+                          )}
+                        </div>
+                        <p className="text-sm font-semibold">
+                          {ride.origin.address} → {ride.destination.address}
+                        </p>
+                        <p className="text-xs pm-text-muted">
+                          Passageiro: {ride.passengerName}
+                          {ride.vehicleInfo
+                            ? ` · ${ride.vehicleInfo.brand} ${ride.vehicleInfo.model} (${ride.vehicleInfo.plate})`
+                            : ''}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <span className="font-mono text-base font-bold tabular-nums mr-2">
+                          {formatBRL(ride.finalPrice ?? ride.estimatedPrice)}
+                        </span>
+                        {ride.status === 'completed' && !ride.driverRated && ride.passengerId && (
+                          <button
+                            type="button"
+                            onClick={() => setRatingRide(ride)}
+                            className="min-h-[38px] px-3 rounded-xl bg-[#2563EB] text-white text-xs font-semibold hover:bg-[#1D4ED8]"
+                          >
+                            Avaliar passageiro
+                          </button>
+                        )}
+                        {ride.driverRated && (
+                          <span className="text-xs font-medium text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
+                            <CheckCircle2 className="w-3.5 h-3.5" /> Passageiro avaliado
+                          </span>
+                        )}
+                        {ride.passengerId && (
+                          <button
+                            type="button"
+                            onClick={() => setReportRide(ride)}
+                            className="min-h-[38px] px-3 rounded-xl border pm-subcard text-xs font-semibold flex items-center gap-1 hover:opacity-90"
+                          >
+                            <AlertTriangle className="w-3.5 h-3.5 text-amber-500" />
+                            Denunciar
+                          </button>
                         )}
                       </div>
-                      <p className="text-sm font-semibold">
-                        {ride.origin.address} → {ride.destination.address}
-                      </p>
-                      <p className="text-xs pm-text-muted">Passageiro: {ride.passengerName}</p>
                     </div>
-                    <span className="font-mono text-base font-bold tabular-nums">
-                      {formatBRL(ride.finalPrice ?? ride.estimatedPrice)}
-                    </span>
-                  </div>
                   );
                 })}
               </div>
@@ -871,150 +1581,320 @@ export function DriverWorkspace({
         </div>
       )}
 
-      {/* TAB: VEHICLE */}
+      {/* TAB: INDEPENDENT VEHICLES (CAR & MOTO) */}
       {tab === 'vehicle' && (
-        <form
-          onSubmit={handleVehicleSubmit}
-          className="max-w-xl pm-card border rounded-2xl p-5 sm:p-6 space-y-4"
-        >
-          <div>
-            <h2 className="font-display text-lg font-bold">Cadastro do veículo</h2>
-            <p className="text-xs pm-text-muted mt-0.5">
-              Estes dados são exibidos ao passageiro quando você aceita uma corrida.
-            </p>
-          </div>
-
-          {vehicleFeedback && (
-            <p className="text-xs text-emerald-700 dark:text-emerald-300 bg-emerald-500/10 border border-emerald-500/30 rounded-xl p-3 flex items-center gap-2">
-              <CheckCircle2 className="w-4 h-4 shrink-0" />
-              {vehicleFeedback}
-            </p>
-          )}
-
-          <div className="space-y-2">
-            <p className="text-xs font-semibold pm-text-muted">Categoria de atendimento</p>
-            <div className="grid grid-cols-2 gap-2.5">
+        <div className="space-y-6">
+          <section className="pm-card border rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div>
+              <h2 className="font-display text-lg font-bold">
+                Veículos cadastrados de forma independente
+              </h2>
+              <p className="text-xs pm-text-muted mt-0.5">
+                Cadastre Carro e Moto separadamente sem sobrescrever um ao outro. Alterne com um toque qual modalidade deseja atender agora.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                data-testid="driver-vehicle-car"
-                onClick={() => setVehicleType('car')}
-                className={`min-h-[46px] px-3 rounded-xl border text-sm font-semibold flex items-center justify-center gap-2 transition-colors ${
-                  vehicleType === 'car'
-                    ? 'border-[#2563EB] bg-[#2563EB]/15 text-[#2563EB] dark:text-blue-300'
-                    : 'pm-subcard pm-text-muted hover:opacity-90'
+                disabled={switchingVehicle || Boolean(activeRide)}
+                onClick={() => handleModeSwitch('car')}
+                className={`min-h-[42px] px-4 rounded-xl border text-xs font-bold flex items-center gap-2 disabled:opacity-55 ${
+                  driverVehicleType === 'car'
+                    ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                    : 'pm-subcard pm-text-muted'
                 }`}
               >
                 <Car className="w-4 h-4" />
-                Carro
+                Trabalhar com carro
               </button>
               <button
                 type="button"
-                data-testid="driver-vehicle-moto"
-                onClick={() => setVehicleType('moto')}
-                className={`min-h-[46px] px-3 rounded-xl border text-sm font-semibold flex items-center justify-center gap-2 transition-colors ${
-                  vehicleType === 'moto'
-                    ? 'border-[#2563EB] bg-[#2563EB]/15 text-[#2563EB] dark:text-blue-300'
-                    : 'pm-subcard pm-text-muted hover:opacity-90'
+                disabled={switchingVehicle || Boolean(activeRide)}
+                onClick={() => handleModeSwitch('moto')}
+                className={`min-h-[42px] px-4 rounded-xl border text-xs font-bold flex items-center gap-2 disabled:opacity-55 ${
+                  driverVehicleType === 'moto'
+                    ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                    : 'pm-subcard pm-text-muted'
                 }`}
               >
                 <Bike className="w-4 h-4" />
-                Moto (Mototáxi)
+                Trabalhar com moto
               </button>
             </div>
+          </section>
+
+          {actionMsg && (
+            <div
+              role="alert"
+              className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-700 dark:text-amber-300"
+            >
+              {actionMsg}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            {/* Independent Car Card */}
+            <form
+              data-testid="driver-car-vehicle-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleSaveCategoryVehicle('car', carDraft, setSavingCar, setCarFeedback);
+              }}
+              className="pm-card border rounded-2xl p-5 sm:p-6 space-y-4"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-10 h-10 rounded-xl bg-[#2563EB]/15 text-[#2563EB] dark:text-blue-400 flex items-center justify-center">
+                    <Car className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="font-display text-base font-bold">Cadastro de Carro</h3>
+                    <p className="text-xs pm-text-muted">Corridas locais e intermunicipais até 4 pessoas</p>
+                  </div>
+                </div>
+                {driverVehicleType === 'car' && (
+                  <span className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-300">
+                    Modalidade ativa
+                  </span>
+                )}
+              </div>
+
+              {carFeedback && (
+                <p
+                  className={`text-xs rounded-xl p-3 border flex items-center gap-2 ${
+                    carFeedback.ok
+                      ? 'text-emerald-700 dark:text-emerald-300 bg-emerald-500/10 border-emerald-500/30'
+                      : 'text-red-600 dark:text-red-300 bg-red-500/10 border-red-500/30'
+                  }`}
+                >
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  {carFeedback.text}
+                </p>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label htmlFor="car-brand" className="block text-xs font-semibold pm-text-muted mb-1">
+                    Marca do carro
+                  </label>
+                  <input
+                    id="car-brand"
+                    type="text"
+                    required
+                    value={carDraft.brand}
+                    onChange={(e) => setCarDraft((p) => ({ ...p, brand: e.target.value }))}
+                    placeholder="Ex: Chevrolet"
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="car-model" className="block text-xs font-semibold pm-text-muted mb-1">
+                    Modelo do carro
+                  </label>
+                  <input
+                    id="car-model"
+                    type="text"
+                    required
+                    value={carDraft.model}
+                    onChange={(e) => setCarDraft((p) => ({ ...p, model: e.target.value }))}
+                    placeholder="Ex: Onix Plus"
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="car-color" className="block text-xs font-semibold pm-text-muted mb-1">
+                    Cor
+                  </label>
+                  <input
+                    id="car-color"
+                    type="text"
+                    required
+                    value={carDraft.color}
+                    onChange={(e) => setCarDraft((p) => ({ ...p, color: e.target.value }))}
+                    placeholder="Ex: Preto"
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="car-plate" className="block text-xs font-semibold pm-text-muted mb-1">
+                    Placa
+                  </label>
+                  <input
+                    id="car-plate"
+                    type="text"
+                    required
+                    value={carDraft.plate}
+                    onChange={(e) =>
+                      setCarDraft((p) => ({ ...p, plate: normalizePlate(e.target.value) }))
+                    }
+                    placeholder="PIR2B45"
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm font-mono uppercase"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="car-year" className="block text-xs font-semibold pm-text-muted mb-1">
+                    Ano
+                  </label>
+                  <input
+                    id="car-year"
+                    type="number"
+                    required
+                    min={1995}
+                    max={2030}
+                    value={carDraft.year}
+                    onChange={(e) => setCarDraft((p) => ({ ...p, year: e.target.value }))}
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm font-mono"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={savingCar}
+                className="w-full min-h-[46px] rounded-xl bg-[#2563EB] text-white text-sm font-semibold hover:bg-[#1D4ED8] disabled:opacity-60 transition-colors"
+              >
+                {savingCar ? 'Salvando carro...' : 'Salvar cadastro do carro'}
+              </button>
+            </form>
+
+            {/* Independent Moto Card */}
+            <form
+              data-testid="driver-moto-vehicle-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleSaveCategoryVehicle('moto', motoDraft, setSavingMoto, setMotoFeedback);
+              }}
+              className="pm-card border rounded-2xl p-5 sm:p-6 space-y-4"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-10 h-10 rounded-xl bg-amber-500/15 text-amber-500 flex items-center justify-center">
+                    <Bike className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="font-display text-base font-bold">Cadastro de Moto (Mototáxi)</h3>
+                    <p className="text-xs pm-text-muted">Corridas rápidas locais (1 passageiro)</p>
+                  </div>
+                </div>
+                {driverVehicleType === 'moto' && (
+                  <span className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-300">
+                    Modalidade ativa
+                  </span>
+                )}
+              </div>
+
+              {motoFeedback && (
+                <p
+                  className={`text-xs rounded-xl p-3 border flex items-center gap-2 ${
+                    motoFeedback.ok
+                      ? 'text-emerald-700 dark:text-emerald-300 bg-emerald-500/10 border-emerald-500/30'
+                      : 'text-red-600 dark:text-red-300 bg-red-500/10 border-red-500/30'
+                  }`}
+                >
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  {motoFeedback.text}
+                </p>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label htmlFor="moto-brand" className="block text-xs font-semibold pm-text-muted mb-1">
+                    Marca da moto
+                  </label>
+                  <input
+                    id="moto-brand"
+                    type="text"
+                    required
+                    value={motoDraft.brand}
+                    onChange={(e) => setMotoDraft((p) => ({ ...p, brand: e.target.value }))}
+                    placeholder="Ex: Honda"
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="moto-model" className="block text-xs font-semibold pm-text-muted mb-1">
+                    Modelo da moto
+                  </label>
+                  <input
+                    id="moto-model"
+                    type="text"
+                    required
+                    value={motoDraft.model}
+                    onChange={(e) => setMotoDraft((p) => ({ ...p, model: e.target.value }))}
+                    placeholder="Ex: Biz 125 / CG 160"
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="moto-color" className="block text-xs font-semibold pm-text-muted mb-1">
+                    Cor
+                  </label>
+                  <input
+                    id="moto-color"
+                    type="text"
+                    required
+                    value={motoDraft.color}
+                    onChange={(e) => setMotoDraft((p) => ({ ...p, color: e.target.value }))}
+                    placeholder="Ex: Branca"
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="moto-plate" className="block text-xs font-semibold pm-text-muted mb-1">
+                    Placa
+                  </label>
+                  <input
+                    id="moto-plate"
+                    type="text"
+                    required
+                    value={motoDraft.plate}
+                    onChange={(e) =>
+                      setMotoDraft((p) => ({ ...p, plate: normalizePlate(e.target.value) }))
+                    }
+                    placeholder="PIM7D21"
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm font-mono uppercase"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="moto-year" className="block text-xs font-semibold pm-text-muted mb-1">
+                    Ano
+                  </label>
+                  <input
+                    id="moto-year"
+                    type="number"
+                    required
+                    min={1995}
+                    max={2030}
+                    value={motoDraft.year}
+                    onChange={(e) => setMotoDraft((p) => ({ ...p, year: e.target.value }))}
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm font-mono"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={savingMoto}
+                className="w-full min-h-[46px] rounded-xl bg-[#2563EB] text-white text-sm font-semibold hover:bg-[#1D4ED8] disabled:opacity-60 transition-colors"
+              >
+                {savingMoto ? 'Salvando moto...' : 'Salvar cadastro da moto'}
+              </button>
+            </form>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-            <div>
-              <label htmlFor="v-brand" className="block text-xs font-semibold pm-text-muted mb-1">
-                Marca
-              </label>
-              <input
-                id="v-brand"
-                type="text"
-                required
-                value={brand}
-                onChange={(e) => setBrand(e.target.value)}
-                className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm"
-              />
-            </div>
-            <div>
-              <label htmlFor="v-model" className="block text-xs font-semibold pm-text-muted mb-1">
-                Modelo
-              </label>
-              <input
-                id="v-model"
-                type="text"
-                required
-                value={model}
-                onChange={(e) => setModel(e.target.value)}
-                className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm"
-              />
-            </div>
-            <div>
-              <label htmlFor="v-color" className="block text-xs font-semibold pm-text-muted mb-1">
-                Cor
-              </label>
-              <input
-                id="v-color"
-                type="text"
-                required
-                value={color}
-                onChange={(e) => setColor(e.target.value)}
-                className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm"
-              />
-            </div>
-            <div>
-              <label htmlFor="v-plate" className="block text-xs font-semibold pm-text-muted mb-1">
-                Placa
-              </label>
-              <input
-                id="v-plate"
-                type="text"
-                required
-                value={plate}
-                onChange={(e) => setPlate(normalizePlate(e.target.value))}
-                className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm font-mono uppercase"
-              />
-            </div>
-            <div>
-              <label htmlFor="v-year" className="block text-xs font-semibold pm-text-muted mb-1">
-                Ano
-              </label>
-              <input
-                id="v-year"
-                type="number"
-                required
-                min={1995}
-                max={2030}
-                value={year}
-                onChange={(e) => setYear(e.target.value)}
-                className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm font-mono"
-              />
-            </div>
-          </div>
-
-          <p className="text-xs pm-text-muted pm-subcard border rounded-xl p-3.5 leading-relaxed">
+          <p className="text-xs pm-text-muted pm-subcard border rounded-2xl p-4 leading-relaxed">
             {BETA_COMPLIANCE_NOTICE}
           </p>
-
-          <button
-            type="submit"
-            className="w-full min-h-[46px] rounded-xl bg-[#2563EB] text-white text-sm font-semibold hover:bg-[#1D4ED8] transition-colors"
-          >
-            Salvar dados do veículo
-          </button>
-        </form>
+        </div>
       )}
 
       {/* TAB: NOTIFICATIONS */}
       {tab === 'notifications' && (
         <section className="pm-card border rounded-2xl p-5 sm:p-6 space-y-5">
           <div>
-            <h2 className="font-display text-lg font-bold">
-              Notificações do motorista
-            </h2>
+            <h2 className="font-display text-lg font-bold">Notificações do motorista</h2>
             <p className="text-xs pm-text-muted mt-0.5">
-              Novas solicitações, cancelamentos e avisos. Notificações são apagadas automaticamente após 24 horas para economizar dados.
+              Novas solicitações, aprovação, cancelamentos e avisos. Notificações são apagadas automaticamente após 24 horas para economizar dados.
             </p>
           </div>
 
@@ -1032,44 +1912,44 @@ export function DriverWorkspace({
               {notifications.map((n) => {
                 const ttlLabel = formatRemainingNotificationTtlBR(n);
                 return (
-                <button
-                  key={n.id}
-                  type="button"
-                  onClick={() => {
-                    if (!n.read) onMarkNotificationRead(n.id);
-                    setTab('operation');
-                  }}
-                  className={`w-full text-left py-4 px-3 rounded-xl flex items-start justify-between gap-4 ${
-                    n.read
-                      ? 'hover:bg-black/5 dark:hover:bg-white/5'
-                      : 'bg-[#2563EB]/10 hover:bg-[#2563EB]/15'
-                  }`}
-                >
-                  <div className="space-y-1">
-                    <p className="text-sm font-semibold">{n.title}</p>
-                    <p className="text-xs pm-text-muted">{n.body}</p>
-                    <div className="flex flex-wrap items-center gap-2 text-[11px] pm-text-muted">
-                      <span>{formatDateTimeBR(n.createdAt)}</span>
-                      {ttlLabel && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span
-                            data-testid="driver-notif-ttl"
-                            className="inline-flex items-center gap-1 font-medium text-amber-600 dark:text-amber-400"
-                          >
-                            <Clock className="w-3 h-3" />
-                            {ttlLabel}
-                          </span>
-                        </>
-                      )}
+                  <button
+                    key={n.id}
+                    type="button"
+                    onClick={() => {
+                      if (!n.read) onMarkNotificationRead(n.id);
+                      setTab('operation');
+                    }}
+                    className={`w-full text-left py-4 px-3 rounded-xl flex items-start justify-between gap-4 ${
+                      n.read
+                        ? 'hover:bg-black/5 dark:hover:bg-white/5'
+                        : 'bg-[#2563EB]/10 hover:bg-[#2563EB]/15'
+                    }`}
+                  >
+                    <div className="space-y-1">
+                      <p className="text-sm font-semibold">{n.title}</p>
+                      <p className="text-xs pm-text-muted">{n.body}</p>
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] pm-text-muted">
+                        <span>{formatDateTimeBR(n.createdAt)}</span>
+                        {ttlLabel && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span
+                              data-testid="driver-notif-ttl"
+                              className="inline-flex items-center gap-1 font-medium text-amber-600 dark:text-amber-400"
+                            >
+                              <Clock className="w-3 h-3" />
+                              {ttlLabel}
+                            </span>
+                          </>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                  {!n.read && (
-                    <span className="text-[11px] font-semibold text-[#2563EB] dark:text-blue-400">
-                      Nova
-                    </span>
-                  )}
-                </button>
+                    {!n.read && (
+                      <span className="text-[11px] font-semibold text-[#2563EB] dark:text-blue-400">
+                        Nova
+                      </span>
+                    )}
+                  </button>
                 );
               })}
             </div>
@@ -1187,9 +2067,7 @@ export function DriverWorkspace({
           className="fixed inset-0 z-50 bg-black/65 backdrop-blur-xs flex items-end sm:items-center justify-center p-4"
         >
           <div className="pm-card border rounded-2xl max-w-md w-full p-6 space-y-4">
-            <h3 className="font-display text-lg font-bold">
-              Justificativa de cancelamento
-            </h3>
+            <h3 className="font-display text-lg font-bold">Justificativa de cancelamento</h3>
             <div className="space-y-2">
               {DRIVER_CANCEL_REASONS.map((reason) => (
                 <label
@@ -1226,6 +2104,102 @@ export function DriverWorkspace({
         </div>
       )}
 
+      {/* Rate Passenger Modal */}
+      {ratingRide && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Avaliar passageiro"
+          className="fixed inset-0 z-50 bg-black/65 backdrop-blur-xs flex items-end sm:items-center justify-center p-4"
+        >
+          <form
+            onSubmit={handleConfirmPassengerRating}
+            className="pm-card border rounded-2xl max-w-md w-full p-6 space-y-4"
+          >
+            <div>
+              <h3 className="font-display text-lg font-bold">Avaliar passageiro</h3>
+              <p className="text-xs pm-text-muted mt-0.5">
+                Como foi a corrida com {ratingRide.passengerName}?
+              </p>
+            </div>
+
+            <div className="flex items-center justify-center gap-2 py-2">
+              {[1, 2, 3, 4, 5].map((num) => (
+                <button
+                  key={num}
+                  type="button"
+                  aria-label={`Nota ${num} de 5`}
+                  onClick={() => setRatingScore(num)}
+                  className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-black/5 dark:hover:bg-white/10"
+                >
+                  <Star
+                    className={`w-7 h-7 ${
+                      num <= ratingScore
+                        ? 'fill-amber-400 text-amber-400'
+                        : 'text-slate-400 dark:text-slate-600'
+                    }`}
+                  />
+                </button>
+              ))}
+            </div>
+
+            <div>
+              <label
+                htmlFor="driver-passenger-rating-comment"
+                className="block text-xs font-semibold pm-text-muted mb-1"
+              >
+                Comentário (opcional)
+              </label>
+              <textarea
+                id="driver-passenger-rating-comment"
+                rows={3}
+                value={ratingComment}
+                onChange={(e) => setRatingComment(e.target.value)}
+                placeholder="Ex: passageiro pontual e educado no embarque..."
+                className="w-full p-3 rounded-xl border pm-input text-sm focus:outline-none focus:border-[#2563EB]"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <button
+                type="button"
+                onClick={() => setRatingRide(null)}
+                className="min-h-[44px] rounded-xl border pm-subcard text-sm font-semibold"
+              >
+                Agora não
+              </button>
+              <button
+                type="submit"
+                disabled={submittingRating}
+                className="min-h-[44px] rounded-xl bg-[#2563EB] text-white text-sm font-semibold hover:bg-[#1D4ED8]"
+              >
+                {submittingRating ? 'Enviando...' : 'Enviar avaliação'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Report Passenger Modal */}
+      {reportRide && (
+        <ReportModal
+          ride={reportRide}
+          reporterId={user.uid}
+          reporterName={user.name}
+          reporterRole="driver"
+          reportedUserId={reportRide.passengerId}
+          reportedUserName={reportRide.passengerName}
+          reportedUserRole="passenger"
+          onSubmit={async (payload) => {
+            await onSubmitReport(payload);
+            setReportFeedback(
+              'Denúncia registrada com sucesso e enviada para análise da administração.'
+            );
+          }}
+          onClose={() => setReportRide(null)}
+        />
+      )}
+
       {/* Mobile Fixed Bottom Tab Bar */}
       <nav
         aria-label="Navegação do motorista"
@@ -1234,7 +2208,7 @@ export function DriverWorkspace({
         {[
           { id: 'operation' as const, label: 'Ao vivo', icon: Navigation },
           { id: 'earnings' as const, label: 'Ganhos', icon: History },
-          { id: 'vehicle' as const, label: 'Veículo', icon: Car },
+          { id: 'vehicle' as const, label: 'Veículos', icon: Car },
           { id: 'notifications' as const, label: 'Avisos', icon: Bell },
           { id: 'profile' as const, label: 'Perfil', icon: User },
         ].map((item) => {

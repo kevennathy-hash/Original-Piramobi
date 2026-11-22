@@ -6,9 +6,12 @@
  * Dashboard -> Pages -> piramobi-beta -> Settings -> Environment Variables (Encrypted).
  */
 
+import { verifyFirebaseAdminBearer } from '../../../src/services/cloudMonitoringServer';
+
 interface Env {
   ONESIGNAL_APP_ID?: string;
   ONESIGNAL_REST_API_KEY?: string;
+  FIREBASE_WEB_API_KEY?: string;
 }
 
 interface OneSignalRequestBody {
@@ -95,6 +98,17 @@ export const onRequestPost = async (context: {
     return `${raw.slice(0, 8)}-${raw.slice(8, 12)}-4${raw.slice(13, 16)}-${variantNibble}${raw.slice(17, 20)}-${raw.slice(20, 32)}`;
   };
 
+  const privilegedEvents = new Set(['driver_approved', 'moderation_notice', 'broadcast']);
+  if (payload.eventType && privilegedEvents.has(payload.eventType)) {
+    const authResult = await verifyFirebaseAdminBearer(
+      context.request.headers.get('Authorization'),
+      context.env.FIREBASE_WEB_API_KEY
+    );
+    if (!authResult.ok) {
+      return jsonResponse({ ok: false, error: authResult.error }, authResult.status);
+    }
+  }
+
   const appUrl = new URL(context.request.url).origin;
 
   const oneSignalBody: Record<string, unknown> = {
@@ -106,7 +120,7 @@ export const onRequestPost = async (context: {
     chrome_web_icon: `${appUrl}/pwa-192x192.png`,
     chrome_web_badge: `${appUrl}/pwa-192x192.png`,
     android_accent_color: 'FF2563EB',
-    ttl: payload.eventType === 'broadcast' ? 86400 : 300,
+    ttl: payload.eventType && privilegedEvents.has(payload.eventType) ? 86400 : 300,
     data: {
       eventType: payload.eventType || 'system',
       rideId: payload.rideId || '',

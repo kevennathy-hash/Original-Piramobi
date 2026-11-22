@@ -7,6 +7,10 @@ import {
   EXPO_PUSH_API_URL,
   parseExpoPushTickets,
 } from './src/services/expoPush.ts';
+import {
+  buildFirebaseMonitoringReport,
+  verifyFirebaseAdminBearer,
+} from './src/services/cloudMonitoringServer.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -19,6 +23,27 @@ async function startServer() {
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'piramobi-beta-push-server' });
+  });
+
+  app.get('/api/firebase/monitoring', async (req, res) => {
+    const authResult = await verifyFirebaseAdminBearer(
+      req.headers.authorization,
+      process.env.FIREBASE_WEB_API_KEY
+    );
+    if (!authResult.ok) {
+      res.status(authResult.status).json({ ok: false, error: authResult.error });
+      return;
+    }
+    const period = typeof req.query.period === 'string' ? req.query.period : '24h';
+    const report = await buildFirebaseMonitoringReport({
+      periodParam: period,
+      env: {
+        GCP_SERVICE_ACCOUNT_JSON: process.env.GCP_SERVICE_ACCOUNT_JSON,
+        GCP_MONITORING_PROJECT_ID: process.env.GCP_MONITORING_PROJECT_ID,
+        FIREBASE_WEB_API_KEY: process.env.FIREBASE_WEB_API_KEY,
+      },
+    });
+    res.json(report);
   });
 
   /**
@@ -139,11 +164,24 @@ async function startServer() {
         ).slice(0, 50)
       : [];
 
+    const privilegedEvents = new Set(['driver_approved', 'moderation_notice', 'broadcast']);
+    if (eventType && privilegedEvents.has(eventType) && req.headers.authorization) {
+      const authResult = await verifyFirebaseAdminBearer(
+        req.headers.authorization,
+        process.env.FIREBASE_WEB_API_KEY
+      );
+      if (!authResult.ok) {
+        res.status(authResult.status).json({ ok: false, error: authResult.error });
+        return;
+      }
+    }
+
     const payload: Record<string, unknown> = {
       app_id: appId,
       target_channel: 'push',
       headings: { pt: title.trim().slice(0, 120), en: title.trim().slice(0, 120) },
       contents: { pt: body.trim().slice(0, 400), en: body.trim().slice(0, 400) },
+      ttl: eventType && privilegedEvents.has(eventType) ? 86400 : 300,
       data: {
         eventType: eventType || 'system',
         rideId: rideId || '',
