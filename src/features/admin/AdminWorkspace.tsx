@@ -123,6 +123,7 @@ interface AdminWorkspaceProps {
   monthlyStatements?: DriverMonthlyStatement[];
   settings: TariffSettings;
   onUpdateSettings: (next: TariffSettings) => Promise<void>;
+  onToggleMaintenance?: (enabled: boolean, message?: string) => Promise<void>;
   onToggleUserActive: (uid: string, active: boolean) => Promise<void>;
   onReviewDriverApproval: (params: {
     driverId: string;
@@ -178,6 +179,7 @@ export function AdminWorkspace({
   monthlyStatements = [],
   settings,
   onUpdateSettings,
+  onToggleMaintenance,
   onToggleUserActive,
   onReviewDriverApproval,
   onUpdateReportReview,
@@ -566,20 +568,29 @@ export function AdminWorkspace({
     setMaintenanceFeedback(null);
     setTogglingMaintenance(true);
     const nextEnabled = !isMaintenanceActive;
+    const nextMessage = maintenanceMessage.trim().slice(0, 300) || DEFAULT_MAINTENANCE_MESSAGE;
     try {
-      await onUpdateSettings({
-        ...settings,
-        maintenanceMode: nextEnabled,
-        maintenanceMessage:
-          maintenanceMessage.trim().slice(0, 300) || DEFAULT_MAINTENANCE_MESSAGE,
-      });
+      if (onToggleMaintenance) {
+        await onToggleMaintenance(nextEnabled, nextMessage);
+      } else {
+        await onUpdateSettings({
+          ...settings,
+          maintenanceMode: nextEnabled,
+          maintenanceMessage: nextMessage,
+        });
+      }
       setMaintenanceFeedback(
         nextEnabled
           ? 'Modo Manutenção ativado: telas de passageiro e motorista agora exibem o aviso de manutenção/atualização.'
           : 'Modo Manutenção desativado: passageiro e motorista voltaram ao funcionamento normal.'
       );
-    } catch {
-      setMaintenanceFeedback('Não foi possível alterar o Modo Manutenção agora. Tente novamente.');
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : '';
+      setMaintenanceFeedback(
+        detail.includes('permission') || detail.includes('PERMISSION_DENIED')
+          ? 'Sem permissão no Firestore para alterar o Modo Manutenção. Verifique se entrou com a conta administradora verificada.'
+          : 'Não foi possível alterar o Modo Manutenção agora. Tente novamente.'
+      );
     } finally {
       setTogglingMaintenance(false);
     }
@@ -858,24 +869,36 @@ export function AdminWorkspace({
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
             <button
               type="button"
+              role="switch"
+              aria-checked={isMaintenanceActive}
+              aria-label={
+                isMaintenanceActive ? 'Desativar Modo Manutenção' : 'Ativar Modo Manutenção'
+              }
               data-testid="admin-maintenance-toggle-btn"
               disabled={togglingMaintenance}
               onClick={() => {
                 void handleToggleMaintenance();
               }}
-              className={`min-h-[40px] px-4 rounded-xl text-xs font-bold flex items-center gap-2 transition-colors whitespace-nowrap disabled:opacity-60 ${
+              className={`min-h-[42px] pl-3 pr-4 rounded-xl text-xs font-bold flex items-center gap-2.5 transition-colors whitespace-nowrap disabled:opacity-60 border ${
                 isMaintenanceActive
-                  ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                  : 'bg-amber-500 hover:bg-amber-600 text-slate-950'
+                  ? 'bg-emerald-600 hover:bg-emerald-700 border-emerald-500 text-white'
+                  : 'bg-amber-500 hover:bg-amber-600 border-amber-400 text-slate-950'
               }`}
             >
-              <Wrench className="w-4 h-4 shrink-0" />
+              <span
+                aria-hidden="true"
+                className={`w-9 h-5 rounded-full p-0.5 flex items-center transition-colors ${
+                  isMaintenanceActive ? 'bg-white/25 justify-end' : 'bg-slate-950/20 justify-start'
+                }`}
+              >
+                <span className="w-4 h-4 rounded-full bg-white shadow-xs" />
+              </span>
               <span>
                 {togglingMaintenance
                   ? 'Atualizando...'
                   : isMaintenanceActive
                     ? 'Desativar Manutenção'
-                    : 'Manutenção'}
+                    : 'Ativar Manutenção'}
               </span>
             </button>
           </div>

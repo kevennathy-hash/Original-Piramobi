@@ -75,6 +75,7 @@ import {
   toggleUserActiveAdmin,
   updateDriverApproachTracking,
   updateDriverPixKey,
+  updateMaintenanceSettings,
   updateReportReview,
   updateUserProfileDoc,
   upsertRideLiveTracking,
@@ -2967,6 +2968,37 @@ export default function App() {
     await saveTariffSettings(withAudit);
   };
 
+  const handleToggleMaintenanceMode = async (enabled: boolean, message?: string) => {
+    const nextMessage = (
+      message ??
+      currentSettings.maintenanceMessage ??
+      DEFAULT_TARIFF_SETTINGS.maintenanceMessage ??
+      ''
+    )
+      .trim()
+      .slice(0, 300);
+    if (envMode === 'sandbox') {
+      const nowIso = new Date().toISOString();
+      setSandbox((prev) => ({
+        ...prev,
+        settings: {
+          ...prev.settings,
+          maintenanceMode: Boolean(enabled),
+          maintenanceMessage: nextMessage || DEFAULT_TARIFF_SETTINGS.maintenanceMessage,
+          maintenanceUpdatedAt: nowIso,
+          maintenanceUpdatedBy: currentUser?.uid,
+          updatedAt: nowIso,
+        },
+      }));
+      return;
+    }
+    await updateMaintenanceSettings({
+      enabled: Boolean(enabled),
+      message: nextMessage || DEFAULT_TARIFF_SETTINGS.maintenanceMessage,
+      updatedBy: currentUser?.uid,
+    });
+  };
+
   const handleToggleUserActive = async (uid: string, active: boolean) => {
     if (envMode === 'sandbox') {
       setSandbox((prev) => ({
@@ -3500,13 +3532,7 @@ export default function App() {
             isAdminPreview={canSwitchMode}
             onReturnToAdmin={canSwitchMode ? () => handleAdminSwitchMode('admin') : undefined}
             onDisableMaintenance={
-              canSwitchMode
-                ? () =>
-                    handleUpdateSettings({
-                      ...currentSettings,
-                      maintenanceMode: false,
-                    })
-                : undefined
+              canSwitchMode ? () => handleToggleMaintenanceMode(false) : undefined
             }
             theme={theme}
             onToggleTheme={handleToggleTheme}
@@ -3721,6 +3747,7 @@ export default function App() {
                 }
                 settings={currentSettings}
                 onUpdateSettings={handleUpdateSettings}
+                onToggleMaintenance={handleToggleMaintenanceMode}
                 onToggleUserActive={handleToggleUserActive}
                 onReviewDriverApproval={handleReviewDriverApproval}
                 onUpdateReportReview={handleUpdateReportReview}

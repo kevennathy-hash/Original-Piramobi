@@ -1189,8 +1189,55 @@ export async function saveTariffSettings(settings: TariffSettings): Promise<void
       )
         .trim()
         .slice(0, 100),
+      maintenanceMode: Boolean(settings.maintenanceMode),
+      maintenanceMessage: (
+        settings.maintenanceMessage ??
+        DEFAULT_TARIFF_SETTINGS.maintenanceMessage ??
+        ''
+      )
+        .trim()
+        .slice(0, 300),
+      maintenanceUpdatedBy: (settings.maintenanceUpdatedBy ?? '').trim().slice(0, 128),
       updatedAt: serverTimestamp(),
     });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function updateMaintenanceSettings(params: {
+  enabled: boolean;
+  message?: string;
+  updatedBy?: string;
+}): Promise<void> {
+  const path = 'settings/default';
+  const ref = doc(db, 'settings', 'default');
+  const cleanMessage = (
+    params.message ??
+    DEFAULT_TARIFF_SETTINGS.maintenanceMessage ??
+    ''
+  )
+    .trim()
+    .slice(0, 300);
+  const cleanUpdatedBy = (params.updatedBy ?? '').trim().slice(0, 128);
+
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        maintenanceMode: Boolean(params.enabled),
+        maintenanceMessage: cleanMessage,
+        maintenanceUpdatedBy: cleanUpdatedBy,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await saveTariffSettings({
+        ...DEFAULT_TARIFF_SETTINGS,
+        maintenanceMode: Boolean(params.enabled),
+        maintenanceMessage: cleanMessage,
+        maintenanceUpdatedBy: cleanUpdatedBy,
+      });
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
