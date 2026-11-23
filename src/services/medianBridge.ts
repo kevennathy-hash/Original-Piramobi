@@ -48,12 +48,30 @@ declare global {
     median?: MedianGlobal;
     gonative?: MedianGlobal;
     median_onesignal_info?: (info: MedianOneSignalInfo) => void;
+    median_onesignal_push_opened?: (payload: Record<string, unknown>) => void;
+    gonative_onesignal_push_opened?: (payload: Record<string, unknown>) => void;
   }
 }
 
 export function getMedianBridge(): MedianGlobal | null {
   if (typeof window === 'undefined') return null;
   return window.median || window.gonative || null;
+}
+
+export function registerMedianPushOpenHandlers(
+  onOpened?: (payload: Record<string, unknown>) => void
+): void {
+  if (typeof window === 'undefined') return;
+  const handler = (payload: Record<string, unknown>) => {
+    try {
+      window.focus?.();
+      onOpened?.(payload || {});
+    } catch {
+      // ignore bridge callback errors
+    }
+  };
+  window.median_onesignal_push_opened = handler;
+  window.gonative_onesignal_push_opened = handler;
 }
 
 export function isMedianApp(userAgent?: string): boolean {
@@ -134,6 +152,7 @@ export async function syncMedianOneSignalIdentity(params: {
   city?: string;
   online?: boolean;
 }): Promise<{ synced: boolean; subscriptionId: string | null }> {
+  registerMedianPushOpenHandlers();
   const bridge = getMedianBridge();
   if (!bridge?.onesignal) {
     return { synced: false, subscriptionId: null };

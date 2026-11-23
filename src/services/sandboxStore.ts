@@ -6,6 +6,8 @@ import {
 import type {
   AdminAuditLog,
   AppNotification,
+  DriverCommissionRecord,
+  DriverMonthlyStatement,
   DriverProfile,
   PushTokenRecord,
   RatingRecord,
@@ -19,11 +21,16 @@ import type {
   Vehicle,
 } from '../types';
 import {
+  buildDriverMonthlyStatementsFromRecords,
+  formatCompetenceMonth,
+} from '../utils/driverFinance';
+import {
   computeNotificationExpiresAtIso,
   computeRideHistoryExpiresAtIso,
   partitionNotificationsByRetention,
   partitionRidesByRetention,
 } from '../utils/rideHistoryRetention';
+import { migrateLegacyDefaultTariffSettings } from '../utils/rideEngine';
 
 export interface SandboxState {
   users: UserProfile[];
@@ -38,10 +45,174 @@ export interface SandboxState {
   userRatings: UserRatingSummary[];
   reports: ReportRecord[];
   adminAuditLogs: AdminAuditLog[];
+  driverCommissions: DriverCommissionRecord[];
+  driverMonthlyStatements: DriverMonthlyStatement[];
   settings: TariffSettings;
 }
 
-const STORAGE_KEY = 'piramobi_beta_sandbox_ma_v4';
+const STORAGE_KEY = 'piramobi_beta_sandbox_ma_v5';
+
+function createSeedCommissions(now: Date): DriverCommissionRecord[] {
+  const prevMonthDate1 = new Date(now.getFullYear(), now.getMonth() - 1, 8, 10, 15);
+  const prevMonthDate2 = new Date(now.getFullYear(), now.getMonth() - 1, 14, 15, 40);
+  const prevMonthDate3 = new Date(now.getFullYear(), now.getMonth() - 1, 22, 18, 20);
+  const prevMonthPaidAt = new Date(now.getFullYear(), now.getMonth(), 2, 11, 30).toISOString();
+
+  const daysAgo4 = new Date(now.getTime() - 4 * 24 * 60 * 60 * 1000);
+  const daysAgo2 = new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000);
+  const todayMorning = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 8, 30);
+  const oneHourAgo = new Date(now.getTime() - 60 * 60 * 1000);
+
+  return [
+    {
+      id: 'comm_ride_seed_001',
+      rideId: 'ride_seed_001',
+      driverId: 'sandbox_driver_1',
+      driverName: 'Carlos Eduardo Lima',
+      passengerName: 'Mariana Oliveira',
+      originAddress: PIRAPEMAS_ORIGIN_POINTS[0].address,
+      destinationAddress: MARANHAO_DESTINATIONS[1].address, // Cantanhede - MA
+      vehicleType: 'car',
+      paymentMethod: 'pix',
+      competenceMonth: formatCompetenceMonth(oneHourAgo),
+      rideCompletedAt: oneHourAgo.toISOString(),
+      grossAmount: 120.0,
+      commissionRate: 10,
+      commissionAmount: 12.0,
+      netAmount: 108.0,
+      status: 'pending',
+      createdAt: oneHourAgo.toISOString(),
+      updatedAt: oneHourAgo.toISOString(),
+    },
+    {
+      id: 'comm_ride_seed_002',
+      rideId: 'ride_seed_002',
+      driverId: 'sandbox_driver_1',
+      driverName: 'Carlos Eduardo Lima',
+      passengerName: 'Lucas Ferreira',
+      originAddress: PIRAPEMAS_ORIGIN_POINTS[1].address,
+      destinationAddress: PIRAPEMAS_ORIGIN_POINTS[3].address,
+      vehicleType: 'moto',
+      paymentMethod: 'cash',
+      competenceMonth: formatCompetenceMonth(todayMorning),
+      rideCompletedAt: todayMorning.toISOString(),
+      grossAmount: 20.0,
+      commissionRate: 10,
+      commissionAmount: 2.0,
+      netAmount: 18.0,
+      status: 'pending',
+      createdAt: todayMorning.toISOString(),
+      updatedAt: todayMorning.toISOString(),
+    },
+    {
+      id: 'comm_ride_seed_003',
+      rideId: 'ride_seed_003',
+      driverId: 'sandbox_driver_1',
+      driverName: 'Carlos Eduardo Lima',
+      passengerName: 'Antônia Silva',
+      originAddress: PIRAPEMAS_ORIGIN_POINTS[0].address,
+      destinationAddress: MARANHAO_DESTINATIONS[4].address, // Itapecuru Mirim
+      vehicleType: 'car',
+      paymentMethod: 'pix',
+      competenceMonth: formatCompetenceMonth(daysAgo2),
+      rideCompletedAt: daysAgo2.toISOString(),
+      grossAmount: 300.0,
+      commissionRate: 10,
+      commissionAmount: 30.0,
+      netAmount: 270.0,
+      status: 'pending',
+      createdAt: daysAgo2.toISOString(),
+      updatedAt: daysAgo2.toISOString(),
+    },
+    {
+      id: 'comm_ride_seed_004',
+      rideId: 'ride_seed_004',
+      driverId: 'sandbox_driver_1',
+      driverName: 'Carlos Eduardo Lima',
+      passengerName: 'Pedro Henrique',
+      originAddress: PIRAPEMAS_ORIGIN_POINTS[2].address,
+      destinationAddress: PIRAPEMAS_ORIGIN_POINTS[4].address,
+      vehicleType: 'moto',
+      paymentMethod: 'pix',
+      competenceMonth: formatCompetenceMonth(daysAgo4),
+      rideCompletedAt: daysAgo4.toISOString(),
+      grossAmount: 15.0,
+      commissionRate: 10,
+      commissionAmount: 1.5,
+      netAmount: 13.5,
+      status: 'pending',
+      createdAt: daysAgo4.toISOString(),
+      updatedAt: daysAgo4.toISOString(),
+    },
+    // Previous closed competence month (2 paid, 1 still awaiting payment verification or pending)
+    {
+      id: 'comm_ride_prev_001',
+      rideId: 'ride_prev_001',
+      driverId: 'sandbox_driver_1',
+      driverName: 'Carlos Eduardo Lima',
+      passengerName: 'Fernanda Costa',
+      originAddress: PIRAPEMAS_ORIGIN_POINTS[0].address,
+      destinationAddress: MARANHAO_DESTINATIONS[5].address, // Matões do Norte
+      vehicleType: 'car',
+      paymentMethod: 'pix',
+      competenceMonth: formatCompetenceMonth(prevMonthDate1),
+      rideCompletedAt: prevMonthDate1.toISOString(),
+      grossAmount: 150.0,
+      commissionRate: 10,
+      commissionAmount: 15.0,
+      netAmount: 135.0,
+      status: 'paid',
+      paidAt: prevMonthPaidAt,
+      confirmedBy: 'sandbox_admin_1',
+      confirmedByName: 'Administrador PiraMobi',
+      createdAt: prevMonthDate1.toISOString(),
+      updatedAt: prevMonthPaidAt,
+    },
+    {
+      id: 'comm_ride_prev_002',
+      rideId: 'ride_prev_002',
+      driverId: 'sandbox_driver_1',
+      driverName: 'Carlos Eduardo Lima',
+      passengerName: 'Marcos Vinícius',
+      originAddress: PIRAPEMAS_ORIGIN_POINTS[1].address,
+      destinationAddress: MARANHAO_DESTINATIONS[3].address, // Miranda do Norte
+      vehicleType: 'car',
+      paymentMethod: 'cash',
+      competenceMonth: formatCompetenceMonth(prevMonthDate2),
+      rideCompletedAt: prevMonthDate2.toISOString(),
+      grossAmount: 200.0,
+      commissionRate: 10,
+      commissionAmount: 20.0,
+      netAmount: 180.0,
+      status: 'paid',
+      paidAt: prevMonthPaidAt,
+      confirmedBy: 'sandbox_admin_1',
+      confirmedByName: 'Administrador PiraMobi',
+      createdAt: prevMonthDate2.toISOString(),
+      updatedAt: prevMonthPaidAt,
+    },
+    {
+      id: 'comm_ride_prev_003',
+      rideId: 'ride_prev_003',
+      driverId: 'sandbox_driver_1',
+      driverName: 'Carlos Eduardo Lima',
+      passengerName: 'Cláudia Ribeiro',
+      originAddress: PIRAPEMAS_ORIGIN_POINTS[0].address,
+      destinationAddress: MARANHAO_DESTINATIONS[1].address, // Cantanhede
+      vehicleType: 'car',
+      paymentMethod: 'pix',
+      competenceMonth: formatCompetenceMonth(prevMonthDate3),
+      rideCompletedAt: prevMonthDate3.toISOString(),
+      grossAmount: 120.0,
+      commissionRate: 10,
+      commissionAmount: 12.0,
+      netAmount: 108.0,
+      status: 'pending',
+      createdAt: prevMonthDate3.toISOString(),
+      updatedAt: prevMonthDate3.toISOString(),
+    },
+  ];
+}
 
 export function createInitialSandboxState(): SandboxState {
   const now = new Date();
@@ -49,6 +220,14 @@ export function createInitialSandboxState(): SandboxState {
   const oneHourAgo = new Date(oneHourAgoMs).toISOString();
   const twoHoursAgo = new Date(now.getTime() - 2 * 60 * 60 * 1000).toISOString();
   const yesterday = new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString();
+
+  const seedCommissions = createSeedCommissions(now);
+  const seedStatements = buildDriverMonthlyStatementsFromRecords({
+    driverId: 'sandbox_driver_1',
+    driverName: 'Carlos Eduardo Lima',
+    records: seedCommissions,
+    now,
+  });
 
   return {
     users: [
@@ -117,7 +296,7 @@ export function createInitialSandboxState(): SandboxState {
         reviewedByName: 'Administrador PiraMobi',
         rating: 4.9,
         totalRides: 18,
-        totalEarnings: 845.5,
+        totalEarnings: 796.5,
         updatedAt: now.toISOString(),
       },
       {
@@ -265,8 +444,8 @@ export function createInitialSandboxState(): SandboxState {
         origin: PIRAPEMAS_ORIGIN_POINTS[0],
         destination: MARANHAO_DESTINATIONS[1], // Cantanhede - MA
         distanceKm: 25.1,
-        estimatedPrice: 100.0,
-        finalPrice: 100.0,
+        estimatedPrice: 120.0,
+        finalPrice: 120.0,
         paymentMethod: 'pix',
         paymentStatus: 'paid',
         status: 'completed',
@@ -287,7 +466,7 @@ export function createInitialSandboxState(): SandboxState {
         id: 'notif_seed_1',
         userId: 'sandbox_passenger_1',
         title: 'Corrida finalizada',
-        body: 'Sua viagem de Pirapemas - MA até Cantanhede - MA foi concluída. Valor: R$ 100,00 (Pix).',
+        body: 'Sua viagem de Pirapemas - MA até Cantanhede - MA foi concluída. Valor: R$ 120,00 (Pix).',
         type: 'ride_completed',
         rideId: 'ride_seed_001',
         read: true,
@@ -378,10 +557,16 @@ export function createInitialSandboxState(): SandboxState {
         createdAt: yesterday,
       },
     ],
+    driverCommissions: seedCommissions,
+    driverMonthlyStatements: seedStatements,
     settings: { ...DEFAULT_TARIFF_SETTINGS },
   };
 }
 
+/**
+ * 24h cleanup removes ONLY expired rides, temporary chat messages, liveTrackings, and notifications.
+ * driverCommissions and driverMonthlyStatements are permanent financial records and are NEVER expired.
+ */
 export function purgeExpiredSandboxData(
   state: SandboxState,
   nowMs = Date.now()
@@ -422,14 +607,34 @@ export function purgeExpiredSandboxData(
 
 export function loadSandboxState(): SandboxState {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem('piramobi_beta_sandbox_ma_v4');
     if (!raw) return createInitialSandboxState();
-    const parsed = JSON.parse(raw) as SandboxState;
+    const parsed = JSON.parse(raw) as Partial<SandboxState>;
     if (!parsed || !Array.isArray(parsed.rides) || !parsed.settings) {
       return createInitialSandboxState();
     }
+    const now = new Date();
+    const seedCommissions = createSeedCommissions(now);
+    const driverCommissions =
+      Array.isArray(parsed.driverCommissions) && parsed.driverCommissions.length > 0
+        ? parsed.driverCommissions
+        : seedCommissions;
+
+    const existingStatements = Array.isArray(parsed.driverMonthlyStatements)
+      ? parsed.driverMonthlyStatements
+      : [];
+
+    const driverMonthlyStatements = buildDriverMonthlyStatementsFromRecords({
+      driverId: 'sandbox_driver_1',
+      driverName: 'Carlos Eduardo Lima',
+      records: driverCommissions,
+      existingStatements,
+      now,
+    });
+
     const rawExp = parsed.settings.requestExpirationSeconds;
     const normalized: SandboxState = {
+      ...(createInitialSandboxState()),
       ...parsed,
       liveTrackings:
         parsed.liveTrackings && typeof parsed.liveTrackings === 'object'
@@ -439,12 +644,14 @@ export function loadSandboxState(): SandboxState {
       userRatings: Array.isArray(parsed.userRatings) ? parsed.userRatings : [],
       reports: Array.isArray(parsed.reports) ? parsed.reports : [],
       adminAuditLogs: Array.isArray(parsed.adminAuditLogs) ? parsed.adminAuditLogs : [],
-      settings: {
+      driverCommissions,
+      driverMonthlyStatements,
+      settings: migrateLegacyDefaultTariffSettings({
         ...DEFAULT_TARIFF_SETTINGS,
         ...parsed.settings,
         requestExpirationSeconds:
           !rawExp || rawExp === 45 ? DEFAULT_TARIFF_SETTINGS.requestExpirationSeconds : rawExp,
-      },
+      }),
     };
     return purgeExpiredSandboxData(normalized);
   } catch {

@@ -10,7 +10,19 @@ import {
 import {
   buildFirebaseMonitoringReport,
   verifyFirebaseAdminBearer,
+  verifyFirebaseUserBearer,
 } from './src/services/cloudMonitoringServer.ts';
+import {
+  buildOneSignalNotificationPayload,
+  buildOneSignalTargetClause,
+  resolveCanonicalAppUrl,
+} from './src/services/oneSignalTargeting.ts';
+import {
+  calculateRideFinancialSplit,
+  DEFAULT_COMMISSION_PERCENT,
+  formatCompetenceMonth,
+  getCommissionRecordId,
+} from './src/utils/driverFinance.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -44,6 +56,61 @@ async function startServer() {
       },
     });
     res.json(report);
+  });
+
+  app.post('/api/finance/calculate', async (req, res) => {
+    const authResult = await verifyFirebaseUserBearer(
+      req.headers.authorization,
+      process.env.FIREBASE_WEB_API_KEY
+    );
+    if (!authResult.ok) {
+      res.status(authResult.status).json({ ok: false, error: authResult.error });
+      return;
+    }
+
+    const body = req.body as {
+      rideId?: unknown;
+      grossAmount?: unknown;
+      commissionRate?: unknown;
+      completedAt?: unknown;
+    };
+    const rideId = typeof body.rideId === 'string' ? body.rideId.trim().slice(0, 120) : '';
+    const grossAmount =
+      typeof body.grossAmount === 'number' ? body.grossAmount : Number(body.grossAmount);
+    const commissionRate =
+      typeof body.commissionRate === 'number' && Number.isFinite(body.commissionRate)
+        ? body.commissionRate
+        : DEFAULT_COMMISSION_PERCENT;
+
+    if (!rideId || !/^[a-zA-Z0-9_-]{4,120}$/.test(rideId)) {
+      res.status(400).json({ ok: false, error: 'Identificador da corrida inválido.' });
+      return;
+    }
+    if (!Number.isFinite(grossAmount) || grossAmount <= 0 || grossAmount > 100000) {
+      res.status(400).json({ ok: false, error: 'Valor bruto da corrida inválido.' });
+      return;
+    }
+    if (commissionRate < 0 || commissionRate > 50) {
+      res.status(400).json({ ok: false, error: 'Percentual de comissão fora da faixa permitida.' });
+      return;
+    }
+
+    const completedAtRaw =
+      typeof body.completedAt === 'string' && !Number.isNaN(new Date(body.completedAt).getTime())
+        ? new Date(body.completedAt).toISOString()
+        : new Date().toISOString();
+    const split = calculateRideFinancialSplit(grossAmount, commissionRate);
+
+    res.json({
+      ok: true,
+      uid: authResult.uid,
+      commissionId: getCommissionRecordId(rideId),
+      competenceMonth: formatCompetenceMonth(completedAtRaw),
+      grossAmount: split.grossAmount,
+      commissionRate: split.commissionRate,
+      commissionAmount: split.commissionAmount,
+      netAmount: split.netAmount,
+    });
   });
 
   /**
@@ -154,16 +221,6 @@ async function startServer() {
       return;
     }
 
-    const externalIds = Array.isArray(externalUserIds)
-      ? Array.from(
-          new Set(
-            externalUserIds
-              .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
-              .map((id) => id.trim())
-          )
-        ).slice(0, 50)
-      : [];
-
     const privilegedEvents = new Set(['driver_approved', 'moderation_notice', 'broadcast']);
     if (eventType && privilegedEvents.has(eventType) && req.headers.authorization) {
       const authResult = await verifyFirebaseAdminBearer(
@@ -176,24 +233,24 @@ async function startServer() {
       }
     }
 
-    const payload: Record<string, unknown> = {
-      app_id: appId,
-      target_channel: 'push',
-      headings: { pt: title.trim().slice(0, 120), en: title.trim().slice(0, 120) },
-      contents: { pt: body.trim().slice(0, 400), en: body.trim().slice(0, 400) },
-      ttl: eventType && privilegedEvents.has(eventType) ? 86400 : 300,
-      data: {
-        eventType: eventType || 'system',
-        rideId: rideId || '',
-        app: 'piramobi-beta',
-      },
-      priority: 10,
-    };
+    const targetClause = buildOneSignalTargetClause({
+      externalUserIds: Array.isArray(externalUserIds)
+        ? externalUserIds.filter((id): id is string => typeof id === 'string')
+        : undefined,
+      targetAudience,
+      targetRole,
+    });
 
+    if (!targetClause) {
+      res.status(400).json({ ok: false, error: 'Informe externalUserIds, targetAudience ou targetRole.' });
+      return;
+    }
+
+    let idempotencyUuid: string | undefined;
     if (typeof idempotencyKey === 'string' && idempotencyKey.trim()) {
       const clean = idempotencyKey.trim();
       if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(clean)) {
-        payload.external_id = clean.toLowerCase();
+        idempotencyUuid = clean.toLowerCase();
       } else {
         let h1 = 0x811c9dc5;
         let h2 = 0x9e3779b9;
@@ -209,27 +266,22 @@ async function startServer() {
         const hex = (n: number) => (n >>> 0).toString(16).padStart(8, '0');
         const raw = `${hex(h1)}${hex(h2)}${hex(h3)}${hex(h4)}`;
         const variantNibble = ((parseInt(raw[16], 16) & 0x3) | 0x8).toString(16);
-        payload.external_id = `${raw.slice(0, 8)}-${raw.slice(8, 12)}-4${raw.slice(13, 16)}-${variantNibble}${raw.slice(17, 20)}-${raw.slice(20, 32)}`;
+        idempotencyUuid = `${raw.slice(0, 8)}-${raw.slice(8, 12)}-4${raw.slice(13, 16)}-${variantNibble}${raw.slice(17, 20)}-${raw.slice(20, 32)}`;
       }
     }
 
-    const audience = targetAudience || targetRole;
-    if (externalIds.length > 0) {
-      payload.include_aliases = { external_id: externalIds };
-    } else if (audience === 'all') {
-      payload.included_segments = ['Subscribed Users'];
-    } else if (audience === 'online_drivers') {
-      payload.filters = [
-        { field: 'tag', key: 'role', relation: '=', value: 'driver' },
-        { operator: 'AND' },
-        { field: 'tag', key: 'driver_online', relation: '=', value: 'true' },
-      ];
-    } else if (audience) {
-      payload.filters = [{ field: 'tag', key: 'role', relation: '=', value: audience }];
-    } else {
-      res.status(400).json({ ok: false, error: 'Informe externalUserIds, targetAudience ou targetRole.' });
-      return;
-    }
+    const canonicalAppUrl = resolveCanonicalAppUrl(process.env.APP_URL, undefined);
+    const payload = buildOneSignalNotificationPayload({
+      appId,
+      title: title.trim().slice(0, 120),
+      body: body.trim().slice(0, 400),
+      targetClause,
+      canonicalAppUrl,
+      eventType,
+      rideId,
+      idempotencyUuid,
+      ttlSeconds: eventType && privilegedEvents.has(eventType) ? 86400 : 300,
+    });
 
     try {
       const upstream = await fetch('https://api.onesignal.com/notifications', {

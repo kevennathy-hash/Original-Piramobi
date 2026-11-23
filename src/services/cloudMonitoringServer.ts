@@ -65,13 +65,13 @@ function pemToDerBytes(pem: string): Uint8Array {
   return bytes;
 }
 
-export async function verifyFirebaseAdminBearer(
+export async function verifyFirebaseUserBearer(
   authHeader: string | null | undefined,
   webApiKey?: string
-): Promise<{ ok: boolean; email?: string; error?: string; status: number }> {
+): Promise<{ ok: boolean; uid?: string; email?: string; error?: string; status: number }> {
   const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
   if (!token) {
-    return { ok: false, error: 'Token de autenticação do administrador ausente.', status: 401 };
+    return { ok: false, error: 'Token de autenticação ausente.', status: 401 };
   }
 
   const key = (webApiKey || firebaseConfig.apiKey || '').trim();
@@ -95,16 +95,27 @@ export async function verifyFirebaseAdminBearer(
       users?: Array<{ email?: string; emailVerified?: boolean; localId?: string }>;
     };
     const user = data.users?.[0];
-    if (!user?.email) {
+    if (!user?.localId) {
       return { ok: false, error: 'Usuário não identificado no token.', status: 401 };
     }
-    if (user.email.toLowerCase() !== ADMIN_EMAIL.toLowerCase()) {
-      return { ok: false, error: 'Acesso restrito ao administrador autorizado.', status: 403 };
-    }
-    return { ok: true, email: user.email, status: 200 };
+    return { ok: true, uid: user.localId, email: user.email, status: 200 };
   } catch {
-    return { ok: false, error: 'Falha ao validar credenciais do administrador.', status: 502 };
+    return { ok: false, error: 'Falha ao validar credenciais do usuário.', status: 502 };
   }
+}
+
+export async function verifyFirebaseAdminBearer(
+  authHeader: string | null | undefined,
+  webApiKey?: string
+): Promise<{ ok: boolean; email?: string; error?: string; status: number }> {
+  const userCheck = await verifyFirebaseUserBearer(authHeader, webApiKey);
+  if (!userCheck.ok) {
+    return { ok: false, error: userCheck.error, status: userCheck.status };
+  }
+  if (!userCheck.email || userCheck.email.toLowerCase() !== ADMIN_EMAIL.toLowerCase()) {
+    return { ok: false, error: 'Acesso restrito ao administrador autorizado.', status: 403 };
+  }
+  return { ok: true, email: userCheck.email, status: 200 };
 }
 
 async function getGoogleCloudAccessToken(sa: ServiceAccountJson): Promise<string> {

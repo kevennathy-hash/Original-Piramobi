@@ -35,6 +35,7 @@ export type RidePushEventType =
   | 'ride_chat'
   | 'driver_approved'
   | 'moderation_notice'
+  | 'commission_confirmed'
   | 'broadcast'
   | 'test';
 

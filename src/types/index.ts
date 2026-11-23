@@ -253,6 +253,8 @@ export interface AppNotification {
     | 'driver_rejected'
     | 'driver_correction'
     | 'moderation_notice'
+    | 'admin_broadcast'
+    | 'commission_confirmed'
     | 'system';
   rideId?: string;
   read: boolean;
@@ -334,7 +336,10 @@ export interface AdminAuditLog {
     | 'driver_correction_requested'
     | 'report_status_updated'
     | 'penalty_applied'
-    | 'account_reactivated';
+    | 'account_reactivated'
+    | 'commission_paid_confirmed'
+    | 'commission_monthly_closed'
+    | 'finance_settings_updated';
   targetUserId: string;
   targetUserName?: string;
   relatedId?: string;
@@ -368,7 +373,70 @@ export interface TariffSettings {
   arrivalConsecutiveReadings?: number;
   staleLocationThresholdSeconds?: number;
   maxPlausibleSpeedMps?: number;
+  commissionPercent?: number;
+  companyPixKey?: string;
+  companyPixReceiverName?: string;
+  maintenanceMode?: boolean;
+  maintenanceMessage?: string;
+  maintenanceUpdatedAt?: string;
+  maintenanceUpdatedBy?: string;
   updatedAt?: string;
+}
+
+export type CommissionPaymentStatus =
+  | 'pending'
+  | 'awaiting_confirmation'
+  | 'paid';
+
+export type FinancePeriodPreset =
+  | 'today'
+  | 'last_7_days'
+  | 'this_month'
+  | 'previous_month'
+  | 'custom';
+
+export interface DriverCommissionRecord {
+  id: string;
+  rideId: string;
+  driverId: string;
+  driverName: string;
+  passengerName?: string;
+  originAddress: string;
+  destinationAddress: string;
+  vehicleType?: VehicleCategory;
+  paymentMethod: PaymentMethod;
+  competenceMonth: string; // YYYY-MM
+  rideCompletedAt: string;
+  grossAmount: number;
+  commissionRate: number;
+  commissionAmount: number;
+  netAmount: number;
+  status: CommissionPaymentStatus;
+  driverReportedPaidAt?: string;
+  driverPaymentNote?: string;
+  paidAt?: string;
+  confirmedBy?: string;
+  confirmedByName?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DriverMonthlyStatement {
+  id: string;
+  driverId: string;
+  driverName: string;
+  competenceMonth: string; // YYYY-MM
+  closed: boolean;
+  closedAt?: string;
+  completedRidesCount: number;
+  grossTotal: number;
+  commissionRateSnapshot: number;
+  commissionTotal: number;
+  paidCommissionTotal: number;
+  awaitingConfirmationTotal: number;
+  pendingCommissionTotal: number;
+  netTotal: number;
+  updatedAt: string;
 }
 
 export interface MonitoringSeriesPoint {

@@ -152,6 +152,16 @@ export function normalizeSearchText(input: string): string {
     .trim();
 }
 
+const DESTINATION_QUERY_ALIASES: Record<string, string> = {
+  catanhede: 'cantanhede',
+  'sao matheus': 'sao mateus do maranhao',
+  'sao matheus do maranhao': 'sao mateus do maranhao',
+  'sao mateus': 'sao mateus do maranhao',
+  matoes: 'matoes do norte',
+  miranda: 'miranda do norte',
+  itapecuru: 'itapecuru mirim',
+};
+
 /**
  * Finds the best matching city from a local GeoPointData list (accent-insensitive).
  */
@@ -164,7 +174,8 @@ export function findMatchingMaranhaoDestination(
 
   // Strip trailing "ma" or "maranhao" if user typed "Sao Luis MA"
   const stripped = norm.replace(/\b(ma|maranhao)\b/g, '').trim();
-  const target = stripped.length >= 3 ? stripped : norm;
+  const baseTarget = stripped.length >= 3 ? stripped : norm;
+  const target = DESTINATION_QUERY_ALIASES[baseTarget] || baseTarget;
 
   // 1. Exact city name match (before " - MA")
   for (const item of catalog) {

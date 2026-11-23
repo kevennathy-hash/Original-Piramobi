@@ -15,16 +15,27 @@ export const VEHICLE_CATEGORY_LABELS: Record<VehicleCategory, string> = {
   moto: 'Moto (Mototáxi)',
 };
 
+export interface RegionalIntercityTariff {
+  id: string;
+  label: string;
+  lat: number;
+  lng: number;
+  aliases: string[];
+  car1Passenger: number;
+  car4Passengers?: number;
+  motoFare: number;
+}
+
 export const DEFAULT_TARIFF_SETTINGS: TariffSettings = {
-  baseFare: 6.0,
-  pricePerKm: 2.45,
-  pricePerMinute: 0.42,
-  extraPassengerFeePercent: 15,
+  baseFare: 7.0,
+  pricePerKm: 2.75,
+  pricePerMinute: 0.45,
+  extraPassengerFeePercent: 10,
   minimumFare: 12.0,
-  motoBaseFare: 4.0,
-  motoPricePerKm: 1.45,
+  motoBaseFare: 4.5,
+  motoPricePerKm: 1.6,
   motoPricePerMinute: 0.25,
-  motoMinimumFare: 7.0,
+  motoMinimumFare: 8.0,
   currency: 'BRL',
   searchRadius: 25,
   requestExpirationSeconds: 120,
@@ -38,7 +49,94 @@ export const DEFAULT_TARIFF_SETTINGS: TariffSettings = {
   arrivalConsecutiveReadings: 2,
   staleLocationThresholdSeconds: 45,
   maxPlausibleSpeedMps: 45,
+  commissionPercent: 10,
+  companyPixReceiverName: 'PiraMobi Mobilidade Urbana',
+  companyPixKey: 'financeiro@piramobi.app',
+  maintenanceMode: false,
+  maintenanceMessage:
+    'O PiraMobi está passando por uma manutenção e atualização neste momento para melhorar sua experiência. Voltaremos em instantes!',
 };
+
+/**
+ * Valores regionais de referência praticados pelos motoristas de Pirapemas - MA
+ * (Carro 1 pessoa, lotação 4 pessoas quando informada e Mototáxi proporcional).
+ */
+export const REGIONAL_INTERCITY_TARIFFS: RegionalIntercityTariff[] = [
+  {
+    id: 'cantanhede',
+    label: 'Cantanhede - MA',
+    lat: -3.6336,
+    lng: -44.3769,
+    aliases: ['cantanhede', 'catanhede'],
+    car1Passenger: 120,
+    motoFare: 70,
+  },
+  {
+    id: 'matoes_do_norte',
+    label: 'Matões do Norte - MA',
+    lat: -3.6275,
+    lng: -44.5522,
+    aliases: ['matoes do norte', 'matoes'],
+    car1Passenger: 150,
+    motoFare: 85,
+  },
+  {
+    id: 'miranda_do_norte',
+    label: 'Miranda do Norte - MA',
+    lat: -3.5689,
+    lng: -44.5858,
+    aliases: ['miranda do norte', 'miranda'],
+    car1Passenger: 200,
+    motoFare: 115,
+  },
+  {
+    id: 'itapecuru_mirim',
+    label: 'Itapecuru Mirim - MA',
+    lat: -3.3931,
+    lng: -44.3589,
+    aliases: ['itapecuru mirim', 'itapecuru'],
+    car1Passenger: 300,
+    car4Passengers: 400, // R$ 100,00 cada passagem
+    motoFare: 170,
+  },
+  {
+    id: 'sao_mateus',
+    label: 'São Mateus do Maranhão - MA',
+    lat: -4.0414,
+    lng: -44.4767,
+    aliases: ['sao mateus do maranhao', 'sao matheus do maranhao', 'sao mateus', 'sao matheus'],
+    car1Passenger: 300,
+    motoFare: 170,
+  },
+  {
+    id: 'coroata',
+    label: 'Coroatá - MA',
+    lat: -4.1297,
+    lng: -44.1244,
+    aliases: ['coroata'],
+    car1Passenger: 300,
+    motoFare: 170,
+  },
+  {
+    id: 'arari',
+    label: 'Arari - MA',
+    lat: -3.4536,
+    lng: -44.7797,
+    aliases: ['arari'],
+    car1Passenger: 300,
+    motoFare: 170,
+  },
+  {
+    id: 'sao_luis',
+    label: 'São Luís - MA (Capital)',
+    lat: -2.5307,
+    lng: -44.3068,
+    aliases: ['sao luis'],
+    car1Passenger: 500,
+    car4Passengers: 640, // R$ 160,00 cada passagem
+    motoFare: 280,
+  },
+];
 
 export const DEFAULT_CITY_CENTER = {
   lat: -3.7267,

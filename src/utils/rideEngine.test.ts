@@ -1,8 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_CITY_CENTER,
+  DEFAULT_TARIFF_SETTINGS,
+  MARANHAO_DESTINATIONS,
+  REGIONAL_INTERCITY_TARIFFS,
+} from '../constants';
+import {
   calculateHaversineKm,
   calculateEstimatedFare,
+  calculatePerPassengerShare,
   estimateDurationMinutesFromKm,
   canTransitionRideStatus,
   getNextDriverStatus,
@@ -13,6 +20,8 @@ import {
   isActiveRideStatus,
   isTerminalRideStatus,
   doesRideMatchDriverVehicle,
+  matchRegionalIntercityTariff,
+  migrateLegacyDefaultTariffSettings,
   sanitizePixKey,
   isValidPixKey,
   detectPixKeyLabel,
@@ -27,24 +36,24 @@ test('calculateHaversineKm computes positive realistic distance between Pirapema
 
 test('calculateEstimatedFare respects minimumFare, pricePerKm, pricePerMinute, and extra passengers', () => {
   const tariff = {
-    baseFare: 6.0,
-    pricePerKm: 2.45,
-    pricePerMinute: 0.42,
-    extraPassengerFeePercent: 15,
+    baseFare: 7.0,
+    pricePerKm: 2.75,
+    pricePerMinute: 0.45,
+    extraPassengerFeePercent: 10,
     minimumFare: 12.0,
   };
-  // Short ride (1 person) hits minimum fare: 6 + 2.45 + 1.26 = 9.71 -> 12.00
+  // Short ride (1 person) hits minimum fare: 7 + 2.75 + 1.35 = 11.10 -> 12.00
   assert.equal(calculateEstimatedFare(1.0, tariff, 3, 1), 12.0);
-  // Short ride (2 people): 12.00 * 1.15 = 13.80
-  assert.equal(calculateEstimatedFare(1.0, tariff, 3, 2), 13.8);
-  // Short ride (4 people): 12.00 * 1.45 = 17.40
-  assert.equal(calculateEstimatedFare(1.0, tariff, 3, 4), 17.4);
-  // Pirapemas -> Sao Luis (169.5 km, 187 min, 1 person): 499.82 (~R$ 500)
-  assert.equal(calculateEstimatedFare(169.5, tariff, 187, 1), 499.82);
-  // Pirapemas -> Sao Luis (2 people, +15%): 499.815 * 1.15 = 574.79
-  assert.equal(calculateEstimatedFare(169.5, tariff, 187, 2), 574.79);
+  // Short ride (2 people, +10%): 12.00 * 1.10 = 13.20
+  assert.equal(calculateEstimatedFare(1.0, tariff, 3, 2), 13.2);
+  // Short ride (4 people, +30%): 12.00 * 1.30 = 15.60
+  assert.equal(calculateEstimatedFare(1.0, tariff, 3, 4), 15.6);
+  // Distant non-benchmark route (Codó 111.5 km, 122 min, 1 person): 7 + 306.625 + 54.9 = 368.525 -> 368.52
+  assert.equal(calculateEstimatedFare(111.5, tariff, 122, 1), 368.52);
+  // Distant non-benchmark route (4 people, +30%): 368.525 * 1.30 = 479.08
+  assert.equal(calculateEstimatedFare(111.5, tariff, 122, 4), 479.08);
   // Backward compatible when durationMinutes and passengerCount are omitted
-  assert.equal(calculateEstimatedFare(10, tariff), 30.5);
+  assert.equal(calculateEstimatedFare(10, tariff), 34.5);
 });
 
 test('estimateDurationMinutesFromKm returns realistic fallback minutes', () => {
@@ -110,6 +119,87 @@ test('Brazilian plate and phone validators accept valid formats and reject junk'
 
 test('calculateEstimatedFare applies cheaper Moto tariffs and forces 1 passenger capacity', () => {
   const tariff = {
+    baseFare: 7.0,
+    pricePerKm: 2.75,
+    pricePerMinute: 0.45,
+    extraPassengerFeePercent: 10,
+    minimumFare: 12.0,
+    motoBaseFare: 4.5,
+    motoPricePerKm: 1.6,
+    motoPricePerMinute: 0.25,
+    motoMinimumFare: 8.0,
+  };
+  // Short 1 km urban moto ride hits moto minimum R$ 8.00 (4.5 + 1.6 + 0.75 = 6.85 -> 8.00)
+  assert.equal(calculateEstimatedFare(1.0, tariff, 3, 1, 'moto'), 8.0);
+  // Moto enforces 1 passenger even if passengerCount > 1 is passed
+  assert.equal(calculateEstimatedFare(1.0, tariff, 3, 3, 'moto'), 8.0);
+  // Longer 10 km moto ride (12 min): 4.5 + 16 + 3 = 23.50 (significantly cheaper than Car R$ 39.90)
+  const motoFare = calculateEstimatedFare(10, tariff, 12, 1, 'moto');
+  const carFare = calculateEstimatedFare(10, tariff, 12, 1, 'car');
+  assert.equal(motoFare, 23.5);
+  assert.ok(motoFare < carFare, `Expected motoFare (${motoFare}) < carFare (${carFare})`);
+});
+
+test('Pirapemas regional intercity benchmarks match Car 1p/4p and Moto fares accurately', () => {
+  const origin = { ...DEFAULT_CITY_CENTER, address: 'Centro, Pirapemas - MA' };
+  const expectedById: Record<string, { car1: number; car4: number; perPax4?: number; moto: number }> = {
+    cantanhede: { car1: 120, car4: 156, moto: 70 },
+    matoes_do_norte: { car1: 150, car4: 195, moto: 85 },
+    miranda_do_norte: { car1: 200, car4: 260, moto: 115 },
+    itapecuru_mirim: { car1: 300, car4: 400, perPax4: 100, moto: 170 },
+    sao_mateus: { car1: 300, car4: 390, moto: 170 },
+    coroata: { car1: 300, car4: 390, moto: 170 },
+    arari: { car1: 300, car4: 390, moto: 170 },
+    sao_luis: { car1: 500, car4: 640, perPax4: 160, moto: 280 },
+  };
+
+  for (const city of REGIONAL_INTERCITY_TARIFFS) {
+    const exp = expectedById[city.id];
+    assert.ok(exp, `Missing expectation for ${city.id}`);
+    const destination = { address: city.label, lat: city.lat, lng: city.lng };
+    const ctx = { origin, destination };
+    const km = calculateHaversineKm(origin, destination);
+    const min = estimateDurationMinutesFromKm(km);
+
+    assert.equal(matchRegionalIntercityTariff(origin, destination)?.id, city.id);
+    assert.equal(
+      calculateEstimatedFare(km, DEFAULT_TARIFF_SETTINGS, min, 1, 'car', ctx),
+      exp.car1
+    );
+    const car4 = calculateEstimatedFare(km, DEFAULT_TARIFF_SETTINGS, min, 4, 'car', ctx);
+    assert.equal(car4, exp.car4);
+    if (exp.perPax4) {
+      assert.equal(calculatePerPassengerShare(car4, 4, 'car'), exp.perPax4);
+    }
+    assert.equal(
+      calculateEstimatedFare(km, DEFAULT_TARIFF_SETTINGS, min, 1, 'moto', ctx),
+      exp.moto
+    );
+  }
+
+  // Street/neighborhood inside São Luís still matches regional benchmark even with OSRM distance variation
+  const slzStreet = { address: 'Av. Colares Moreira - Renascença, São Luís - MA', lat: -2.502, lng: -44.29 };
+  assert.equal(
+    calculateEstimatedFare(192, DEFAULT_TARIFF_SETTINGS, 175, 4, 'car', { origin, destination: slzStreet }),
+    640
+  );
+  assert.equal(
+    calculateEstimatedFare(192, DEFAULT_TARIFF_SETTINGS, 175, 1, 'moto', { origin, destination: slzStreet }),
+    280
+  );
+
+  // Non-benchmark distant city (e.g. Barreirinhas) scales by km + min and Moto stays cheaper than Car
+  const barreirinhas = MARANHAO_DESTINATIONS.find((d) => d.address.includes('Barreirinhas'))!;
+  const bKm = calculateHaversineKm(origin, barreirinhas);
+  const bMin = estimateDurationMinutesFromKm(bKm);
+  const bCar = calculateEstimatedFare(bKm, DEFAULT_TARIFF_SETTINGS, bMin, 1, 'car', { origin, destination: barreirinhas });
+  const bMoto = calculateEstimatedFare(bKm, DEFAULT_TARIFF_SETTINGS, bMin, 1, 'moto', { origin, destination: barreirinhas });
+  assert.ok(bCar > 500 && bMoto > 280 && bMoto < bCar);
+});
+
+test('migrateLegacyDefaultTariffSettings upgrades untouched old factory preset and preserves custom admin tariffs', () => {
+  const legacyPreset = {
+    ...DEFAULT_TARIFF_SETTINGS,
     baseFare: 6.0,
     pricePerKm: 2.45,
     pricePerMinute: 0.42,
@@ -120,15 +210,16 @@ test('calculateEstimatedFare applies cheaper Moto tariffs and forces 1 passenger
     motoPricePerMinute: 0.25,
     motoMinimumFare: 7.0,
   };
-  // Short 1 km urban moto ride hits moto minimum R$ 7.00 (4 + 1.45 + 0.75 = 6.20 -> 7.00)
-  assert.equal(calculateEstimatedFare(1.0, tariff, 3, 1, 'moto'), 7.0);
-  // Moto enforces 1 passenger even if passengerCount > 1 is passed
-  assert.equal(calculateEstimatedFare(1.0, tariff, 3, 3, 'moto'), 7.0);
-  // Longer 10 km moto ride (12 min): 4 + 14.5 + 3 = 21.50 (significantly cheaper than Car R$ 35.54)
-  const motoFare = calculateEstimatedFare(10, tariff, 12, 1, 'moto');
-  const carFare = calculateEstimatedFare(10, tariff, 12, 1, 'car');
-  assert.equal(motoFare, 21.5);
-  assert.ok(motoFare < carFare, `Expected motoFare (${motoFare}) < carFare (${carFare})`);
+  const migrated = migrateLegacyDefaultTariffSettings(legacyPreset);
+  assert.equal(migrated.baseFare, DEFAULT_TARIFF_SETTINGS.baseFare);
+  assert.equal(migrated.pricePerKm, DEFAULT_TARIFF_SETTINGS.pricePerKm);
+  assert.equal(migrated.extraPassengerFeePercent, DEFAULT_TARIFF_SETTINGS.extraPassengerFeePercent);
+  assert.equal(migrated.motoPricePerKm, DEFAULT_TARIFF_SETTINGS.motoPricePerKm);
+  assert.equal(migrated.motoMinimumFare, DEFAULT_TARIFF_SETTINGS.motoMinimumFare);
+
+  const customized = { ...legacyPreset, pricePerKm: 3.1 };
+  const preserved = migrateLegacyDefaultTariffSettings(customized);
+  assert.equal(preserved.pricePerKm, 3.1);
 });
 
 test('doesRideMatchDriverVehicle filters Car vs Moto rides cleanly with car fallback', () => {

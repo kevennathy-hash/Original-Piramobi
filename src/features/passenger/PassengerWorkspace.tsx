@@ -5,6 +5,7 @@ import {
   Bike,
   Car,
   Check,
+  CheckCheck,
   CheckCircle2,
   Clock,
   Copy,
@@ -13,10 +14,12 @@ import {
   HelpCircle,
   History,
   Home,
+  LogOut,
   MapPin,
   Navigation,
   Phone,
   Radar,
+  Sparkles,
   Star,
   User,
   Users,
@@ -77,11 +80,13 @@ import {
   buildWazeNavigationUrl,
   calculateEstimatedFare,
   calculateHaversineKm,
+  calculatePerPassengerShare,
   detectPixKeyLabel,
   estimateDurationMinutesFromKm,
   formatBRL,
   formatDateTimeBR,
   isActiveRideStatus,
+  matchRegionalIntercityTariff,
 } from '../../utils/rideEngine';
 import {
   formatCountdownMMSS,
@@ -97,8 +102,14 @@ import {
   formatPassengerTrackingStatusMessage,
   isTrackingLocationStale,
 } from '../../utils/smartRideTracking';
+import {
+  formatBellBadgeCount,
+  getUnreadNotificationCount,
+  isImportantNotification,
+  sortNotificationsForDisplay,
+} from '../../utils/notifications';
 
-type PassengerTab = 'home' | 'history' | 'notifications' | 'profile';
+export type PassengerTab = 'home' | 'history' | 'notifications' | 'profile';
 
 interface PassengerWorkspaceProps {
   user: UserProfile;
@@ -125,6 +136,7 @@ interface PassengerWorkspaceProps {
     comment: string;
   }) => Promise<void>;
   onMarkNotificationRead: (id: string) => Promise<void>;
+  onMarkAllNotificationsRead?: (ids: string[]) => Promise<void>;
   onUpdateProfile: (updates: { name: string; phone: string }) => Promise<void>;
   onRegisterPushToken: () => Promise<void>;
   onRegisterExpoToken: (expoToken: string) => Promise<void>;
@@ -148,6 +160,8 @@ interface PassengerWorkspaceProps {
   onSendChatMessage?: (ride: Ride, text: string) => Promise<void>;
   theme?: AppTheme;
   onToggleTheme?: () => void;
+  onLogout?: () => Promise<void> | void;
+  requestedTabSignal?: { tab: PassengerTab; seq: number } | null;
 }
 
 export function PassengerWorkspace({
@@ -162,6 +176,7 @@ export function PassengerWorkspace({
   onCancelRide,
   onSubmitRating,
   onMarkNotificationRead,
+  onMarkAllNotificationsRead,
   onUpdateProfile,
   onRegisterPushToken,
   onRegisterExpoToken,
@@ -173,10 +188,18 @@ export function PassengerWorkspace({
   onSendChatMessage,
   theme,
   onToggleTheme,
+  onLogout,
+  requestedTabSignal = null,
 }: PassengerWorkspaceProps) {
   const [tab, setTab] = useState<PassengerTab>('home');
   const [openLegalDoc, setOpenLegalDoc] = useState<LegalDocType | null>(null);
   const geo = useGeolocation(false);
+
+  useEffect(() => {
+    if (requestedTabSignal) {
+      setTab(requestedTabSignal.tab);
+    }
+  }, [requestedTabSignal]);
 
   // Origin structured address (Pirapemas - MA) — starts blank for customer input
   const [originStreet, setOriginStreet] = useState('');
@@ -436,7 +459,12 @@ export function PassengerWorkspace({
   }, [activeRide, rides, dismissedAutoCancelId]);
 
   const unreadCount = useMemo(
-    () => notifications.filter((n) => !n.read).length,
+    () => getUnreadNotificationCount(notifications),
+    [notifications]
+  );
+  const bellBadgeText = formatBellBadgeCount(unreadCount);
+  const sortedNotifications = useMemo(
+    () => sortNotificationsForDisplay(notifications),
     [notifications]
   );
 
@@ -587,6 +615,19 @@ export function PassengerWorkspace({
     return roadRoute?.durationMinutes ?? estimateDurationMinutesFromKm(estimatedDistanceKm);
   }, [roadRoute, estimatedDistanceKm]);
 
+  const fareRouteContext = useMemo(() => {
+    if (!destCoords) return undefined;
+    return {
+      origin: { ...originCoords, address: originAddress },
+      destination: { ...destCoords, address: destAddress },
+    };
+  }, [originCoords, originAddress, destCoords, destAddress]);
+
+  const matchedRegionalRoute = useMemo(() => {
+    if (!fareRouteContext) return null;
+    return matchRegionalIntercityTariff(fareRouteContext.origin, fareRouteContext.destination);
+  }, [fareRouteContext]);
+
   const carEstimatedPrice = useMemo(() => {
     if (estimatedDistanceKm === null) return null;
     return calculateEstimatedFare(
@@ -594,9 +635,10 @@ export function PassengerWorkspace({
       settings,
       estimatedDurationMinutes,
       passengerCount,
-      'car'
+      'car',
+      fareRouteContext
     );
-  }, [estimatedDistanceKm, estimatedDurationMinutes, passengerCount, settings]);
+  }, [estimatedDistanceKm, estimatedDurationMinutes, passengerCount, settings, fareRouteContext]);
 
   const motoEstimatedPrice = useMemo(() => {
     if (estimatedDistanceKm === null) return null;
@@ -605,11 +647,17 @@ export function PassengerWorkspace({
       settings,
       estimatedDurationMinutes,
       1,
-      'moto'
+      'moto',
+      fareRouteContext
     );
-  }, [estimatedDistanceKm, estimatedDurationMinutes, settings]);
+  }, [estimatedDistanceKm, estimatedDurationMinutes, settings, fareRouteContext]);
 
   const estimatedPrice = vehicleType === 'moto' ? motoEstimatedPrice : carEstimatedPrice;
+
+  const perPassengerShare = useMemo(() => {
+    if (estimatedPrice === null) return null;
+    return calculatePerPassengerShare(estimatedPrice, passengerCount, vehicleType);
+  }, [estimatedPrice, passengerCount, vehicleType]);
 
   const handleUseCurrentGpsAsOrigin = async () => {
     setFormError(null);
@@ -698,7 +746,7 @@ export function PassengerWorkspace({
           { id: 'history' as const, label: `Histórico (${rides.length})`, icon: History },
           {
             id: 'notifications' as const,
-            label: `Notificações${unreadCount > 0 ? ` (${unreadCount})` : ''}`,
+            label: 'Notificações',
             icon: Bell,
           },
           { id: 'profile' as const, label: 'Perfil e Ajuda', icon: User },
@@ -709,6 +757,7 @@ export function PassengerWorkspace({
             <button
               key={item.id}
               type="button"
+              data-testid={`passenger-tab-${item.id}`}
               onClick={() => setTab(item.id)}
               className={`min-h-[40px] px-4 rounded-xl text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap ${
                 active
@@ -716,7 +765,17 @@ export function PassengerWorkspace({
                   : 'pm-text-muted hover:opacity-90 pm-card border border-transparent hover:border-[var(--pm-border)]'
               }`}
             >
-              <Icon className="w-4 h-4" />
+              <span className="relative inline-flex items-center justify-center">
+                <Icon className="w-4 h-4" />
+                {item.id === 'notifications' && bellBadgeText && (
+                  <span
+                    data-testid="passenger-tab-notifications-badge"
+                    className="ml-1.5 px-1.5 py-0.5 rounded-full bg-red-500 text-white text-[10px] font-bold leading-none tabular-nums"
+                  >
+                    {bellBadgeText}
+                  </span>
+                )}
+              </span>
               <span>{item.label}</span>
             </button>
           );
@@ -1434,7 +1493,11 @@ export function PassengerWorkspace({
                             : `mín. ${formatBRL(settings.minimumFare)}`}
                         </span>
                       </div>
-                      <p className="text-[11px] pm-text-muted">Até 4 pessoas · Local e viagens</p>
+                      <p className="text-[11px] pm-text-muted">
+                        {carEstimatedPrice !== null && passengerCount > 1
+                          ? `${passengerCount} pessoas · ${formatBRL(carEstimatedPrice / passengerCount)} / passagem`
+                          : 'Até 4 pessoas · Local e viagens'}
+                      </p>
                     </button>
 
                     <button
@@ -1455,7 +1518,7 @@ export function PassengerWorkspace({
                         <span className="font-mono text-xs font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
                           {motoEstimatedPrice !== null
                             ? formatBRL(motoEstimatedPrice)
-                            : `mín. ${formatBRL(settings.motoMinimumFare ?? 7)}`}
+                            : `mín. ${formatBRL(settings.motoMinimumFare ?? 8)}`}
                         </span>
                       </div>
                       <p className="text-[11px] pm-text-muted">1 passageiro · Tarifa econômica</p>
@@ -1540,7 +1603,7 @@ export function PassengerWorkspace({
 
                 {/* Fare Estimation Box */}
                 <div className="p-4 rounded-xl pm-subcard border space-y-1.5">
-                  <div className="flex items-baseline justify-between">
+                  <div className="flex items-baseline justify-between gap-2">
                     <span className="text-xs font-semibold pm-text-muted">
                       {!destCoords
                         ? 'Aguardando destino'
@@ -1548,12 +1611,22 @@ export function PassengerWorkspace({
                           ? 'Calculando rota pelas vias...'
                           : `${VEHICLE_CATEGORY_LABELS[vehicleType]} (${vehicleType === 'moto' ? 1 : passengerCount} ${(vehicleType === 'moto' ? 1 : passengerCount) === 1 ? 'pessoa' : 'pessoas'})`}
                     </span>
-                    <span
-                      data-testid="estimated-fare-value"
-                      className="font-mono text-2xl font-bold tabular-nums"
-                    >
-                      {estimatedPrice !== null ? formatBRL(estimatedPrice) : 'R$ —'}
-                    </span>
+                    <div className="text-right">
+                      <span
+                        data-testid="estimated-fare-value"
+                        className="font-mono text-2xl font-bold tabular-nums block"
+                      >
+                        {estimatedPrice !== null ? formatBRL(estimatedPrice) : 'R$ —'}
+                      </span>
+                      {perPassengerShare !== null && (
+                        <span
+                          data-testid="per-passenger-fare-value"
+                          className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400 tabular-nums"
+                        >
+                          {formatBRL(perPassengerShare)} por passagem ({passengerCount} pessoas)
+                        </span>
+                      )}
+                    </div>
                   </div>
                   <p className="text-[11px] pm-text-muted tabular-nums">
                     {!destCoords || estimatedDistanceKm === null ? (
@@ -1570,12 +1643,21 @@ export function PassengerWorkspace({
                     )}
                   </p>
                   <p className="text-[11px] pm-text-muted tabular-nums">
-                    {vehicleType === 'moto' ? (
+                    {matchedRegionalRoute ? (
                       <>
-                        Mototáxi: Base {formatBRL(settings.motoBaseFare ?? 4)} +{' '}
-                        {formatBRL(settings.motoPricePerKm ?? 1.45)}/km +{' '}
+                        Tabela regional Pirapemas → <strong className="text-[var(--pm-text)]">{matchedRegionalRoute.label}</strong>
+                        {vehicleType === 'moto'
+                          ? ' · Mototáxi (1 passageiro).'
+                          : passengerCount > 1
+                            ? ` · ${passengerCount} pessoas no carro.`
+                            : ' · Carro (1 pessoa).'}
+                      </>
+                    ) : vehicleType === 'moto' ? (
+                      <>
+                        Mototáxi: Base {formatBRL(settings.motoBaseFare ?? 4.5)} +{' '}
+                        {formatBRL(settings.motoPricePerKm ?? 1.6)}/km +{' '}
                         {formatBRL(settings.motoPricePerMinute ?? 0.25)}/min (mín.{' '}
-                        {formatBRL(settings.motoMinimumFare ?? 7)}) · 1 passageiro.
+                        {formatBRL(settings.motoMinimumFare ?? 8)}) · 1 passageiro.
                       </>
                     ) : (
                       <>
@@ -1707,13 +1789,34 @@ export function PassengerWorkspace({
       {/* TAB: NOTIFICATIONS */}
       {tab === 'notifications' && (
         <section className="pm-card border rounded-2xl p-5 sm:p-6 space-y-5">
-          <div>
-            <h2 className="font-display text-lg font-bold">
-              Central de notificações
-            </h2>
-            <p className="text-xs pm-text-muted mt-0.5">
-              Atualizações em tempo real sobre corridas. Notificações são apagadas automaticamente após 24 horas para economizar dados.
-            </p>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="font-display text-lg font-bold">
+                Central de notificações
+              </h2>
+              <p className="text-xs pm-text-muted mt-0.5">
+                Atualizações em tempo real sobre corridas e avisos importantes. Notificações são apagadas automaticamente após 24 horas para economizar dados.
+              </p>
+            </div>
+            {unreadCount > 0 && (
+              <button
+                type="button"
+                data-testid="passenger-mark-all-notifs-btn"
+                onClick={async () => {
+                  const ids = notifications.filter((n) => !n.read).map((n) => n.id);
+                  if (ids.length === 0) return;
+                  if (onMarkAllNotificationsRead) {
+                    await onMarkAllNotificationsRead(ids);
+                  } else {
+                    await Promise.all(ids.map((id) => onMarkNotificationRead(id)));
+                  }
+                }}
+                className="min-h-[38px] px-3.5 rounded-xl border pm-subcard text-xs font-semibold text-[#2563EB] dark:text-blue-400 hover:opacity-90 inline-flex items-center gap-1.5"
+              >
+                <CheckCheck className="w-4 h-4" />
+                <span>Marcar todas como lidas</span>
+              </button>
+            )}
           </div>
 
           <PushNotificationPanel
@@ -1723,14 +1826,15 @@ export function PassengerWorkspace({
             onSendTestPush={onSendTestPush}
           />
 
-          {notifications.length === 0 ? (
+          {sortedNotifications.length === 0 ? (
             <p className="text-sm pm-text-muted py-8 text-center">
               Nenhuma notificação registrada até o momento.
             </p>
           ) : (
             <div className="divide-y divide-[var(--pm-border)]">
-              {notifications.map((notif) => {
+              {sortedNotifications.map((notif) => {
                 const ttlLabel = formatRemainingNotificationTtlBR(notif);
+                const important = isImportantNotification(notif);
                 return (
                 <button
                   key={notif.id}
@@ -1746,7 +1850,15 @@ export function PassengerWorkspace({
                   }`}
                 >
                   <div className="space-y-1">
-                    <p className="text-sm font-semibold">{notif.title}</p>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {important && (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-600 dark:text-amber-300 text-[10px] font-bold">
+                          <Sparkles className="w-2.5 h-2.5" />
+                          Importante
+                        </span>
+                      )}
+                      <p className="text-sm font-semibold">{notif.title}</p>
+                    </div>
                     <p className="text-xs pm-text-muted">{notif.body}</p>
                     <div className="flex flex-wrap items-center gap-2 text-[11px] pm-text-muted">
                       <span>{formatDateTimeBR(notif.createdAt)}</span>
@@ -1893,6 +2005,26 @@ export function PassengerWorkspace({
                   </p>
                 </div>
                 <ThemeToggleButton theme={theme} onToggle={onToggleTheme} variant="surface" />
+              </section>
+            )}
+
+            {onLogout && (
+              <section className="pm-card border rounded-2xl p-5 flex items-center justify-between gap-4">
+                <div>
+                  <h2 className="font-display text-sm font-bold">Conta e sessão</h2>
+                  <p className="text-xs pm-text-muted mt-0.5">
+                    Encerre sua sessão neste aparelho com segurança.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  data-testid="passenger-logout-btn"
+                  onClick={onLogout}
+                  className="min-h-[40px] px-4 rounded-xl border border-red-500/35 bg-red-500/10 text-red-600 dark:text-red-300 text-xs font-bold hover:bg-red-500/15 active:scale-[0.98] transition-all inline-flex items-center gap-2 whitespace-nowrap"
+                >
+                  <LogOut className="w-4 h-4" />
+                  <span>Sair da conta</span>
+                </button>
               </section>
             )}
 
@@ -2111,12 +2243,28 @@ export function PassengerWorkspace({
             <button
               key={item.id}
               type="button"
+              data-testid={`passenger-mobile-tab-${item.id}`}
+              aria-label={
+                item.id === 'notifications' && unreadCount > 0
+                  ? `Avisos (${unreadCount} não lidas)`
+                  : item.label
+              }
               onClick={() => setTab(item.id)}
               className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold active:scale-95 transition-transform ${
                 active ? 'text-blue-400' : 'text-slate-400'
               }`}
             >
-              <Icon className="w-5 h-5" />
+              <span className="relative inline-flex">
+                <Icon className="w-5 h-5" />
+                {item.id === 'notifications' && bellBadgeText && (
+                  <span
+                    data-testid="passenger-mobile-bell-badge"
+                    className="absolute -top-1.5 -right-2.5 min-w-[16px] h-[16px] px-1 rounded-full bg-red-500 text-white text-[9px] font-bold flex items-center justify-center leading-none ring-2 ring-[#0F172A] tabular-nums"
+                  >
+                    {bellBadgeText}
+                  </span>
+                )}
+              </span>
               <span>{item.label}</span>
             </button>
           );

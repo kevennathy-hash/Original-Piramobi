@@ -1,4 +1,42 @@
+import {
+  DEFAULT_CITY_CENTER,
+  DEFAULT_TARIFF_SETTINGS,
+  REGIONAL_INTERCITY_TARIFFS,
+  type RegionalIntercityTariff,
+} from '../constants';
 import type { GeoPointData, RideStatus, TariffSettings, VehicleCategory } from '../types';
+
+export interface FareRouteContext {
+  origin?: Partial<GeoPointData> & Pick<GeoPointData, 'lat' | 'lng'>;
+  destination?: Partial<GeoPointData> & Pick<GeoPointData, 'lat' | 'lng'>;
+}
+
+function normalizeCityToken(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function straightLineKm(
+  a: Pick<GeoPointData, 'lat' | 'lng'>,
+  b: Pick<GeoPointData, 'lat' | 'lng'>
+): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const R = 6371;
+  const dLat = toRad(b.lat - a.lat);
+  const dLng = toRad(b.lng - a.lng);
+  const sinA =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(a.lat)) *
+      Math.cos(toRad(b.lat)) *
+      Math.sin(dLng / 2) *
+      Math.sin(dLng / 2);
+  return R * 2 * Math.atan2(Math.sqrt(sinA), Math.sqrt(1 - sinA));
+}
 
 /**
  * Computes straight-line distance in kilometers between two coordinates using Haversine formula.
@@ -8,18 +46,7 @@ export function calculateHaversineKm(
   origin: Pick<GeoPointData, 'lat' | 'lng'>,
   destination: Pick<GeoPointData, 'lat' | 'lng'>
 ): number {
-  const toRad = (deg: number) => (deg * Math.PI) / 180;
-  const R = 6371;
-  const dLat = toRad(destination.lat - origin.lat);
-  const dLng = toRad(destination.lng - origin.lng);
-  const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos(toRad(origin.lat)) *
-      Math.cos(toRad(destination.lat)) *
-      Math.sin(dLng / 2) *
-      Math.sin(dLng / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  const straightKm = R * c;
+  const straightKm = straightLineKm(origin, destination);
   // Mild urban road approximation factor, rounded to 1 decimal place
   return Math.max(0.5, Number((straightKm * 1.25).toFixed(1)));
 }
@@ -35,8 +62,94 @@ export function estimateDurationMinutesFromKm(distanceKm: number): number {
 }
 
 /**
- * Estimates ride fare in BRL using configurable tariff settings (Car or Moto)
- * and applies an extra percentage surcharge per additional passenger beyond the 1st person (Car only).
+ * Matches a Pirapemas - MA regional intercity corridor benchmark by coordinate proximity or city name.
+ */
+export function matchRegionalIntercityTariff(
+  origin?: Partial<GeoPointData> & Pick<GeoPointData, 'lat' | 'lng'>,
+  destination?: Partial<GeoPointData> & Pick<GeoPointData, 'lat' | 'lng'>
+): RegionalIntercityTariff | null {
+  if (!origin || !destination) return null;
+
+  const originNorm = normalizeCityToken(origin.address || '');
+  const isPirapemasOrigin =
+    straightLineKm(origin, DEFAULT_CITY_CENTER) <= 18 || originNorm.includes('pirapemas');
+  if (!isPirapemasOrigin) return null;
+
+  const destNorm = normalizeCityToken(destination.address || '');
+
+  // 1. Prefer explicit normalized city/alias match in destination address (avoids collision between close neighbors like Matões and Miranda)
+  if (destNorm.length >= 4) {
+    for (const city of REGIONAL_INTERCITY_TARIFFS) {
+      if (city.aliases.some((alias) => destNorm.includes(alias))) {
+        return city;
+      }
+    }
+  }
+
+  // 2. Fallback to the nearest regional city center within 12 km (e.g. map-pin / unnamed address)
+  let closestCity: RegionalIntercityTariff | null = null;
+  let closestKm = Infinity;
+  for (const city of REGIONAL_INTERCITY_TARIFFS) {
+    const dist = straightLineKm(destination, city);
+    if (dist <= 12 && dist < closestKm) {
+      closestKm = dist;
+      closestCity = city;
+    }
+  }
+
+  return closestCity;
+}
+
+/**
+ * Computes the per-passenger split for shared Car rides (2+ passengers). Returns null for 1 person or Moto.
+ */
+export function calculatePerPassengerShare(
+  totalFare: number,
+  passengerCount: number,
+  vehicleCategory: VehicleCategory = 'car'
+): number | null {
+  if (vehicleCategory === 'moto') return null;
+  const clampedPassengers = Math.max(1, Math.min(6, Math.round(passengerCount || 1)));
+  if (clampedPassengers <= 1) return null;
+  return Number((totalFare / clampedPassengers).toFixed(2));
+}
+
+/**
+ * Upgrades an untouched legacy factory tariff document (from earlier PiraMobi versions)
+ * to the updated Pirapemas/Maranhão Car & Moto defaults while preserving any Admin customization.
+ */
+export function migrateLegacyDefaultTariffSettings(settings: TariffSettings): TariffSettings {
+  const isExactLegacyDefaults =
+    Number(settings.baseFare) === 6 &&
+    Number(settings.pricePerKm) === 2.45 &&
+    Number(settings.pricePerMinute ?? 0.42) === 0.42 &&
+    Number(settings.extraPassengerFeePercent ?? 15) === 15 &&
+    Number(settings.minimumFare) === 12 &&
+    Number(settings.motoBaseFare ?? 4) === 4 &&
+    Number(settings.motoPricePerKm ?? 1.45) === 1.45 &&
+    Number(settings.motoPricePerMinute ?? 0.25) === 0.25 &&
+    Number(settings.motoMinimumFare ?? 7) === 7;
+
+  if (!isExactLegacyDefaults) return settings;
+
+  return {
+    ...settings,
+    baseFare: DEFAULT_TARIFF_SETTINGS.baseFare,
+    pricePerKm: DEFAULT_TARIFF_SETTINGS.pricePerKm,
+    pricePerMinute: DEFAULT_TARIFF_SETTINGS.pricePerMinute,
+    extraPassengerFeePercent: DEFAULT_TARIFF_SETTINGS.extraPassengerFeePercent,
+    minimumFare: DEFAULT_TARIFF_SETTINGS.minimumFare,
+    motoBaseFare: DEFAULT_TARIFF_SETTINGS.motoBaseFare,
+    motoPricePerKm: DEFAULT_TARIFF_SETTINGS.motoPricePerKm,
+    motoPricePerMinute: DEFAULT_TARIFF_SETTINGS.motoPricePerMinute,
+    motoMinimumFare: DEFAULT_TARIFF_SETTINGS.motoMinimumFare,
+  };
+}
+
+/**
+ * Estimates ride fare in BRL using configurable tariff settings (Car or Moto),
+ * applying Pirapemas regional corridor benchmarks when applicable and
+ * adjusting proportionally for 2–4+ passengers (Car only).
  */
 export function calculateEstimatedFare(
   distanceKm: number,
@@ -50,18 +163,61 @@ export function calculateEstimatedFare(
   },
   durationMinutes = 0,
   passengerCount = 1,
-  vehicleCategory: VehicleCategory = 'car'
+  vehicleCategory: VehicleCategory = 'car',
+  routeContext?: FareRouteContext
 ): number {
   const safeDist = Math.max(0, distanceKm);
   const safeMin = Math.max(0, durationMinutes);
-
   const isMoto = vehicleCategory === 'moto';
-  const baseFare = isMoto ? (settings.motoBaseFare ?? 4.0) : settings.baseFare;
-  const pricePerKm = isMoto ? (settings.motoPricePerKm ?? 1.45) : settings.pricePerKm;
+  const clampedPassengers = Math.max(1, Math.min(6, Math.round(passengerCount || 1)));
+  const extraFeePct = Math.max(0, settings.extraPassengerFeePercent ?? 0);
+
+  const regionalMatch = matchRegionalIntercityTariff(
+    routeContext?.origin,
+    routeContext?.destination
+  );
+
+  if (regionalMatch) {
+    if (isMoto) {
+      const motoKm = settings.motoPricePerKm ?? DEFAULT_TARIFF_SETTINGS.motoPricePerKm;
+      const motoScale =
+        DEFAULT_TARIFF_SETTINGS.motoPricePerKm > 0
+          ? motoKm / DEFAULT_TARIFF_SETTINGS.motoPricePerKm
+          : 1;
+      return Number((regionalMatch.motoFare * motoScale).toFixed(2));
+    }
+
+    const carScale =
+      DEFAULT_TARIFF_SETTINGS.pricePerKm > 0
+        ? settings.pricePerKm / DEFAULT_TARIFF_SETTINGS.pricePerKm
+        : 1;
+    const baseCar1p = regionalMatch.car1Passenger * carScale;
+
+    if (clampedPassengers === 1) {
+      return Number(baseCar1p.toFixed(2));
+    }
+
+    const isDefaultScaleAndExtra =
+      Math.abs(carScale - 1) < 0.001 &&
+      Math.abs(extraFeePct - DEFAULT_TARIFF_SETTINGS.extraPassengerFeePercent) < 0.001;
+
+    if (regionalMatch.car4Passengers && isDefaultScaleAndExtra) {
+      const step = (regionalMatch.car4Passengers - regionalMatch.car1Passenger) / 3;
+      return Number((regionalMatch.car1Passenger + (clampedPassengers - 1) * step).toFixed(2));
+    }
+
+    const multiplier = 1 + ((clampedPassengers - 1) * extraFeePct) / 100;
+    return Number((baseCar1p * multiplier).toFixed(2));
+  }
+
+  const baseFare = isMoto ? (settings.motoBaseFare ?? DEFAULT_TARIFF_SETTINGS.motoBaseFare) : settings.baseFare;
+  const pricePerKm = isMoto ? (settings.motoPricePerKm ?? DEFAULT_TARIFF_SETTINGS.motoPricePerKm) : settings.pricePerKm;
   const perMin = isMoto
-    ? (settings.motoPricePerMinute ?? 0.25)
+    ? (settings.motoPricePerMinute ?? DEFAULT_TARIFF_SETTINGS.motoPricePerMinute)
     : (settings.pricePerMinute ?? 0);
-  const minimumFare = isMoto ? (settings.motoMinimumFare ?? 7.0) : settings.minimumFare;
+  const minimumFare = isMoto
+    ? (settings.motoMinimumFare ?? DEFAULT_TARIFF_SETTINGS.motoMinimumFare)
+    : settings.minimumFare;
 
   const raw = baseFare + safeDist * pricePerKm + safeMin * perMin;
   const baseSinglePerson = Math.max(minimumFare, raw);
@@ -70,9 +226,7 @@ export function calculateEstimatedFare(
     return Number(baseSinglePerson.toFixed(2));
   }
 
-  const clampedPassengers = Math.max(1, Math.min(6, Math.round(passengerCount || 1)));
   const extraPassengers = clampedPassengers - 1;
-  const extraFeePct = Math.max(0, settings.extraPassengerFeePercent ?? 0);
   const multiplier = 1 + (extraPassengers * extraFeePct) / 100;
 
   return Number((baseSinglePerson * multiplier).toFixed(2));

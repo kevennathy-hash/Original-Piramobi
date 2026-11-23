@@ -350,7 +350,8 @@ service cloud.firestore {
           'proximityAlertMeters', 'arrivalRadiusMeters', 'maxGpsAccuracyMeters',
           'distantUpdateIntervalSeconds', 'nearUpdateIntervalSeconds', 'inProgressUpdateIntervalSeconds',
           'minDisplacementMeters', 'arrivalConsecutiveReadings', 'staleLocationThresholdSeconds',
-          'maxPlausibleSpeedMps', 'updatedAt'
+          'maxPlausibleSpeedMps', 'commissionPercent', 'companyPixKey', 'companyPixReceiverName',
+          'maintenanceMode', 'maintenanceMessage', 'maintenanceUpdatedBy', 'updatedAt'
         ]) &&
         data.baseFare is number && data.baseFare >= 0 && data.baseFare <= 500 &&
         data.pricePerKm is number && data.pricePerKm >= 0 && data.pricePerKm <= 100 &&
@@ -373,7 +374,13 @@ service cloud.firestore {
         (!('minDisplacementMeters' in data) || (data.minDisplacementMeters is number && data.minDisplacementMeters >= 5 && data.minDisplacementMeters <= 200)) &&
         (!('arrivalConsecutiveReadings' in data) || (data.arrivalConsecutiveReadings is number && data.arrivalConsecutiveReadings >= 1 && data.arrivalConsecutiveReadings <= 5)) &&
         (!('staleLocationThresholdSeconds' in data) || (data.staleLocationThresholdSeconds is number && data.staleLocationThresholdSeconds >= 15 && data.staleLocationThresholdSeconds <= 180)) &&
-        (!('maxPlausibleSpeedMps' in data) || (data.maxPlausibleSpeedMps is number && data.maxPlausibleSpeedMps >= 15 && data.maxPlausibleSpeedMps <= 80));
+        (!('maxPlausibleSpeedMps' in data) || (data.maxPlausibleSpeedMps is number && data.maxPlausibleSpeedMps >= 15 && data.maxPlausibleSpeedMps <= 80)) &&
+        (!('commissionPercent' in data) || (data.commissionPercent is number && data.commissionPercent >= 0 && data.commissionPercent <= 50)) &&
+        (!('companyPixKey' in data) || (data.companyPixKey is string && data.companyPixKey.size() <= 140)) &&
+        (!('companyPixReceiverName' in data) || (data.companyPixReceiverName is string && data.companyPixReceiverName.size() <= 100)) &&
+        (!('maintenanceMode' in data) || data.maintenanceMode is bool) &&
+        (!('maintenanceMessage' in data) || (data.maintenanceMessage is string && data.maintenanceMessage.size() <= 300)) &&
+        (!('maintenanceUpdatedBy' in data) || (data.maintenanceUpdatedBy is string && data.maintenanceUpdatedBy.size() <= 128));
     }
 
     function isValidRideTracking(data, rideId) {
@@ -444,6 +451,82 @@ service cloud.firestore {
         (fromStatus == 'driver_nearby' && toStatus in ['driver_arrived', 'in_progress']) ||
         (fromStatus == 'driver_arrived' && toStatus == 'in_progress') ||
         (fromStatus == 'in_progress' && toStatus == 'completed');
+    }
+
+    function isValidDriverCommission(data, commissionId) {
+      return data.keys().hasAll([
+          'id', 'rideId', 'driverId', 'driverName', 'originAddress', 'destinationAddress',
+          'paymentMethod', 'competenceMonth', 'rideCompletedAt', 'grossAmount',
+          'commissionRate', 'commissionAmount', 'netAmount', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'rideId', 'driverId', 'driverName', 'passengerName',
+          'originAddress', 'destinationAddress', 'vehicleType', 'paymentMethod',
+          'competenceMonth', 'rideCompletedAt', 'grossAmount', 'commissionRate',
+          'commissionAmount', 'netAmount', 'status', 'driverReportedPaidAt',
+          'driverPaymentNote', 'paidAt', 'confirmedBy', 'confirmedByName',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.id == commissionId &&
+        data.id == ('comm_' + data.rideId) &&
+        isValidId(data.id) &&
+        isValidId(data.rideId) &&
+        isValidId(data.driverId) &&
+        isValidString(data.driverName, 1, 100) &&
+        (!('passengerName' in data) || (data.passengerName is string && data.passengerName.size() <= 100)) &&
+        isValidString(data.originAddress, 1, 240) &&
+        isValidString(data.destinationAddress, 1, 240) &&
+        (!('vehicleType' in data) || data.vehicleType in ['car', 'moto']) &&
+        data.paymentMethod in ['cash', 'pix'] &&
+        data.competenceMonth is string &&
+        data.competenceMonth.matches('^20[0-9]{2}-(0[1-9]|1[0-2])$') &&
+        data.rideCompletedAt is timestamp &&
+        data.grossAmount is number && data.grossAmount >= 0 && data.grossAmount <= 25000 &&
+        data.commissionRate is number && data.commissionRate >= 0 && data.commissionRate <= 50 &&
+        data.commissionAmount is number && data.commissionAmount >= 0 && data.commissionAmount <= 12500 &&
+        data.netAmount is number && data.netAmount >= 0 && data.netAmount <= 25000 &&
+        data.commissionAmount + data.netAmount >= data.grossAmount - 0.05 &&
+        data.commissionAmount + data.netAmount <= data.grossAmount + 0.05 &&
+        data.status in ['pending', 'awaiting_confirmation', 'paid'] &&
+        (!('driverReportedPaidAt' in data) || data.driverReportedPaidAt is timestamp) &&
+        (!('driverPaymentNote' in data) || (data.driverPaymentNote is string && data.driverPaymentNote.size() <= 240)) &&
+        (!('paidAt' in data) || data.paidAt is timestamp) &&
+        (!('confirmedBy' in data) || (data.confirmedBy is string && data.confirmedBy.size() <= 128)) &&
+        (!('confirmedByName' in data) || (data.confirmedByName is string && data.confirmedByName.size() <= 100)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDriverMonthlyStatement(data, statementId) {
+      return data.keys().hasAll([
+          'id', 'driverId', 'driverName', 'competenceMonth', 'closed', 'completedRidesCount',
+          'grossTotal', 'commissionRateSnapshot', 'commissionTotal', 'paidCommissionTotal',
+          'awaitingConfirmationTotal', 'pendingCommissionTotal', 'netTotal', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'driverId', 'driverName', 'competenceMonth', 'closed', 'closedAt',
+          'completedRidesCount', 'grossTotal', 'commissionRateSnapshot', 'commissionTotal',
+          'paidCommissionTotal', 'awaitingConfirmationTotal', 'pendingCommissionTotal',
+          'netTotal', 'updatedAt'
+        ]) &&
+        data.id == statementId &&
+        data.id == ('stmt_' + data.driverId + '_' + data.competenceMonth) &&
+        isValidId(data.id) &&
+        isValidId(data.driverId) &&
+        isValidString(data.driverName, 1, 100) &&
+        data.competenceMonth is string &&
+        data.competenceMonth.matches('^20[0-9]{2}-(0[1-9]|1[0-2])$') &&
+        data.closed is bool &&
+        (!('closedAt' in data) || data.closedAt is timestamp) &&
+        data.completedRidesCount is number && data.completedRidesCount >= 0 && data.completedRidesCount <= 100000 &&
+        data.grossTotal is number && data.grossTotal >= 0 &&
+        data.commissionRateSnapshot is number && data.commissionRateSnapshot >= 0 && data.commissionRateSnapshot <= 50 &&
+        data.commissionTotal is number && data.commissionTotal >= 0 &&
+        data.paidCommissionTotal is number && data.paidCommissionTotal >= 0 &&
+        data.awaitingConfirmationTotal is number && data.awaitingConfirmationTotal >= 0 &&
+        data.pendingCommissionTotal is number && data.pendingCommissionTotal >= 0 &&
+        data.netTotal is number && data.netTotal >= 0 &&
+        data.updatedAt is timestamp;
     }
 
     // --- Collection Rules ---
@@ -902,11 +985,94 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
-    // Global Settings (tariffs, expiration & GPS proximity thresholds)
+    // Global Settings (tariffs, commission, expiration & GPS proximity thresholds)
     match /settings/{settingId} {
       allow get: if isValidId(settingId) && isSignedIn();
       allow list: if isAdmin();
       allow create, update: if isAdmin() && isValidId(settingId) && isValidSettings(incoming());
+      allow delete: if false;
+    }
+
+    // Permanent Driver Commission Ledger (10% platform commission per completed ride; never auto-deleted)
+    match /driverCommissions/{commissionId} {
+      allow get: if isValidId(commissionId) && (isAdmin() || (isSignedIn() && existing().driverId == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.driverId == request.auth.uid);
+      allow create: if isSignedIn() &&
+        isValidId(commissionId) &&
+        !exists(/databases/$(database)/documents/driverCommissions/$(commissionId)) &&
+        isValidDriverCommission(incoming(), commissionId) &&
+        incoming().status == 'pending' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            incoming().driverId == request.auth.uid &&
+            exists(/databases/$(database)/documents/rides/$(incoming().rideId)) &&
+            get(/databases/$(database)/documents/rides/$(incoming().rideId)).data.status == 'completed' &&
+            get(/databases/$(database)/documents/rides/$(incoming().rideId)).data.driverId == request.auth.uid
+          )
+        );
+      allow update: if isSignedIn() &&
+        isValidId(commissionId) &&
+        isValidDriverCommission(incoming(), commissionId) &&
+        incoming().id == existing().id &&
+        incoming().rideId == existing().rideId &&
+        incoming().driverId == existing().driverId &&
+        incoming().competenceMonth == existing().competenceMonth &&
+        incoming().grossAmount == existing().grossAmount &&
+        incoming().commissionRate == existing().commissionRate &&
+        incoming().commissionAmount == existing().commissionAmount &&
+        incoming().netAmount == existing().netAmount &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            existing().driverId == request.auth.uid &&
+            existing().status == 'pending' &&
+            incoming().status == 'awaiting_confirmation' &&
+            incoming().driverReportedPaidAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'driverReportedPaidAt', 'driverPaymentNote', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if false;
+    }
+
+    // Consolidated Monthly Statements per Driver (YYYY-MM)
+    match /driverMonthlyStatements/{statementId} {
+      allow get: if isValidId(statementId) && (isAdmin() || (isSignedIn() && existing().driverId == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.driverId == request.auth.uid);
+      allow create: if isSignedIn() &&
+        isValidId(statementId) &&
+        isValidDriverMonthlyStatement(incoming(), statementId) &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (incoming().driverId == request.auth.uid && incoming().paidCommissionTotal == 0)
+        );
+      allow update: if isSignedIn() &&
+        isValidId(statementId) &&
+        isValidDriverMonthlyStatement(incoming(), statementId) &&
+        incoming().id == existing().id &&
+        incoming().driverId == existing().driverId &&
+        incoming().competenceMonth == existing().competenceMonth &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            existing().driverId == request.auth.uid &&
+            incoming().paidCommissionTotal == existing().paidCommissionTotal &&
+            (
+              !existing().closed ||
+              (
+                incoming().closed == true &&
+                incoming().completedRidesCount == existing().completedRidesCount &&
+                incoming().grossTotal == existing().grossTotal &&
+                incoming().commissionTotal == existing().commissionTotal &&
+                incoming().netTotal == existing().netTotal
+              )
+            )
+          )
+        );
       allow delete: if false;
     }
   }

@@ -5,9 +5,11 @@ import {
   Ban,
   BellRing,
   Car,
+  Check,
   CheckCircle2,
   ClipboardList,
   Database,
+  Download,
   FileWarning,
   RefreshCw,
   Send,
@@ -18,15 +20,26 @@ import {
   Star,
   UserCheck,
   Users,
+  Wallet,
+  Wrench,
   XCircle,
 } from 'lucide-react';
 import { FirebaseMonitoringPanel } from '../../components/FirebaseMonitoringPanel';
-import { RIDE_STATUS_LABELS, VEHICLE_CATEGORY_LABELS } from '../../constants';
+import {
+  DEFAULT_CITY_CENTER,
+  DEFAULT_TARIFF_SETTINGS,
+  MARANHAO_DESTINATIONS,
+  REGIONAL_INTERCITY_TARIFFS,
+  RIDE_STATUS_LABELS,
+  VEHICLE_CATEGORY_LABELS,
+} from '../../constants';
 import type { PushTargetAudience } from '../../services/oneSignalTargeting';
 import type {
   AdminAuditLog,
   AppEnvironmentMode,
   DriverApprovalStatus,
+  DriverCommissionRecord,
+  DriverMonthlyStatement,
   DriverProfile,
   FirebaseCollectionCount,
   ModerationPenaltyType,
@@ -46,6 +59,14 @@ import {
   normalizeDriverApprovalStatus,
 } from '../../utils/driverApproval';
 import {
+  buildCommissionLedgerCsv,
+  COMMISSION_STATUS_LABELS,
+  DEFAULT_COMMISSION_PERCENT,
+  formatCompetenceMonthLabelBR,
+  formatCurrencyBRL,
+  summarizeDriversForAdmin,
+} from '../../utils/driverFinance';
+import {
   filterReports,
   PENALTY_TYPE_LABELS,
   REPORT_CATEGORY_LABELS,
@@ -55,6 +76,8 @@ import {
 } from '../../utils/moderation';
 import {
   calculateEstimatedFare,
+  calculateHaversineKm,
+  estimateDurationMinutesFromKm,
   formatBRL,
   formatDateTimeBR,
   isActiveRideStatus,
@@ -72,10 +95,12 @@ import {
   DEFAULT_NEAR_INTERVAL_SEC,
   DEFAULT_STALE_LOCATION_THRESHOLD_SEC,
 } from '../../utils/smartRideTracking';
+import { DEFAULT_MAINTENANCE_MESSAGE } from '../../utils/appAccessMode';
 
 type AdminTab =
   | 'overview'
   | 'approvals'
+  | 'finance'
   | 'monitoring'
   | 'reports'
   | 'rides'
@@ -94,6 +119,8 @@ interface AdminWorkspaceProps {
   ratings: RatingRecord[];
   reports: ReportRecord[];
   auditLogs: AdminAuditLog[];
+  commissions?: DriverCommissionRecord[];
+  monthlyStatements?: DriverMonthlyStatement[];
   settings: TariffSettings;
   onUpdateSettings: (next: TariffSettings) => Promise<void>;
   onToggleUserActive: (uid: string, active: boolean) => Promise<void>;
@@ -125,6 +152,11 @@ interface AdminWorkspaceProps {
     title: string;
     body: string;
   }) => Promise<{ ok: boolean; message: string }>;
+  onConfirmCommissionPayment?: (params: {
+    commissionIds: string[];
+    driverId: string;
+    driverName: string;
+  }) => Promise<void>;
 }
 
 function toLocalDatetimeInputValue(date: Date): string {
@@ -142,6 +174,8 @@ export function AdminWorkspace({
   ratings,
   reports,
   auditLogs,
+  commissions = [],
+  monthlyStatements = [],
   settings,
   onUpdateSettings,
   onToggleUserActive,
@@ -149,6 +183,7 @@ export function AdminWorkspace({
   onUpdateReportReview,
   onApplyModerationPenalty,
   onSendBroadcastPush,
+  onConfirmCommissionPayment,
 }: AdminWorkspaceProps) {
   const [tab, setTab] = useState<AdminTab>('overview');
   const [rideFilter, setRideFilter] = useState<'all' | 'active' | 'completed' | 'cancelled'>('all');
@@ -191,18 +226,24 @@ export function AdminWorkspace({
   // Settings form
   const [baseFare, setBaseFare] = useState(String(settings.baseFare));
   const [pricePerKm, setPricePerKm] = useState(String(settings.pricePerKm));
-  const [pricePerMinute, setPricePerMinute] = useState(String(settings.pricePerMinute ?? 0.42));
+  const [pricePerMinute, setPricePerMinute] = useState(
+    String(settings.pricePerMinute ?? DEFAULT_TARIFF_SETTINGS.pricePerMinute)
+  );
   const [extraPassengerFeePercent, setExtraPassengerFeePercent] = useState(
-    String(settings.extraPassengerFeePercent ?? 15)
+    String(settings.extraPassengerFeePercent ?? DEFAULT_TARIFF_SETTINGS.extraPassengerFeePercent)
   );
   const [minimumFare, setMinimumFare] = useState(String(settings.minimumFare));
-  const [motoBaseFare, setMotoBaseFare] = useState(String(settings.motoBaseFare ?? 4.0));
-  const [motoPricePerKm, setMotoPricePerKm] = useState(String(settings.motoPricePerKm ?? 1.45));
+  const [motoBaseFare, setMotoBaseFare] = useState(
+    String(settings.motoBaseFare ?? DEFAULT_TARIFF_SETTINGS.motoBaseFare)
+  );
+  const [motoPricePerKm, setMotoPricePerKm] = useState(
+    String(settings.motoPricePerKm ?? DEFAULT_TARIFF_SETTINGS.motoPricePerKm)
+  );
   const [motoPricePerMinute, setMotoPricePerMinute] = useState(
-    String(settings.motoPricePerMinute ?? 0.25)
+    String(settings.motoPricePerMinute ?? DEFAULT_TARIFF_SETTINGS.motoPricePerMinute)
   );
   const [motoMinimumFare, setMotoMinimumFare] = useState(
-    String(settings.motoMinimumFare ?? 7.0)
+    String(settings.motoMinimumFare ?? DEFAULT_TARIFF_SETTINGS.motoMinimumFare)
   );
   const [searchRadius, setSearchRadius] = useState(String(settings.searchRadius));
   const [expirationSec, setExpirationSec] = useState(String(settings.requestExpirationSeconds));
@@ -233,9 +274,45 @@ export function AdminWorkspace({
   const [staleLocationThresholdSeconds, setStaleLocationThresholdSeconds] = useState(
     String(settings.staleLocationThresholdSeconds ?? DEFAULT_STALE_LOCATION_THRESHOLD_SEC)
   );
+  const [commissionPercent, setCommissionPercent] = useState(
+    String(settings.commissionPercent ?? DEFAULT_COMMISSION_PERCENT)
+  );
+  const [companyPixReceiverName, setCompanyPixReceiverName] = useState(
+    settings.companyPixReceiverName ?? 'PiraMobi Mobilidade Urbana'
+  );
+  const [companyPixKey, setCompanyPixKey] = useState(
+    settings.companyPixKey ?? 'financeiro@piramobi.app'
+  );
+  const [maintenanceMessage, setMaintenanceMessage] = useState(
+    settings.maintenanceMessage ?? DEFAULT_MAINTENANCE_MESSAGE
+  );
+  const [togglingMaintenance, setTogglingMaintenance] = useState(false);
+  const [maintenanceFeedback, setMaintenanceFeedback] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
+  // Finance management state
+  const [financeDriverFilter, setFinanceDriverFilter] = useState<
+    'all' | 'awaiting' | 'pending' | 'settled'
+  >('all');
+  const [financeMonthFilter, setFinanceMonthFilter] = useState<string>('ALL');
+  const [busyFinanceDriverId, setBusyFinanceDriverId] = useState<string | null>(null);
+  const [financeFeedback, setFinanceFeedback] = useState<string | null>(null);
+
   React.useEffect(() => {
+    setBaseFare(String(settings.baseFare));
+    setPricePerKm(String(settings.pricePerKm));
+    setPricePerMinute(String(settings.pricePerMinute ?? DEFAULT_TARIFF_SETTINGS.pricePerMinute));
+    setExtraPassengerFeePercent(
+      String(settings.extraPassengerFeePercent ?? DEFAULT_TARIFF_SETTINGS.extraPassengerFeePercent)
+    );
+    setMinimumFare(String(settings.minimumFare));
+    setMotoBaseFare(String(settings.motoBaseFare ?? DEFAULT_TARIFF_SETTINGS.motoBaseFare));
+    setMotoPricePerKm(String(settings.motoPricePerKm ?? DEFAULT_TARIFF_SETTINGS.motoPricePerKm));
+    setMotoPricePerMinute(
+      String(settings.motoPricePerMinute ?? DEFAULT_TARIFF_SETTINGS.motoPricePerMinute)
+    );
+    setMotoMinimumFare(String(settings.motoMinimumFare ?? DEFAULT_TARIFF_SETTINGS.motoMinimumFare));
+    setSearchRadius(String(settings.searchRadius));
     setExpirationSec(String(settings.requestExpirationSeconds));
     setProximityAlertMeters(
       String(settings.proximityAlertMeters ?? DEFAULT_PROXIMITY_ALERT_METERS)
@@ -264,7 +341,21 @@ export function AdminWorkspace({
     setStaleLocationThresholdSeconds(
       String(settings.staleLocationThresholdSeconds ?? DEFAULT_STALE_LOCATION_THRESHOLD_SEC)
     );
+    setCommissionPercent(String(settings.commissionPercent ?? DEFAULT_COMMISSION_PERCENT));
+    setCompanyPixReceiverName(settings.companyPixReceiverName ?? 'PiraMobi Mobilidade Urbana');
+    setCompanyPixKey(settings.companyPixKey ?? 'financeiro@piramobi.app');
+    setMaintenanceMessage(settings.maintenanceMessage ?? DEFAULT_MAINTENANCE_MESSAGE);
   }, [
+    settings.baseFare,
+    settings.pricePerKm,
+    settings.pricePerMinute,
+    settings.extraPassengerFeePercent,
+    settings.minimumFare,
+    settings.motoBaseFare,
+    settings.motoPricePerKm,
+    settings.motoPricePerMinute,
+    settings.motoMinimumFare,
+    settings.searchRadius,
     settings.requestExpirationSeconds,
     settings.proximityAlertMeters,
     settings.arrivalRadiusMeters,
@@ -275,6 +366,10 @@ export function AdminWorkspace({
     settings.minDisplacementMeters,
     settings.arrivalConsecutiveReadings,
     settings.staleLocationThresholdSeconds,
+    settings.commissionPercent,
+    settings.companyPixReceiverName,
+    settings.companyPixKey,
+    settings.maintenanceMessage,
   ]);
 
   const metrics = useMemo(() => {
@@ -365,6 +460,18 @@ export function AdminWorkspace({
         count: auditLogs.length,
         available: true,
       },
+      {
+        collection: 'driverCommissions',
+        label: 'Comissões (driverCommissions)',
+        count: commissions.length,
+        available: true,
+      },
+      {
+        collection: 'driverMonthlyStatements',
+        label: 'Fechamentos Mensais (driverMonthlyStatements)',
+        count: monthlyStatements.length,
+        available: true,
+      },
     ],
     [
       users.length,
@@ -375,8 +482,108 @@ export function AdminWorkspace({
       ratings.length,
       reports.length,
       auditLogs.length,
+      commissions.length,
+      monthlyStatements.length,
     ]
   );
+
+  const financeOverview = useMemo(
+    () =>
+      summarizeDriversForAdmin({
+        drivers,
+        records: commissions,
+        competenceMonthFilter: financeMonthFilter === 'ALL' ? undefined : financeMonthFilter,
+      }),
+    [drivers, commissions, financeMonthFilter]
+  );
+
+  const financeMonths = useMemo(() => {
+    const s = new Set<string>();
+    for (const c of commissions) s.add(c.competenceMonth);
+    for (const st of monthlyStatements) s.add(st.competenceMonth);
+    return Array.from(s).sort((a, b) => b.localeCompare(a));
+  }, [commissions, monthlyStatements]);
+
+  const filteredFinanceDrivers = useMemo(() => {
+    return financeOverview.drivers.filter((d) => {
+      if (financeDriverFilter === 'awaiting') return d.awaitingConfirmationCommission > 0;
+      if (financeDriverFilter === 'pending') return d.pendingCommission > 0;
+      if (financeDriverFilter === 'settled') {
+        return d.pendingCommission === 0 && d.awaitingConfirmationCommission === 0 && d.commissionTotal > 0;
+      }
+      return true;
+    });
+  }, [financeOverview.drivers, financeDriverFilter]);
+
+  const handleConfirmDriverPix = async (driverId: string, driverName: string, mode: 'awaiting' | 'all_unpaid') => {
+    if (!onConfirmCommissionPayment) return;
+    setFinanceFeedback(null);
+    const matching = commissions.filter((c) => {
+      if (c.driverId !== driverId) return false;
+      if (financeMonthFilter !== 'ALL' && c.competenceMonth !== financeMonthFilter) return false;
+      if (mode === 'awaiting') return c.status === 'awaiting_confirmation';
+      return c.status === 'pending' || c.status === 'awaiting_confirmation';
+    });
+    if (matching.length === 0) return;
+
+    setBusyFinanceDriverId(driverId);
+    try {
+      await onConfirmCommissionPayment({
+        commissionIds: matching.map((c) => c.id),
+        driverId,
+        driverName,
+      });
+      const totalAmt = matching.reduce((s, c) => s + c.commissionAmount, 0);
+      setFinanceFeedback(
+        `Recebimento Pix de ${formatCurrencyBRL(totalAmt)} confirmado para ${driverName} (${matching.length} lançamento(s)).`
+      );
+    } finally {
+      setBusyFinanceDriverId(null);
+    }
+  };
+
+  const handleExportFinanceCsv = () => {
+    const targetRecords =
+      financeMonthFilter === 'ALL'
+        ? commissions
+        : commissions.filter((c) => c.competenceMonth === financeMonthFilter);
+    const csv = buildCommissionLedgerCsv(targetRecords);
+    const blob = new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `piramobi-comissoes-${financeMonthFilter === 'ALL' ? 'completo' : financeMonthFilter}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    setFinanceFeedback(`Relatório CSV exportado (${targetRecords.length} lançamento(s)).`);
+  };
+
+  const isMaintenanceActive = Boolean(settings.maintenanceMode);
+
+  const handleToggleMaintenance = async () => {
+    setMaintenanceFeedback(null);
+    setTogglingMaintenance(true);
+    const nextEnabled = !isMaintenanceActive;
+    try {
+      await onUpdateSettings({
+        ...settings,
+        maintenanceMode: nextEnabled,
+        maintenanceMessage:
+          maintenanceMessage.trim().slice(0, 300) || DEFAULT_MAINTENANCE_MESSAGE,
+      });
+      setMaintenanceFeedback(
+        nextEnabled
+          ? 'Modo Manutenção ativado: telas de passageiro e motorista agora exibem o aviso de manutenção/atualização.'
+          : 'Modo Manutenção desativado: passageiro e motorista voltaram ao funcionamento normal.'
+      );
+    } catch {
+      setMaintenanceFeedback('Não foi possível alterar o Modo Manutenção agora. Tente novamente.');
+    } finally {
+      setTogglingMaintenance(false);
+    }
+  };
 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -409,9 +616,30 @@ export function AdminWorkspace({
         Number(arrivalConsecutiveReadings) || DEFAULT_ARRIVAL_CONSECUTIVE_READINGS,
       staleLocationThresholdSeconds:
         Number(staleLocationThresholdSeconds) || DEFAULT_STALE_LOCATION_THRESHOLD_SEC,
+      commissionPercent: Math.min(50, Math.max(0, Number(commissionPercent) || DEFAULT_COMMISSION_PERCENT)),
+      companyPixReceiverName: companyPixReceiverName.trim() || 'PiraMobi Mobilidade Urbana',
+      companyPixKey: companyPixKey.trim() || 'financeiro@piramobi.app',
+      maintenanceMode: isMaintenanceActive,
+      maintenanceMessage:
+        maintenanceMessage.trim().slice(0, 300) || DEFAULT_MAINTENANCE_MESSAGE,
     });
     setSavedNotice(
-      'Configurações de tarifas (Carro e Moto), expiração e rastreamento adaptativo GPS atualizadas com sucesso.'
+      'Configurações de tarifas (Carro e Moto), comissão Pix, manutenção e rastreamento GPS atualizadas com sucesso.'
+    );
+  };
+
+  const handleApplyRegionalTariffDefaults = () => {
+    setBaseFare(String(DEFAULT_TARIFF_SETTINGS.baseFare));
+    setPricePerKm(String(DEFAULT_TARIFF_SETTINGS.pricePerKm));
+    setPricePerMinute(String(DEFAULT_TARIFF_SETTINGS.pricePerMinute));
+    setExtraPassengerFeePercent(String(DEFAULT_TARIFF_SETTINGS.extraPassengerFeePercent));
+    setMinimumFare(String(DEFAULT_TARIFF_SETTINGS.minimumFare));
+    setMotoBaseFare(String(DEFAULT_TARIFF_SETTINGS.motoBaseFare));
+    setMotoPricePerKm(String(DEFAULT_TARIFF_SETTINGS.motoPricePerKm));
+    setMotoPricePerMinute(String(DEFAULT_TARIFF_SETTINGS.motoPricePerMinute));
+    setMotoMinimumFare(String(DEFAULT_TARIFF_SETTINGS.motoMinimumFare));
+    setSavedNotice(
+      'Valores padrão regionais (Carro e Moto) preenchidos. Clique em "Salvar configurações" para gravar.'
     );
   };
 
@@ -582,6 +810,87 @@ export function AdminWorkspace({
 
   return (
     <div className="space-y-6 pb-12">
+      {/* Admin Control Strip: Maintenance Mode Toggle & Admin-Only Mode Switcher */}
+      <div
+        className={`rounded-2xl border p-4 space-y-3 transition-colors ${
+          isMaintenanceActive
+            ? 'bg-amber-500/10 border-amber-500/40'
+            : 'pm-card'
+        }`}
+      >
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div
+              className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border ${
+                isMaintenanceActive
+                  ? 'bg-amber-500/20 border-amber-500/40 text-amber-500'
+                  : 'pm-subcard text-[#2563EB] dark:text-blue-400'
+              }`}
+            >
+              <Wrench className="w-5 h-5" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="font-display text-sm font-bold">
+                  {isMaintenanceActive
+                    ? 'Manutenção ATIVA no aplicativo'
+                    : 'Controle de Manutenção'}
+                </p>
+                <span
+                  data-testid="admin-maintenance-status"
+                  className={`text-[11px] font-bold px-2 py-0.5 rounded-md ${
+                    isMaintenanceActive
+                      ? 'bg-amber-500 text-slate-950'
+                      : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300'
+                  }`}
+                >
+                  {isMaintenanceActive ? 'Ativada' : 'Operação normal'}
+                </span>
+              </div>
+              <p className="text-xs pm-text-muted mt-0.5 leading-relaxed">
+                {isMaintenanceActive
+                  ? 'As telas de Passageiro e Motorista estão mostrando que o aplicativo está em manutenção ou atualização.'
+                  : 'Ao ativar, passageiros e motoristas ficam impedidos de operar e veem o aviso de manutenção/atualização.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              data-testid="admin-maintenance-toggle-btn"
+              disabled={togglingMaintenance}
+              onClick={() => {
+                void handleToggleMaintenance();
+              }}
+              className={`min-h-[40px] px-4 rounded-xl text-xs font-bold flex items-center gap-2 transition-colors whitespace-nowrap disabled:opacity-60 ${
+                isMaintenanceActive
+                  ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                  : 'bg-amber-500 hover:bg-amber-600 text-slate-950'
+              }`}
+            >
+              <Wrench className="w-4 h-4 shrink-0" />
+              <span>
+                {togglingMaintenance
+                  ? 'Atualizando...'
+                  : isMaintenanceActive
+                    ? 'Desativar Manutenção'
+                    : 'Manutenção'}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        {maintenanceFeedback && (
+          <p
+            role="status"
+            className="text-xs font-medium px-3 py-2 rounded-xl pm-subcard border"
+          >
+            {maintenanceFeedback}
+          </p>
+        )}
+      </div>
+
       {/* Admin Sub-Nav */}
       <div className="flex flex-wrap items-center gap-2 border-b pm-divider pb-3">
         {[
@@ -591,6 +900,12 @@ export function AdminWorkspace({
             label: 'Aprovação de Motoristas',
             icon: UserCheck,
             badge: metrics.pendingDrivers,
+          },
+          {
+            id: 'finance' as const,
+            label: 'Financeiro & Comissões',
+            icon: Wallet,
+            badge: financeOverview.totals.driversAwaitingCount,
           },
           {
             id: 'monitoring' as const,
@@ -899,6 +1214,284 @@ export function AdminWorkspace({
             </div>
           )}
         </section>
+      )}
+
+      {/* TAB: FINANCE & COMMISSIONS */}
+      {tab === 'finance' && (
+        <div className="space-y-6" data-testid="admin-finance-panel">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="pm-card border rounded-2xl p-4 sm:p-5">
+              <p className="text-xs pm-text-muted">Volume bruto movimentado</p>
+              <p className="font-mono text-xl sm:text-2xl font-bold text-blue-600 dark:text-blue-400 tabular-nums mt-1">
+                {formatCurrencyBRL(financeOverview.totals.grossTotal)}
+              </p>
+              <p className="text-[11px] pm-text-muted mt-1">
+                {financeOverview.totals.ridesCount} corrida(s) concluída(s)
+              </p>
+            </div>
+            <div className="pm-card border rounded-2xl p-4 sm:p-5">
+              <p className="text-xs pm-text-muted">
+                Comissão total ({settings.commissionPercent ?? DEFAULT_COMMISSION_PERCENT}%)
+              </p>
+              <p className="font-mono text-xl sm:text-2xl font-bold tabular-nums mt-1">
+                {formatCurrencyBRL(financeOverview.totals.commissionTotal)}
+              </p>
+              <p className="text-[11px] pm-text-muted mt-1">
+                Líquido motoristas: {formatCurrencyBRL(financeOverview.totals.netTotal)}
+              </p>
+            </div>
+            <div className="pm-card border rounded-2xl p-4 sm:p-5">
+              <p className="text-xs pm-text-muted">Arrecadado (Pix confirmado)</p>
+              <p className="font-mono text-xl sm:text-2xl font-bold text-emerald-600 dark:text-emerald-400 tabular-nums mt-1">
+                {formatCurrencyBRL(financeOverview.totals.paidCommission)}
+              </p>
+              <p className="text-[11px] pm-text-muted mt-1">Repasses já quitados</p>
+            </div>
+            <div className="pm-card border rounded-2xl p-4 sm:p-5">
+              <p className="text-xs pm-text-muted">A receber / Em conferência</p>
+              <p className="font-mono text-xl sm:text-2xl font-bold text-orange-600 dark:text-orange-400 tabular-nums mt-1">
+                {formatCurrencyBRL(
+                  financeOverview.totals.pendingCommission +
+                    financeOverview.totals.awaitingConfirmationCommission
+                )}
+              </p>
+              <p className="text-[11px] pm-text-muted mt-1">
+                Em conferência: {formatCurrencyBRL(financeOverview.totals.awaitingConfirmationCommission)}
+              </p>
+            </div>
+          </div>
+
+          <section className="pm-card border rounded-2xl p-5 sm:p-6 space-y-4">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-lg font-bold flex items-center gap-2">
+                  <Wallet className="w-5 h-5 text-blue-600 dark:text-blue-400" />
+                  Controle de comissões por motorista
+                </h2>
+                <p className="text-xs pm-text-muted mt-0.5">
+                  Confira comprovantes Pix informados pelos motoristas antes de confirmar a quitação.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  aria-label="Filtrar financeiro por competência"
+                  value={financeMonthFilter}
+                  onChange={(e) => setFinanceMonthFilter(e.target.value)}
+                  className="min-h-[38px] px-3 rounded-xl border pm-input text-xs font-semibold"
+                >
+                  <option value="ALL">Todas as competências</option>
+                  {financeMonths.map((m) => (
+                    <option key={m} value={m}>
+                      {formatCompetenceMonthLabelBR(m, false)}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  data-testid="admin-export-finance-csv"
+                  onClick={handleExportFinanceCsv}
+                  className="min-h-[38px] px-3.5 rounded-xl border pm-subcard text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-90"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Exportar CSV
+                </button>
+              </div>
+            </div>
+
+            {/* Status filter chips */}
+            <div className="flex flex-wrap gap-1.5">
+              {(
+                [
+                  { id: 'all', label: 'Todos' },
+                  { id: 'awaiting', label: 'Aguardando confirmação' },
+                  { id: 'pending', label: 'Com pendência' },
+                  { id: 'settled', label: 'Em dia' },
+                ] as const
+              ).map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setFinanceDriverFilter(f.id)}
+                  className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold border transition ${
+                    financeDriverFilter === f.id
+                      ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                      : 'pm-subcard pm-text-muted'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+
+            {financeFeedback && (
+              <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/30 p-3 text-xs text-emerald-700 dark:text-emerald-300 font-medium">
+                {financeFeedback}
+              </div>
+            )}
+
+            {filteredFinanceDrivers.length === 0 ? (
+              <p className="text-xs pm-text-muted py-8 text-center">
+                Nenhum motorista encontrado para este filtro financeiro.
+              </p>
+            ) : (
+              <div className="space-y-3">
+                {filteredFinanceDrivers.map((d) => {
+                  const hasAwaiting = d.awaitingConfirmationCommission > 0;
+                  const hasPending = d.pendingCommission > 0;
+                  return (
+                    <div
+                      key={d.driverId}
+                      data-testid={`admin-finance-driver-${d.driverId}`}
+                      className="pm-subcard border rounded-xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+                    >
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-bold text-sm">{d.driverName}</span>
+                          <span className="text-[11px] pm-text-muted font-mono">
+                            {d.completedRidesCount} corrida(s)
+                          </span>
+                          {hasAwaiting && (
+                            <span className="px-2 py-0.5 rounded-md bg-blue-500/12 text-blue-600 dark:text-blue-400 border border-blue-500/30 text-[10px] font-semibold">
+                              Pix informado · Conferir
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs pm-text-muted font-mono tabular-nums">
+                          <span>Bruto: {formatCurrencyBRL(d.grossTotal)}</span>
+                          <span>Comissão: {formatCurrencyBRL(d.commissionTotal)}</span>
+                          <span className="text-emerald-600 dark:text-emerald-400">
+                            Pago: {formatCurrencyBRL(d.paidCommission)}
+                          </span>
+                          <span className="text-blue-600 dark:text-blue-400">
+                            Aguard. conf.: {formatCurrencyBRL(d.awaitingConfirmationCommission)}
+                          </span>
+                          <span className="text-orange-600 dark:text-orange-400 font-bold">
+                            Pendente: {formatCurrencyBRL(d.pendingCommission)}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {hasAwaiting && (
+                          <button
+                            type="button"
+                            data-testid={`admin-confirm-pix-${d.driverId}`}
+                            disabled={busyFinanceDriverId === d.driverId}
+                            onClick={() =>
+                              handleConfirmDriverPix(d.driverId, d.driverName, 'awaiting')
+                            }
+                            className="min-h-[40px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                          >
+                            <Check className="w-4 h-4" />
+                            Confirmar Pix recebido ({formatCurrencyBRL(d.awaitingConfirmationCommission)})
+                          </button>
+                        )}
+                        {!hasAwaiting && hasPending && (
+                          <button
+                            type="button"
+                            data-testid={`admin-confirm-pending-pix-${d.driverId}`}
+                            disabled={busyFinanceDriverId === d.driverId}
+                            onClick={() =>
+                              handleConfirmDriverPix(d.driverId, d.driverName, 'all_unpaid')
+                            }
+                            className="min-h-[40px] px-4 rounded-xl border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 disabled:opacity-50 text-emerald-700 dark:text-emerald-300 text-xs font-bold inline-flex items-center gap-1.5"
+                          >
+                            <CheckCircle2 className="w-4 h-4" />
+                            Quitar pendente ({formatCurrencyBRL(d.pendingCommission)})
+                          </button>
+                        )}
+                        {!hasAwaiting && !hasPending && d.commissionTotal > 0 && (
+                          <span className="text-xs font-semibold text-emerald-600 dark:text-emerald-400 inline-flex items-center gap-1">
+                            <CheckCircle2 className="w-4 h-4" />
+                            Quitado
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* Recent Commission Ledger Table for Admin */}
+          <section className="pm-card border rounded-2xl p-5 sm:p-6 space-y-3">
+            <h3 className="font-display text-base font-bold">
+              Lançamentos recentes de comissões ({commissions.length})
+            </h3>
+            {/* Mobile Stacked Cards */}
+            <div className="sm:hidden space-y-2.5">
+              {commissions.slice(0, 15).map((rec) => (
+                <div key={rec.id} className="pm-subcard rounded-xl p-3 space-y-1.5 text-xs">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="font-semibold truncate">{rec.driverName}</p>
+                      <p className="text-[11px] pm-text-muted">
+                        {new Date(rec.rideCompletedAt).toLocaleDateString('pt-BR')} · {rec.competenceMonth}
+                      </p>
+                    </div>
+                    <span className="font-semibold text-[11px] shrink-0">
+                      {COMMISSION_STATUS_LABELS[rec.status]}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between pt-1 border-t pm-divider text-[11px]">
+                    <span className="pm-text-muted">
+                      Bruto: <strong className="font-mono">{formatCurrencyBRL(rec.grossAmount)}</strong>
+                    </span>
+                    <span className="font-mono font-bold text-amber-600 dark:text-amber-400">
+                      Comissão: {formatCurrencyBRL(rec.commissionAmount)}
+                    </span>
+                  </div>
+                  {rec.driverPaymentNote && (
+                    <p className="text-[11px] pm-text-muted truncate">Obs.: {rec.driverPaymentNote}</p>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            {/* Desktop Ledger Table */}
+            <div className="hidden sm:block overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b pm-divider pm-text-muted text-[11px]">
+                    <th className="py-2 pr-3 font-semibold">Data</th>
+                    <th className="py-2 pr-3 font-semibold">Motorista</th>
+                    <th className="py-2 pr-3 font-semibold">Competência</th>
+                    <th className="py-2 pr-3 font-semibold text-right">Bruto</th>
+                    <th className="py-2 pr-3 font-semibold text-right">Comissão</th>
+                    <th className="py-2 pr-3 font-semibold">Status</th>
+                    <th className="py-2 font-semibold">Obs. motorista</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y pm-divider">
+                  {commissions.slice(0, 15).map((rec) => (
+                    <tr key={rec.id}>
+                      <td className="py-2 pr-3 whitespace-nowrap">
+                        {new Date(rec.rideCompletedAt).toLocaleDateString('pt-BR')}
+                      </td>
+                      <td className="py-2 pr-3 font-medium">{rec.driverName}</td>
+                      <td className="py-2 pr-3 font-mono">{rec.competenceMonth}</td>
+                      <td className="py-2 pr-3 text-right font-mono">
+                        {formatCurrencyBRL(rec.grossAmount)}
+                      </td>
+                      <td className="py-2 pr-3 text-right font-mono font-bold text-amber-600 dark:text-amber-400">
+                        {formatCurrencyBRL(rec.commissionAmount)}
+                      </td>
+                      <td className="py-2 pr-3 whitespace-nowrap">
+                        <span className="font-semibold">
+                          {COMMISSION_STATUS_LABELS[rec.status]}
+                        </span>
+                      </td>
+                      <td className="py-2 text-[11px] pm-text-muted max-w-[180px] truncate">
+                        {rec.driverPaymentNote || '—'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>
       )}
 
       {/* TAB: FIREBASE MONITORING */}
@@ -1845,92 +2438,176 @@ export function AdminWorkspace({
                   className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm font-mono"
                 />
               </div>
+              <div>
+                <label
+                  htmlFor="s-commission-pct"
+                  className="block text-xs font-semibold pm-text-muted mb-1"
+                >
+                  Comissão do PiraMobi (%)
+                </label>
+                <input
+                  id="s-commission-pct"
+                  type="number"
+                  step="0.5"
+                  min="0"
+                  max="50"
+                  value={commissionPercent}
+                  onChange={(e) => setCommissionPercent(e.target.value)}
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm font-mono"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="s-company-pix-receiver"
+                  className="block text-xs font-semibold pm-text-muted mb-1"
+                >
+                  Nome do recebedor (Pix PiraMobi)
+                </label>
+                <input
+                  id="s-company-pix-receiver"
+                  type="text"
+                  maxLength={100}
+                  value={companyPixReceiverName}
+                  onChange={(e) => setCompanyPixReceiverName(e.target.value)}
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm"
+                />
+              </div>
+              <div className="col-span-2">
+                <label
+                  htmlFor="s-company-pix-key"
+                  className="block text-xs font-semibold pm-text-muted mb-1"
+                >
+                  Chave Pix oficial do PiraMobi (recebimento de comissões)
+                </label>
+                <input
+                  id="s-company-pix-key"
+                  type="text"
+                  maxLength={140}
+                  value={companyPixKey}
+                  onChange={(e) => setCompanyPixKey(e.target.value)}
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm font-mono"
+                />
+              </div>
+              <div className="col-span-2">
+                <label
+                  htmlFor="s-maintenance-message"
+                  className="block text-xs font-semibold pm-text-muted mb-1"
+                >
+                  Mensagem exibida aos usuários durante a Manutenção / Atualização
+                </label>
+                <textarea
+                  id="s-maintenance-message"
+                  rows={2}
+                  maxLength={300}
+                  value={maintenanceMessage}
+                  onChange={(e) => setMaintenanceMessage(e.target.value)}
+                  placeholder={DEFAULT_MAINTENANCE_MESSAGE}
+                  className="w-full p-3 rounded-xl border pm-input text-sm resize-none"
+                />
+              </div>
             </div>
 
-            <div className="p-3.5 rounded-xl pm-subcard border text-xs pm-text-muted space-y-1">
-              <p className="font-semibold text-[var(--pm-text)]">
-                Simulação automática com estes valores:
-              </p>
-              <p className="tabular-nums">
-                Pirapemas → São Luís (Carro · 1 pessoa):{' '}
-                <strong className="text-[var(--pm-text)]">
-                  {formatBRL(
-                    calculateEstimatedFare(
-                      169.5,
-                      {
-                        baseFare: Number(baseFare) || 0,
-                        pricePerKm: Number(pricePerKm) || 0,
-                        pricePerMinute: Number(pricePerMinute) || 0,
-                        extraPassengerFeePercent: Number(extraPassengerFeePercent) || 0,
-                        minimumFare: Number(minimumFare) || 0,
-                      },
-                      187,
-                      1,
-                      'car'
-                    )
-                  )}
-                </strong>{' '}
-                · (2 pessoas):{' '}
-                <strong className="text-[var(--pm-text)]">
-                  {formatBRL(
-                    calculateEstimatedFare(
-                      169.5,
-                      {
-                        baseFare: Number(baseFare) || 0,
-                        pricePerKm: Number(pricePerKm) || 0,
-                        pricePerMinute: Number(pricePerMinute) || 0,
-                        extraPassengerFeePercent: Number(extraPassengerFeePercent) || 0,
-                        minimumFare: Number(minimumFare) || 0,
-                      },
-                      187,
-                      2,
-                      'car'
-                    )
-                  )}
-                </strong>
-              </p>
-              <p className="tabular-nums">
-                Corrida local 2 km (Carro 1 pessoa):{' '}
-                <strong className="text-[var(--pm-text)]">
-                  {formatBRL(
-                    calculateEstimatedFare(
-                      2,
-                      {
-                        baseFare: Number(baseFare) || 0,
-                        pricePerKm: Number(pricePerKm) || 0,
-                        pricePerMinute: Number(pricePerMinute) || 0,
-                        extraPassengerFeePercent: Number(extraPassengerFeePercent) || 0,
-                        minimumFare: Number(minimumFare) || 0,
-                      },
-                      6,
-                      1,
-                      'car'
-                    )
-                  )}
-                </strong>{' '}
-                · (Mototáxi 2 km):{' '}
-                <strong className="text-emerald-600 dark:text-emerald-400">
-                  {formatBRL(
-                    calculateEstimatedFare(
-                      2,
-                      {
-                        baseFare: Number(baseFare) || 0,
-                        pricePerKm: Number(pricePerKm) || 0,
-                        pricePerMinute: Number(pricePerMinute) || 0,
-                        extraPassengerFeePercent: Number(extraPassengerFeePercent) || 0,
-                        minimumFare: Number(minimumFare) || 0,
-                        motoBaseFare: Number(motoBaseFare) || 0,
-                        motoPricePerKm: Number(motoPricePerKm) || 0,
-                        motoPricePerMinute: Number(motoPricePerMinute) || 0,
-                        motoMinimumFare: Number(motoMinimumFare) || 0,
-                      },
-                      6,
-                      1,
-                      'moto'
-                    )
-                  )}
-                </strong>
-              </p>
+            <div className="p-3.5 rounded-xl pm-subcard border text-xs pm-text-muted space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="font-semibold text-[var(--pm-text)]">
+                  Simulação automática com estes valores:
+                </p>
+                <button
+                  type="button"
+                  onClick={handleApplyRegionalTariffDefaults}
+                  className="px-2.5 py-1 rounded-lg border text-[11px] font-semibold text-[#2563EB] dark:text-blue-400 hover:bg-[#2563EB]/10 transition-colors"
+                >
+                  Restaurar tabela padrão
+                </button>
+              </div>
+              {(() => {
+                const draftTariff = {
+                  baseFare: Number(baseFare) || 0,
+                  pricePerKm: Number(pricePerKm) || 0,
+                  pricePerMinute: Number(pricePerMinute) || 0,
+                  extraPassengerFeePercent: Number(extraPassengerFeePercent) || 0,
+                  minimumFare: Number(minimumFare) || 0,
+                  motoBaseFare: Number(motoBaseFare) || 0,
+                  motoPricePerKm: Number(motoPricePerKm) || 0,
+                  motoPricePerMinute: Number(motoPricePerMinute) || 0,
+                  motoMinimumFare: Number(motoMinimumFare) || 0,
+                };
+                const sampleOtherCities = ['Codó - MA', 'Bacabal - MA', 'Chapadinha - MA']
+                  .map((name) => MARANHAO_DESTINATIONS.find((c) => c.address === name))
+                  .filter((c): c is NonNullable<typeof c> => Boolean(c));
+
+                return (
+                  <div className="space-y-2">
+                    <p className="tabular-nums">
+                      Corrida local 2 km (Carro 1 pessoa):{' '}
+                      <strong className="text-[var(--pm-text)]">
+                        {formatBRL(calculateEstimatedFare(2, draftTariff, 6, 1, 'car'))}
+                      </strong>{' '}
+                      · (Mototáxi 2 km):{' '}
+                      <strong className="text-emerald-600 dark:text-emerald-400">
+                        {formatBRL(calculateEstimatedFare(2, draftTariff, 6, 1, 'moto'))}
+                      </strong>
+                    </p>
+                    <div className="pt-1.5 border-t border-black/10 dark:border-white/10 space-y-1">
+                      <p className="font-semibold text-[var(--pm-text)]">
+                        Tabela Regional (saindo de Pirapemas - MA):
+                      </p>
+                      {REGIONAL_INTERCITY_TARIFFS.map((city) => {
+                        const km = calculateHaversineKm(DEFAULT_CITY_CENTER, city);
+                        const min = estimateDurationMinutesFromKm(km);
+                        const ctx = { origin: DEFAULT_CITY_CENTER, destination: city };
+                        const car1 = calculateEstimatedFare(km, draftTariff, min, 1, 'car', ctx);
+                        const car4 = calculateEstimatedFare(km, draftTariff, min, 4, 'car', ctx);
+                        const moto = calculateEstimatedFare(km, draftTariff, min, 1, 'moto', ctx);
+                        return (
+                          <div
+                            key={city.id}
+                            className="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums"
+                          >
+                            <span className="font-medium text-[var(--pm-text)]">{city.label}</span>
+                            <span>
+                              Carro 1p <strong>{formatBRL(car1)}</strong> · 4p{' '}
+                              <strong>{formatBRL(car4)}</strong> ({formatBRL(car4 / 4)}/p) · Moto{' '}
+                              <strong className="text-emerald-600 dark:text-emerald-400">
+                                {formatBRL(moto)}
+                              </strong>
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                    <div className="pt-1.5 border-t border-black/10 dark:border-white/10 space-y-1">
+                      <p className="font-semibold text-[var(--pm-text)]">
+                        Outras cidades distantes (cálculo por km + min):
+                      </p>
+                      {sampleOtherCities.map((city) => {
+                        const km = calculateHaversineKm(DEFAULT_CITY_CENTER, city);
+                        const min = estimateDurationMinutesFromKm(km);
+                        const car1 = calculateEstimatedFare(km, draftTariff, min, 1, 'car');
+                        const car4 = calculateEstimatedFare(km, draftTariff, min, 4, 'car');
+                        const moto = calculateEstimatedFare(km, draftTariff, min, 1, 'moto');
+                        return (
+                          <div
+                            key={city.address}
+                            className="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums"
+                          >
+                            <span className="font-medium text-[var(--pm-text)]">
+                              {city.address} (~{km.toFixed(0)} km)
+                            </span>
+                            <span>
+                              Carro 1p <strong>{formatBRL(car1)}</strong> · 4p{' '}
+                              <strong>{formatBRL(car4)}</strong> ({formatBRL(car4 / 4)}/p) · Moto{' '}
+                              <strong className="text-emerald-600 dark:text-emerald-400">
+                                {formatBRL(moto)}
+                              </strong>
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
             <button
               type="submit"

@@ -5,7 +5,9 @@ import { AccountRestrictedScreen } from './components/AccountRestrictedScreen';
 import { AuthOnboarding } from './components/AuthOnboarding';
 import { CompleteProfileModal } from './components/CompleteProfileModal';
 import { DriverPendingApprovalScreen } from './components/DriverPendingApprovalScreen';
+import { HeaderNotificationsBell } from './components/HeaderNotificationsBell';
 import { LegalDocumentPage } from './components/LegalDocumentModal';
+import { MaintenanceScreen } from './components/MaintenanceScreen';
 import { NetworkAndPwaBar } from './components/NetworkAndPwaBar';
 import { PushActivationModal } from './components/PushActivationModal';
 import { PushOptInBanner } from './components/PushOptInBanner';
@@ -17,14 +19,16 @@ import {
   RIDE_STATUS_LABELS,
 } from './constants';
 import { AdminWorkspace } from './features/admin/AdminWorkspace';
-import { DriverWorkspace } from './features/driver/DriverWorkspace';
-import { PassengerWorkspace } from './features/passenger/PassengerWorkspace';
-import { auth, testFirestoreConnection } from './firebase/config';
+import { DriverWorkspace, type DriverTab } from './features/driver/DriverWorkspace';
+import { PassengerWorkspace, type PassengerTab } from './features/passenger/PassengerWorkspace';
+import { auth, testFirestoreConnection, waitForAuthSettlement } from './firebase/config';
 import {
   acceptRideAtomic,
   advanceRideStatus,
   applyUserModerationPenalty,
   cancelRideRequest,
+  confirmCommissionPaymentAdmin,
+  createBatchAdminNotifications,
   createNotificationRecord,
   createRideRequest,
   createUserProfileDoc,
@@ -32,11 +36,15 @@ import {
   deleteExpiredNotificationRecord,
   deleteExpiredRideRecord,
   deleteRideChatMessages,
+  fetchDriverProfile,
   fetchUserProfile,
   fetchUserRatingSummary,
   logoutFirebase,
+  markAllNotificationsRead,
   markNotificationRead,
+  recordRideCompletionFinance,
   registerDevicePushToken,
+  reportDriverCommissionPayment,
   resubmitDriverForApproval,
   reviewDriverApproval,
   saveDriverAndVehicle,
@@ -46,6 +54,9 @@ import {
   submitBidirectionalRating,
   submitReport,
   subscribeAdminAllCollections,
+  subscribeAdminFinanceCollections,
+  subscribeDriverCommissions,
+  subscribeDriverMonthlyStatements,
   subscribeDriverProfile,
   subscribeDriverRides,
   subscribeDriverVehicles,
@@ -60,6 +71,7 @@ import {
   subscribeUserReceivedRatings,
   switchDriverActiveVehicle,
   syncActiveDriverPresence,
+  syncDriverMonthlyStatementsInFirestore,
   toggleUserActiveAdmin,
   updateDriverApproachTracking,
   updateDriverPixKey,
@@ -79,6 +91,8 @@ import type {
   AppEnvironmentMode,
   AppNotification,
   DriverApprovalStatus,
+  DriverCommissionRecord,
+  DriverMonthlyStatement,
   DriverProfile,
   GeoPointData,
   ModerationPenaltyType,
@@ -121,6 +135,11 @@ import {
   DRIVER_APPROVED_PUSH_TITLE,
   getApprovalPushPayload,
 } from './utils/driverApproval';
+import {
+  buildCommissionRecordFromRide,
+  buildDriverMonthlyStatementsFromRecords,
+  DEFAULT_COMMISSION_PERCENT,
+} from './utils/driverFinance';
 import { isUserCurrentlyRestricted, mapPenaltyToUserModeration } from './utils/moderation';
 import {
   evaluatePushProtectionState,
@@ -159,6 +178,13 @@ import {
   getStoredTheme,
   type AppTheme,
 } from './utils/theme';
+import { resolveAppBootstrapGate } from './utils/appBootstrapGate';
+import {
+  canSwitchAppModes,
+  resolveEffectiveActiveRole,
+  resolveInitialSandboxBootstrap,
+  shouldShowMaintenanceScreen,
+} from './utils/appAccessMode';
 import {
   canSwitchVehicleMode,
   formatVehicleSummary,
@@ -166,16 +192,20 @@ import {
 } from './utils/vehicleSwitch';
 
 export default function App() {
-  // Environment mode: null (Auth screen) | 'firebase' | 'sandbox'
-  const [envMode, setEnvMode] = useState<AppEnvironmentMode | null>(() => {
-    if (typeof window !== 'undefined') {
-      const params = new URLSearchParams(window.location.search);
-      if (params.get('autostart') === '1') return 'sandbox';
-    }
-    return null;
-  });
+  const [initialSandboxBootstrap] = useState(() =>
+    resolveInitialSandboxBootstrap(typeof window !== 'undefined' ? window.location.search : '')
+  );
 
-  const [sandboxRole, setSandboxRole] = useState<UserRole>('passenger');
+  // Environment mode: null (Auth screen) | 'firebase' | 'sandbox'
+  const [envMode, setEnvMode] = useState<AppEnvironmentMode | null>(() =>
+    initialSandboxBootstrap.autostart ? 'sandbox' : null
+  );
+
+  const [sandboxRole, setSandboxRole] = useState<UserRole>(initialSandboxBootstrap.initialRole);
+  const [sandboxAdminSession, setSandboxAdminSession] = useState<boolean>(
+    initialSandboxBootstrap.isAdminSession
+  );
+  const [adminViewMode, setAdminViewMode] = useState<UserRole>('admin');
   const [sandboxDriverUid, setSandboxDriverUid] = useState<
     'sandbox_driver_1' | 'sandbox_driver_pending'
   >('sandbox_driver_1');
@@ -183,10 +213,13 @@ export default function App() {
 
   // Firebase production state
   const [firebaseReady, setFirebaseReady] = useState(false);
+  const [authSettled, setAuthSettled] = useState(false);
   const [firebaseConnected, setFirebaseConnected] = useState(false);
   const [fbAuthUser, setFbAuthUser] = useState<FirebaseUser | null>(null);
   const [fbProfile, setFbProfile] = useState<UserProfile | null>(null);
   const [fbProfileChecked, setFbProfileChecked] = useState(false);
+  const [fbProfileFetchError, setFbProfileFetchError] = useState(false);
+  const [fbDriverProfileChecked, setFbDriverProfileChecked] = useState(false);
 
   const [fbSettings, setFbSettings] = useState<TariffSettings>(DEFAULT_TARIFF_SETTINGS);
   const [fbPassengerRides, setFbPassengerRides] = useState<Ride[]>([]);
@@ -213,15 +246,28 @@ export default function App() {
   const [fbAdminReports, setFbAdminReports] = useState<ReportRecord[]>([]);
   const [fbAdminAuditLogs, setFbAdminAuditLogs] = useState<AdminAuditLog[]>([]);
   const [fbAdminLiveTrackings, setFbAdminLiveTrackings] = useState<RideLiveTracking[]>([]);
+  const [fbDriverCommissions, setFbDriverCommissions] = useState<DriverCommissionRecord[]>([]);
+  const [fbDriverStatements, setFbDriverStatements] = useState<DriverMonthlyStatement[]>([]);
+  const [fbAdminCommissions, setFbAdminCommissions] = useState<DriverCommissionRecord[]>([]);
+  const [fbAdminStatements, setFbAdminStatements] = useState<DriverMonthlyStatement[]>([]);
   const [fbLiveTracking, setFbLiveTracking] = useState<RideLiveTracking | null>(null);
 
   // Theme (Dark default, Light optional) & first-entry Push prompt state
   const [theme, setTheme] = useState<AppTheme>(() => getStoredTheme());
   const [pushPromptDismissed, setPushPromptDismissed] = useState(false);
+  const [passengerTabSignal, setPassengerTabSignal] = useState<{
+    tab: PassengerTab;
+    seq: number;
+  } | null>(null);
+  const [driverTabSignal, setDriverTabSignal] = useState<{
+    tab: DriverTab;
+    seq: number;
+  } | null>(null);
 
   // Live in-app Push Toast alert & timers
   const [pushToast, setPushToast] = useState<{ title: string; body: string } | null>(null);
   const seenNotifIdsRef = useRef<Set<string> | null>(null);
+  const registrationInProgressRef = useRef(false);
   const [retentionNowMs, setRetentionNowMs] = useState<number>(() => Date.now());
   const [timeoutCheckTick, setTimeoutCheckTick] = useState(0);
   const purgedRideIdsRef = useRef<Set<string>>(new Set());
@@ -229,6 +275,7 @@ export default function App() {
   const autoCancelledRideIdsRef = useRef<Set<string>>(new Set());
   const sentApproachEventsRef = useRef<Set<string>>(new Set());
   const sentApprovalNotifRef = useRef<Set<string>>(new Set());
+  const syncedFinanceSigRef = useRef<string>('');
   const lastDriverPresenceRef = useRef<{
     lat: number;
     lng: number;
@@ -256,7 +303,7 @@ export default function App() {
   // Scroll cleanly to top when switching views or roles
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'instant' });
-  }, [envMode, sandboxRole, sandboxDriverUid]);
+  }, [envMode, sandboxRole, sandboxDriverUid, adminViewMode]);
 
   // Sync HTML dark class, theme-color meta, localStorage, and Median status bar
   useEffect(() => {
@@ -268,31 +315,108 @@ export default function App() {
     });
   }, [theme]);
 
-  // Boot Firebase connection check + auth listener
+  // Boot Firebase connection check + auth listener (awaiting authStateReady first)
   useEffect(() => {
+    let cancelled = false;
     testFirestoreConnection().then(setFirebaseConnected);
 
-    const unsub = onAuthStateChanged(auth, async (user) => {
+    const hydrateSessionUser = async (user: FirebaseUser | null) => {
+      if (cancelled) return;
       setFbAuthUser(user);
       setFirebaseReady(true);
-      if (user) {
-        setEnvMode('firebase');
-        setFbProfileChecked(false);
-        try {
-          const prof = await fetchUserProfile(user.uid);
-          setFbProfile(prof);
-        } catch {
-          setFbProfile(null);
-        } finally {
-          setFbProfileChecked(true);
-        }
-      } else {
+      setAuthSettled(true);
+
+      if (!user) {
         setFbProfile(null);
         setFbProfileChecked(false);
+        setFbDriverProfile(null);
+        setFbDriverProfileChecked(false);
+        setFbProfileFetchError(false);
+        setAdminViewMode('admin');
         setEnvMode((prev) => (prev === 'firebase' ? null : prev));
+        return;
       }
-    });
-    return () => unsub();
+
+      setEnvMode('firebase');
+      if (registrationInProgressRef.current) {
+        return;
+      }
+
+      setFbProfileChecked(false);
+      setFbDriverProfileChecked(false);
+      setFbProfileFetchError(false);
+
+      let prof: UserProfile | null = null;
+      try {
+        prof = await fetchUserProfile(user.uid);
+      } catch {
+        await new Promise((r) => window.setTimeout(r, 600));
+        if (cancelled) return;
+        try {
+          prof = await fetchUserProfile(user.uid);
+        } catch {
+          if (!cancelled) {
+            setFbProfile(null);
+            setFbProfileFetchError(true);
+            setFbProfileChecked(true);
+          }
+          return;
+        }
+      }
+
+      if (cancelled) return;
+      setFbProfile(prof);
+
+      if (prof?.role === 'driver') {
+        try {
+          const driverProf = await fetchDriverProfile(user.uid);
+          if (!cancelled) {
+            setFbDriverProfile(driverProf);
+          }
+        } catch {
+          await new Promise((r) => window.setTimeout(r, 600));
+          if (!cancelled) {
+            try {
+              const retryDriver = await fetchDriverProfile(user.uid);
+              if (!cancelled) setFbDriverProfile(retryDriver);
+            } catch {
+              if (!cancelled) setFbDriverProfile(null);
+            }
+          }
+        } finally {
+          if (!cancelled) setFbDriverProfileChecked(true);
+        }
+      } else {
+        setFbDriverProfile(null);
+        setFbDriverProfileChecked(true);
+      }
+
+      if (!cancelled) {
+        setFbProfileChecked(true);
+      }
+    };
+
+    let unsub = () => {};
+    waitForAuthSettlement()
+      .then(() => {
+        if (cancelled) return;
+        unsub = onAuthStateChanged(auth, (user) => {
+          void hydrateSessionUser(user);
+        });
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setAuthSettled(true);
+        setFirebaseReady(true);
+        unsub = onAuthStateChanged(auth, (user) => {
+          void hydrateSessionUser(user);
+        });
+      });
+
+    return () => {
+      cancelled = true;
+      unsub();
+    };
   }, []);
 
   // Attach Firestore real-time listeners only when authenticated and profile exists
@@ -331,10 +455,17 @@ export default function App() {
         })
       );
     } else if (fbProfile.role === 'driver') {
-      unsubs.push(subscribeDriverProfile(fbProfile.uid, setFbDriverProfile));
+      unsubs.push(
+        subscribeDriverProfile(fbProfile.uid, (driverDoc) => {
+          setFbDriverProfile(driverDoc);
+          setFbDriverProfileChecked(true);
+        })
+      );
       unsubs.push(subscribeDriverVehicles(fbProfile.uid, setFbDriverVehicles));
       unsubs.push(subscribeDriverRides(fbProfile.uid, setFbDriverRides));
       unsubs.push(subscribeOpenRides(setFbOpenRides));
+      unsubs.push(subscribeDriverCommissions(fbProfile.uid, setFbDriverCommissions));
+      unsubs.push(subscribeDriverMonthlyStatements(fbProfile.uid, setFbDriverStatements));
     } else if (fbProfile.role === 'admin' || fbProfile.email === ADMIN_EMAIL) {
       unsubs.push(
         subscribeAdminAllCollections({
@@ -346,6 +477,12 @@ export default function App() {
           onReports: setFbAdminReports,
           onAuditLogs: setFbAdminAuditLogs,
           onLiveTrackings: setFbAdminLiveTrackings,
+        })
+      );
+      unsubs.push(
+        subscribeAdminFinanceCollections({
+          onCommissions: setFbAdminCommissions,
+          onStatements: setFbAdminStatements,
         })
       );
     }
@@ -371,6 +508,36 @@ export default function App() {
       unsubs.forEach((fn) => fn());
     };
   }, [envMode, fbAuthUser, fbProfile]);
+
+  // Automatic monthly statement reconciliation for authenticated driver (closes past months cleanly)
+  useEffect(() => {
+    if (envMode !== 'firebase' || !fbProfile || fbProfile.role !== 'driver') return;
+    if (fbDriverCommissions.length === 0) return;
+
+    const currentMonthKey = new Date().toISOString().slice(0, 7);
+    const sig = `${fbProfile.uid}|${currentMonthKey}|${fbDriverCommissions
+      .map((c) => `${c.id}:${c.status}:${c.commissionAmount}`)
+      .join(',')}|${fbDriverStatements
+      .map((s) => `${s.id}:${s.closed}:${s.commissionTotal}:${s.paidCommissionTotal}`)
+      .join(',')}`;
+
+    if (syncedFinanceSigRef.current === sig) return;
+    syncedFinanceSigRef.current = sig;
+
+    syncDriverMonthlyStatementsInFirestore({
+      driverId: fbProfile.uid,
+      driverName: fbProfile.name,
+      records: fbDriverCommissions,
+      existingStatements: fbDriverStatements,
+      commissionRateDefault: fbSettings.commissionPercent ?? DEFAULT_COMMISSION_PERCENT,
+    }).catch(() => {});
+  }, [
+    envMode,
+    fbProfile,
+    fbDriverCommissions,
+    fbDriverStatements,
+    fbSettings.commissionPercent,
+  ]);
 
   // Active ride eligible for temporary chat in Firebase mode
   const fbActiveChatRide = useMemo(() => {
@@ -427,8 +594,29 @@ export default function App() {
   }, [envMode, fbProfile?.uid, fbActiveChatRide?.id, fbActiveChatRide?.status]);
 
   // --- Derived Active User / Data ---
-  const activeRole: UserRole =
+  const isFirebaseAdmin = Boolean(
+    envMode === 'firebase' &&
+      fbProfile &&
+      (fbProfile.role === 'admin' ||
+        fbAuthUser?.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase())
+  );
+
+  const canSwitchMode = canSwitchAppModes({
+    envMode,
+    userRole: envMode === 'sandbox' ? sandboxRole : fbProfile?.role,
+    userEmail: envMode === 'firebase' ? fbAuthUser?.email || fbProfile?.email : undefined,
+    adminEmail: ADMIN_EMAIL,
+    sandboxAdminSession,
+  });
+
+  const actualAccountRole: UserRole =
     envMode === 'sandbox' ? sandboxRole : fbProfile?.role || 'passenger';
+
+  const activeRole: UserRole = resolveEffectiveActiveRole({
+    isAdminSession: canSwitchMode,
+    actualRole: actualAccountRole,
+    requestedViewRole: envMode === 'sandbox' ? sandboxRole : adminViewMode,
+  });
 
   const currentUser: UserProfile | null = useMemo(() => {
     if (envMode === 'sandbox') {
@@ -452,6 +640,22 @@ export default function App() {
         ) || sandbox.drivers[0]
       );
     }
+    if (isFirebaseAdmin) {
+      const matchedAdminDriver =
+        fbAdminDrivers.find((d) => d.uid === fbProfile?.uid) || fbDriverProfile;
+      if (matchedAdminDriver) return matchedAdminDriver;
+      return {
+        uid: fbProfile?.uid || '',
+        name: fbProfile?.name || 'Administrador',
+        online: false,
+        available: false,
+        approvalStatus: 'approved',
+        rating: 5,
+        totalRides: 0,
+        totalEarnings: 0,
+        updatedAt: new Date().toISOString(),
+      };
+    }
     return (
       fbDriverProfile || {
         uid: fbProfile?.uid || '',
@@ -465,14 +669,33 @@ export default function App() {
         updatedAt: new Date().toISOString(),
       }
     );
-  }, [envMode, sandbox.drivers, sandboxRole, sandboxDriverUid, fbDriverProfile, fbProfile]);
+  }, [
+    envMode,
+    sandbox.drivers,
+    sandboxRole,
+    sandboxDriverUid,
+    isFirebaseAdmin,
+    fbAdminDrivers,
+    fbDriverProfile,
+    fbProfile,
+  ]);
 
   const currentDriverVehicles: Vehicle[] = useMemo(() => {
     if (envMode === 'sandbox') {
       return sandbox.vehicles.filter((v) => v.driverId === currentDriver.uid);
     }
+    if (isFirebaseAdmin && fbDriverVehicles.length === 0) {
+      return fbAdminVehicles.filter((v) => v.driverId === currentDriver.uid);
+    }
     return fbDriverVehicles;
-  }, [envMode, sandbox.vehicles, currentDriver.uid, fbDriverVehicles]);
+  }, [
+    envMode,
+    sandbox.vehicles,
+    currentDriver.uid,
+    isFirebaseAdmin,
+    fbDriverVehicles,
+    fbAdminVehicles,
+  ]);
 
   const activeVehicleResolution = useMemo(
     () => getActiveDriverVehicle(currentDriverVehicles, currentDriver),
@@ -703,12 +926,24 @@ export default function App() {
   // --- Unified Action Handlers (Firebase Production vs. Isolated Sandbox) ---
   const handleEnterSandbox = (role: UserRole) => {
     setSandboxRole(role);
+    setSandboxAdminSession(role === 'admin');
     setEnvMode('sandbox');
+  };
+
+  const handleAdminSwitchMode = (nextRole: UserRole) => {
+    if (!canSwitchMode) return;
+    if (envMode === 'sandbox') {
+      setSandboxRole(nextRole);
+    } else {
+      setAdminViewMode(nextRole);
+    }
   };
 
   const handleLogout = async () => {
     clearOneSignalUser();
     setMedianKeepScreenOn(false);
+    setAdminViewMode('admin');
+    setSandboxAdminSession(false);
     if (envMode === 'firebase') {
       await logoutFirebase();
     }
@@ -739,7 +974,16 @@ export default function App() {
       });
     }
     const fresh = await fetchUserProfile(fbAuthUser.uid);
+    if (data.role === 'driver') {
+      const freshDriver = await fetchDriverProfile(fbAuthUser.uid).catch(() => null);
+      setFbDriverProfile(freshDriver);
+      setFbDriverProfileChecked(true);
+    } else {
+      setFbDriverProfile(null);
+      setFbDriverProfileChecked(true);
+    }
     setFbProfile(fresh);
+    setFbProfileChecked(true);
   };
 
   const handleRequestRide = async (params: {
@@ -1350,9 +1594,62 @@ export default function App() {
             }
           : null;
 
+        let nextDriverCommissions = prev.driverCommissions;
+        let nextDriverStatements = prev.driverMonthlyStatements;
+        let nextDrivers = prev.drivers;
+
+        if (nextStatus === 'completed' && ride.driverId) {
+          const completedRide: Ride = {
+            ...ride,
+            status: 'completed',
+            finalPrice: ride.finalPrice ?? ride.estimatedPrice,
+            completedAt: nowIso,
+          };
+          const commId = `comm_${ride.id}`;
+          const alreadyExists = prev.driverCommissions.some((c) => c.id === commId);
+          if (!alreadyExists) {
+            const newRecord = buildCommissionRecordFromRide({
+              ride: completedRide,
+              commissionRate: prev.settings.commissionPercent ?? DEFAULT_COMMISSION_PERCENT,
+              nowIso,
+            });
+            nextDriverCommissions = [newRecord, ...prev.driverCommissions];
+            const driverRecords = nextDriverCommissions.filter(
+              (c) => c.driverId === ride.driverId
+            );
+            const updatedDriverStmts = buildDriverMonthlyStatementsFromRecords({
+              driverId: ride.driverId,
+              driverName: ride.driverName || 'Motorista PiraMobi',
+              records: driverRecords,
+              existingStatements: prev.driverMonthlyStatements.filter(
+                (s) => s.driverId === ride.driverId
+              ),
+              commissionRateDefault:
+                prev.settings.commissionPercent ?? DEFAULT_COMMISSION_PERCENT,
+            });
+            nextDriverStatements = [
+              ...updatedDriverStmts,
+              ...prev.driverMonthlyStatements.filter((s) => s.driverId !== ride.driverId),
+            ];
+            nextDrivers = prev.drivers.map((d) =>
+              d.uid === ride.driverId
+                ? {
+                    ...d,
+                    totalRides: d.totalRides + 1,
+                    totalEarnings: Number((d.totalEarnings + newRecord.netAmount).toFixed(2)),
+                    updatedAt: nowIso,
+                  }
+                : d
+            );
+          }
+        }
+
         return {
           ...prev,
           rides: updatedRides,
+          drivers: nextDrivers,
+          driverCommissions: nextDriverCommissions,
+          driverMonthlyStatements: nextDriverStatements,
           liveTrackings: nextLiveTrackings,
           rideMessages:
             nextStatus === 'completed'
@@ -1378,12 +1675,23 @@ export default function App() {
       driverLocation: location,
       trackingMetrics,
     });
-    if (nextStatus === 'completed' && currentUser) {
-      deleteRideChatMessages({
-        rideId: ride.id,
-        role: currentUser.uid === ride.driverId ? 'driver' : 'passenger',
-        uid: currentUser.uid,
-      }).catch(() => {});
+    if (nextStatus === 'completed') {
+      await recordRideCompletionFinance({
+        ride: {
+          ...ride,
+          status: 'completed',
+          finalPrice: ride.finalPrice ?? ride.estimatedPrice,
+          completedAt: new Date().toISOString(),
+        },
+        commissionRate: fbSettings.commissionPercent ?? DEFAULT_COMMISSION_PERCENT,
+      });
+      if (currentUser) {
+        deleteRideChatMessages({
+          rideId: ride.id,
+          role: currentUser.uid === ride.driverId ? 'driver' : 'passenger',
+          uid: currentUser.uid,
+        }).catch(() => {});
+      }
     }
     if (milestonePushType) {
       await createNotificationRecord({
@@ -1913,6 +2221,162 @@ export default function App() {
     await updateDriverPixKey(currentUser.uid, cleanKey);
   };
 
+  const handleReportCommissionPayment = async (params: {
+    commissionIds: string[];
+    paymentNote?: string;
+  }) => {
+    if (!currentUser || params.commissionIds.length === 0) return;
+    const idSet = new Set(params.commissionIds);
+    const nowIso = new Date().toISOString();
+
+    if (envMode === 'sandbox') {
+      setSandbox((prev) => {
+        const nextCommissions = prev.driverCommissions.map((c) =>
+          idSet.has(c.id) && c.driverId === currentUser.uid && c.status === 'pending'
+            ? {
+                ...c,
+                status: 'awaiting_confirmation' as const,
+                driverReportedPaidAt: nowIso,
+                driverPaymentNote: params.paymentNote?.trim() || c.driverPaymentNote,
+                updatedAt: nowIso,
+              }
+            : c
+        );
+        const driverStmts = buildDriverMonthlyStatementsFromRecords({
+          driverId: currentUser.uid,
+          driverName: currentUser.name,
+          records: nextCommissions.filter((c) => c.driverId === currentUser.uid),
+          existingStatements: prev.driverMonthlyStatements.filter(
+            (s) => s.driverId === currentUser.uid
+          ),
+          commissionRateDefault: prev.settings.commissionPercent ?? DEFAULT_COMMISSION_PERCENT,
+        });
+        return {
+          ...prev,
+          driverCommissions: nextCommissions,
+          driverMonthlyStatements: [
+            ...driverStmts,
+            ...prev.driverMonthlyStatements.filter((s) => s.driverId !== currentUser.uid),
+          ],
+        };
+      });
+      return;
+    }
+
+    await reportDriverCommissionPayment({
+      commissionIds: params.commissionIds,
+      driverId: currentUser.uid,
+      driverName: currentUser.name,
+      paymentNote: params.paymentNote,
+      allDriverRecords: fbDriverCommissions,
+      existingStatements: fbDriverStatements,
+    });
+  };
+
+  const handleConfirmCommissionPayment = async (params: {
+    commissionIds: string[];
+    driverId: string;
+    driverName: string;
+  }) => {
+    if (!currentUser || params.commissionIds.length === 0) return;
+    const idSet = new Set(params.commissionIds);
+    const nowIso = new Date().toISOString();
+
+    if (envMode === 'sandbox') {
+      setSandbox((prev) => {
+        let confirmedTotal = 0;
+        const nextCommissions = prev.driverCommissions.map((c) => {
+          if (idSet.has(c.id) && c.driverId === params.driverId && c.status !== 'paid') {
+            confirmedTotal += c.commissionAmount;
+            return {
+              ...c,
+              status: 'paid' as const,
+              paidAt: nowIso,
+              confirmedBy: currentUser.uid,
+              confirmedByName: currentUser.name,
+              updatedAt: nowIso,
+            };
+          }
+          return c;
+        });
+        const driverStmts = buildDriverMonthlyStatementsFromRecords({
+          driverId: params.driverId,
+          driverName: params.driverName,
+          records: nextCommissions.filter((c) => c.driverId === params.driverId),
+          existingStatements: prev.driverMonthlyStatements.filter(
+            (s) => s.driverId === params.driverId
+          ),
+          commissionRateDefault: prev.settings.commissionPercent ?? DEFAULT_COMMISSION_PERCENT,
+        });
+        const log: AdminAuditLog = {
+          id: generateSafeId('aud'),
+          actionType: 'commission_paid_confirmed',
+          targetUserId: params.driverId,
+          targetUserName: params.driverName,
+          relatedId: params.commissionIds[0],
+          adminId: currentUser.uid,
+          adminEmail: currentUser.email,
+          summary: `Recebimento Pix de comissão confirmado para ${params.driverName} (R$ ${confirmedTotal.toFixed(2)}).`,
+          details: `${params.commissionIds.length} lançamento(s) marcado(s) como pago(s).`,
+          createdAt: nowIso,
+        };
+        const driverNotif: AppNotification = {
+          id: generateSafeId('notif'),
+          userId: params.driverId,
+          title: 'Repasse Pix confirmado',
+          body: `Seu repasse de R$ ${confirmedTotal.toFixed(2).replace('.', ',')} referente à comissão do PiraMobi foi confirmado pela administração.`,
+          type: 'commission_confirmed',
+          read: false,
+          createdAt: nowIso,
+          expiresAt: computeNotificationExpiresAtIso(),
+        };
+        return {
+          ...prev,
+          driverCommissions: nextCommissions,
+          driverMonthlyStatements: [
+            ...driverStmts,
+            ...prev.driverMonthlyStatements.filter((s) => s.driverId !== params.driverId),
+          ],
+          adminAuditLogs: [log, ...prev.adminAuditLogs],
+          notifications: [driverNotif, ...prev.notifications],
+        };
+      });
+      return;
+    }
+
+    const driverRecords = fbAdminCommissions.filter((c) => c.driverId === params.driverId);
+    const driverStmts = fbAdminStatements.filter((s) => s.driverId === params.driverId);
+    const confirmedTotal = driverRecords
+      .filter((c) => idSet.has(c.id))
+      .reduce((acc, c) => acc + c.commissionAmount, 0);
+
+    await confirmCommissionPaymentAdmin({
+      commissionIds: params.commissionIds,
+      driverId: params.driverId,
+      driverName: params.driverName,
+      adminId: currentUser.uid,
+      adminEmail: currentUser.email,
+      adminName: currentUser.name,
+      allDriverRecords: driverRecords,
+      existingStatements: driverStmts,
+    });
+
+    const notifTitle = 'Repasse Pix confirmado';
+    const notifBody = `Seu repasse de R$ ${confirmedTotal.toFixed(2).replace('.', ',')} referente à comissão do PiraMobi foi confirmado pela administração.`;
+    await createNotificationRecord({
+      userId: params.driverId,
+      title: notifTitle,
+      body: notifBody,
+      type: 'commission_confirmed',
+    }).catch(() => {});
+    dispatchOneSignalPush({
+      eventType: 'commission_confirmed',
+      title: notifTitle,
+      body: notifBody,
+      externalUserIds: [params.driverId],
+    }).catch(() => {});
+  };
+
   const handleUpdateProfile = async (updates: { name: string; phone: string }) => {
     if (!currentUser) return;
     if (envMode === 'sandbox') {
@@ -1940,6 +2404,21 @@ export default function App() {
       return;
     }
     await markNotificationRead(id);
+  };
+
+  const handleMarkAllNotificationsRead = async (ids: string[]) => {
+    if (ids.length === 0) return;
+    if (envMode === 'sandbox') {
+      const idSet = new Set(ids);
+      setSandbox((prev) => ({
+        ...prev,
+        notifications: prev.notifications.map((n) =>
+          idSet.has(n.id) ? { ...n, read: true } : n
+        ),
+      }));
+      return;
+    }
+    await markAllNotificationsRead(ids);
   };
 
   const handleRegisterPushToken = async () => {
@@ -2061,7 +2540,7 @@ export default function App() {
             userId: u.uid,
             title: params.title,
             body: params.body,
-            type: 'system' as const,
+            type: 'admin_broadcast' as const,
             read: false,
             createdAt: nowIso,
             expiresAt: computeNotificationExpiresAtIso(),
@@ -2072,27 +2551,56 @@ export default function App() {
       setPushToast({ title: params.title, body: params.body });
       return {
         ok: true,
-        message: `Comunicado simulado no Sandbox para ${targetUsers.length} usuário(s). No app real (Firebase/Cloudflare), o disparo vai via OneSignal para todos os celulares inscritos.`,
+        message: `Comunicado enviado no Sandbox para ${targetUsers.length} usuário(s) (sininho e alerta ao vivo).`,
       };
     }
 
-    const res = await dispatchOneSignalPush({
-      eventType: 'broadcast',
-      title: params.title,
-      body: params.body,
-      targetAudience: params.audience,
-    });
+    const onlineDriverIds = new Set(
+      fbAdminDrivers
+        .filter((d) => d.online && d.approvalStatus === 'approved')
+        .map((d) => d.uid)
+    );
+    const targetUserIds = fbAdminUsers
+      .filter((u) => {
+        if (u.active === false) return false;
+        if (params.audience === 'all') return true;
+        if (params.audience === 'online_drivers') return onlineDriverIds.has(u.uid);
+        return u.role === params.audience;
+      })
+      .map((u) => u.uid);
 
-    if (res.ok && res.delivered) {
+    const [oneSignalRes, inAppCount] = await Promise.all([
+      dispatchOneSignalPush({
+        eventType: 'broadcast',
+        title: params.title,
+        body: params.body,
+        targetAudience: params.audience,
+      }),
+      createBatchAdminNotifications({
+        userIds: targetUserIds,
+        title: params.title,
+        body: params.body,
+        type: 'admin_broadcast',
+      }),
+    ]);
+
+    if (oneSignalRes.ok && oneSignalRes.delivered) {
       return {
         ok: true,
-        message: `Push enviado via OneSignal com sucesso (${res.recipients ?? 0} dispositivo(s) alcançado(s)).`,
+        message: `Comunicado enviado: ${inAppCount} alerta(s) no sininho do app + ${oneSignalRes.recipients ?? 0} dispositivo(s) via OneSignal.`,
+      };
+    }
+
+    if (inAppCount > 0) {
+      return {
+        ok: true,
+        message: `Notificação salva no sininho para ${inAppCount} usuário(s). OneSignal: ${oneSignalRes.error || 'não entregue a dispositivos externos'}.`,
       };
     }
 
     return {
       ok: false,
-      message: res.error || 'Não foi possível enviar o push pelo OneSignal.',
+      message: oneSignalRes.error || 'Não foi possível enviar o comunicado.',
     };
   };
 
@@ -2441,14 +2949,22 @@ export default function App() {
   };
 
   const handleUpdateSettings = async (next: TariffSettings) => {
+    const withAudit: TariffSettings = {
+      ...next,
+      maintenanceUpdatedBy: currentUser?.uid || next.maintenanceUpdatedBy,
+    };
     if (envMode === 'sandbox') {
       setSandbox((prev) => ({
         ...prev,
-        settings: { ...next, updatedAt: new Date().toISOString() },
+        settings: {
+          ...withAudit,
+          maintenanceUpdatedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        },
       }));
       return;
     }
-    await saveTariffSettings(next);
+    await saveTariffSettings(withAudit);
   };
 
   const handleToggleUserActive = async (uid: string, active: boolean) => {
@@ -2505,10 +3021,21 @@ export default function App() {
     }
   }
 
-  // --- Splash Loading Screen ---
-  if (!firebaseReady && envMode !== 'sandbox') {
+  const activeGate = resolveAppBootstrapGate({
+    envMode,
+    authSettled: authSettled && firebaseReady,
+    hasAuthUser: Boolean(fbAuthUser),
+    profileChecked: fbProfileChecked,
+    profileFetchError: fbProfileFetchError,
+    user: currentUser,
+    driverProfileChecked: fbDriverProfileChecked,
+    driver: fbDriverProfile,
+  });
+
+  // --- Splash Loading Screen (also prevents Login / Pending-Approval flash while hydrating) ---
+  if (activeGate === 'splash') {
     return (
-      <div className="min-h-[100dvh] bg-[#0A0D14] text-white flex flex-col items-center justify-center p-6 gap-4">
+      <div className="min-h-[100dvh] bg-[#0A0D14] text-white flex flex-col items-center justify-center p-6 gap-4 text-center">
         <img
           src={BRAND_ASSETS.appIcon}
           alt="PiraMobi"
@@ -2516,13 +3043,39 @@ export default function App() {
           className="w-20 h-20 rounded-2xl object-cover shadow-xl"
         />
         <h1 className="font-display text-2xl font-bold tracking-tight">PiraMobi</h1>
-        <p className="text-xs text-slate-400">Carregando aplicativo...</p>
+        {fbProfileFetchError && fbAuthUser ? (
+          <div className="space-y-3 max-w-xs">
+            <p className="text-xs text-slate-300 leading-relaxed">
+              Não foi possível carregar seu perfil neste momento. Verifique sua conexão e tente novamente.
+            </p>
+            <div className="flex items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="min-h-[38px] px-4 rounded-xl bg-[#2563EB] text-white text-xs font-semibold"
+              >
+                Tentar novamente
+              </button>
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="min-h-[38px] px-4 rounded-xl border border-white/15 bg-white/10 text-xs font-semibold text-white"
+              >
+                Sair
+              </button>
+            </div>
+          </div>
+        ) : (
+          <p className="text-xs text-slate-400">
+            {fbAuthUser ? 'Entrando na sua conta...' : 'Carregando aplicativo...'}
+          </p>
+        )}
       </div>
     );
   }
 
   // --- Onboarding / Auth Screen ---
-  if (!envMode) {
+  if (activeGate === 'login') {
     return (
       <>
         <NetworkAndPwaBar />
@@ -2531,6 +3084,9 @@ export default function App() {
           firebaseConnected={firebaseConnected}
           theme={theme}
           onToggleTheme={handleToggleTheme}
+          onRegistrationStateChange={(inProgress) => {
+            registrationInProgressRef.current = inProgress;
+          }}
           onCompleteEmailRegistration={async (data) => {
             await createUserProfileDoc({
               uid: data.uid,
@@ -2547,8 +3103,17 @@ export default function App() {
               });
             }
             const fresh = await fetchUserProfile(data.uid);
+            if (data.role === 'driver') {
+              const freshDriver = await fetchDriverProfile(data.uid).catch(() => null);
+              setFbDriverProfile(freshDriver);
+              setFbDriverProfileChecked(true);
+            } else {
+              setFbDriverProfile(null);
+              setFbDriverProfileChecked(true);
+            }
             setFbProfile(fresh);
             setFbProfileChecked(true);
+            setFbProfileFetchError(false);
           }}
         />
       </>
@@ -2556,7 +3121,7 @@ export default function App() {
   }
 
   // --- First-time Google Auth Profile Completion ---
-  if (envMode === 'firebase' && fbAuthUser && fbProfileChecked && !fbProfile) {
+  if (activeGate === 'complete_profile' && fbAuthUser) {
     return (
       <CompleteProfileModal
         defaultName={fbAuthUser.displayName || ''}
@@ -2569,20 +3134,23 @@ export default function App() {
     );
   }
 
-  if (!currentUser) {
-    return (
-      <div className="min-h-screen pm-canvas flex items-center justify-center p-6">
-        <p className="text-sm pm-text-muted">Carregando perfil...</p>
-      </div>
-    );
+  if (!currentUser || !envMode) {
+    return null;
   }
 
   // --- Hard Security Gates for Restricted / Unapproved Accounts in Production ---
-  const userIsRestricted = isUserCurrentlyRestricted(currentUser) && activeRole !== 'admin';
+  const userIsRestricted = isUserCurrentlyRestricted(currentUser) && activeRole !== 'admin' && !canSwitchMode;
   const driverPendingApproval =
-    activeRole === 'driver' && !canDriverOperate(currentDriver, currentUser);
+    activeRole === 'driver' &&
+    !canSwitchMode &&
+    !canDriverOperate(currentDriver, currentUser);
 
-  if (envMode === 'firebase' && userIsRestricted) {
+  const maintenanceBlocking = shouldShowMaintenanceScreen({
+    maintenanceMode: currentSettings.maintenanceMode,
+    viewedRole: activeRole,
+  });
+
+  if (envMode === 'firebase' && activeGate === 'restricted') {
     return (
       <AccountRestrictedScreen
         user={currentUser}
@@ -2593,7 +3161,7 @@ export default function App() {
     );
   }
 
-  if (envMode === 'firebase' && driverPendingApproval) {
+  if (envMode === 'firebase' && activeGate === 'driver_pending' && !maintenanceBlocking) {
     return (
       <DriverPendingApprovalScreen
         user={currentUser}
@@ -2603,8 +3171,13 @@ export default function App() {
         onToggleTheme={handleToggleTheme}
         onRefreshStatus={async () => {
           if (!fbAuthUser) return;
-          const fresh = await fetchUserProfile(fbAuthUser.uid);
+          const [fresh, freshDriver] = await Promise.all([
+            fetchUserProfile(fbAuthUser.uid),
+            fetchDriverProfile(fbAuthUser.uid).catch(() => null),
+          ]);
           if (fresh) setFbProfile(fresh);
+          if (freshDriver) setFbDriverProfile(freshDriver);
+          setFbDriverProfileChecked(true);
         }}
         onResubmitCorrection={async (data) => {
           await handleUpdateProfile({ name: data.name, phone: data.phone });
@@ -2688,10 +3261,18 @@ export default function App() {
   return (
     <div className="min-h-screen pm-canvas flex flex-col">
       <NetworkAndPwaBar />
-      <PushOptInBanner role={activeRole} onEnablePush={handleRegisterPushToken} />
+      {!maintenanceBlocking && (
+        <PushOptInBanner role={activeRole} onEnablePush={handleRegisterPushToken} />
+      )}
 
       <PushActivationModal
-        open={canPromptFirstEntry && !pushPromptDismissed && !driverPendingApproval && !userIsRestricted}
+        open={
+          canPromptFirstEntry &&
+          !pushPromptDismissed &&
+          !driverPendingApproval &&
+          !userIsRestricted &&
+          !maintenanceBlocking
+        }
         role={activeRole}
         onActivate={handleRegisterPushToken}
         onDismissForNow={() => setPushPromptDismissed(true)}
@@ -2736,16 +3317,17 @@ export default function App() {
             </span>
           </div>
 
-          {/* Zone 2: Desktop Sandbox Role Switcher or Active Role Label */}
-          {envMode === 'sandbox' ? (
+          {/* Zone 2: Admin-Only Mode Switcher or Locked Role Label */}
+          {canSwitchMode ? (
             <div
               role="group"
-              aria-label="Alternar perfil no ambiente de testes"
+              aria-label="Alternar modo (somente administrador)"
+              data-testid="admin-header-mode-switcher"
               className="hidden sm:flex items-center gap-1 p-1 bg-slate-800/80 border border-slate-700 rounded-xl"
             >
               {(
                 [
-                  { id: 'passenger', label: 'Passageiro' },
+                  { id: 'passenger', label: 'Cliente' },
                   { id: 'driver', label: 'Motorista' },
                   { id: 'admin', label: 'Admin' },
                 ] as const
@@ -2753,9 +3335,10 @@ export default function App() {
                 <button
                   key={r.id}
                   type="button"
-                  onClick={() => setSandboxRole(r.id)}
+                  data-testid={`mode-switch-${r.id}`}
+                  onClick={() => handleAdminSwitchMode(r.id)}
                   className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
-                    sandboxRole === r.id
+                    activeRole === r.id
                       ? 'bg-[#2563EB] text-white shadow-xs'
                       : 'text-slate-300 hover:text-white'
                   }`}
@@ -2767,18 +3350,52 @@ export default function App() {
           ) : (
             <span className="hidden sm:inline text-xs font-medium text-slate-300 whitespace-nowrap">
               {currentUser.name} ·{' '}
-              {activeRole === 'driver'
-                ? 'Motorista'
-                : activeRole === 'admin'
-                  ? 'Administrador'
-                  : 'Passageiro'}
+              {activeRole === 'driver' ? 'Motorista' : 'Passageiro'}
             </span>
           )}
 
           {/* Zone 3: Actions */}
           <div className="flex items-center gap-2 shrink-0">
-            <ThemeToggleButton theme={theme} onToggle={handleToggleTheme} />
-            {envMode === 'sandbox' && (
+            {activeRole === 'admin' ? (
+              <ThemeToggleButton theme={theme} onToggle={handleToggleTheme} />
+            ) : (
+              !userIsRestricted &&
+              !driverPendingApproval &&
+              !maintenanceBlocking && (
+                <HeaderNotificationsBell
+                  notifications={userNotifications}
+                  onMarkNotificationRead={handleMarkNotificationRead}
+                  onMarkAllRead={handleMarkAllNotificationsRead}
+                  onOpenAllNotifications={() => {
+                    if (activeRole === 'passenger') {
+                      setPassengerTabSignal((prev) => ({
+                        tab: 'notifications',
+                        seq: (prev?.seq ?? 0) + 1,
+                      }));
+                    } else if (activeRole === 'driver') {
+                      setDriverTabSignal((prev) => ({
+                        tab: 'notifications',
+                        seq: (prev?.seq ?? 0) + 1,
+                      }));
+                    }
+                  }}
+                  onOpenNotificationItem={(notif) => {
+                    if (activeRole === 'passenger') {
+                      setPassengerTabSignal((prev) => ({
+                        tab: notif.rideId ? 'home' : 'notifications',
+                        seq: (prev?.seq ?? 0) + 1,
+                      }));
+                    } else if (activeRole === 'driver') {
+                      setDriverTabSignal((prev) => ({
+                        tab: notif.rideId ? 'operation' : 'notifications',
+                        seq: (prev?.seq ?? 0) + 1,
+                      }));
+                    }
+                  }}
+                />
+              )
+            )}
+            {envMode === 'sandbox' && canSwitchMode && (
               <button
                 type="button"
                 aria-label="Reiniciar dados de teste"
@@ -2789,30 +3406,33 @@ export default function App() {
                 <RotateCcw className="w-4 h-4" />
               </button>
             )}
-            <button
-              type="button"
-              onClick={handleLogout}
-              className="min-h-[38px] px-3 rounded-xl border border-white/15 bg-white/10 text-xs font-semibold text-white hover:bg-white/15 flex items-center gap-1.5 whitespace-nowrap"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              <span>Sair</span>
-            </button>
+            {(activeRole === 'admin' || canSwitchMode) && (
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="min-h-[38px] px-3 rounded-xl border border-white/15 bg-white/10 text-xs font-semibold text-white hover:bg-white/15 flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span>Sair</span>
+              </button>
+            )}
           </div>
         </div>
       </header>
 
       {/* Main Workspace */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 pt-4 sm:pt-6">
-        {/* Mobile-only Sandbox Role Switcher */}
-        {envMode === 'sandbox' && (
+        {/* Mobile-only Admin Mode Switcher (strictly hidden for regular passengers and drivers) */}
+        {canSwitchMode && (
           <div
             role="group"
-            aria-label="Alternar perfil mobile no ambiente de testes"
+            aria-label="Alternar modo mobile (somente administrador)"
+            data-testid="admin-mobile-mode-switcher"
             className="sm:hidden grid grid-cols-3 gap-1 p-1 pm-muted-well border rounded-xl mb-4"
           >
             {(
               [
-                { id: 'passenger', label: 'Passageiro' },
+                { id: 'passenger', label: 'Cliente' },
                 { id: 'driver', label: 'Motorista' },
                 { id: 'admin', label: 'Admin' },
               ] as const
@@ -2820,9 +3440,10 @@ export default function App() {
               <button
                 key={r.id}
                 type="button"
-                onClick={() => setSandboxRole(r.id)}
+                data-testid={`mobile-mode-switch-${r.id}`}
+                onClick={() => handleAdminSwitchMode(r.id)}
                 className={`min-h-[38px] rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
-                  sandboxRole === r.id ? 'pm-subcard shadow-xs' : 'pm-text-muted'
+                  activeRole === r.id ? 'pm-subcard shadow-xs' : 'pm-text-muted'
                 }`}
               >
                 {r.label}
@@ -2832,7 +3453,7 @@ export default function App() {
         )}
 
         {/* Sandbox Driver Persona Selector (Approved vs Pending Approval) */}
-        {envMode === 'sandbox' && sandboxRole === 'driver' && (
+        {envMode === 'sandbox' && activeRole === 'driver' && !maintenanceBlocking && (
           <div className="mb-4 pm-card border rounded-2xl p-2.5 flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-semibold pm-text-muted px-1">
               Conta de motorista no Sandbox:
@@ -2867,6 +3488,26 @@ export default function App() {
         {userIsRestricted ? (
           <AccountRestrictedScreen
             user={currentUser}
+            theme={theme}
+            onToggleTheme={handleToggleTheme}
+            onLogout={handleLogout}
+          />
+        ) : maintenanceBlocking ? (
+          <MaintenanceScreen
+            user={currentUser}
+            viewingRole={activeRole === 'driver' ? 'driver' : 'passenger'}
+            maintenanceMessage={currentSettings.maintenanceMessage}
+            isAdminPreview={canSwitchMode}
+            onReturnToAdmin={canSwitchMode ? () => handleAdminSwitchMode('admin') : undefined}
+            onDisableMaintenance={
+              canSwitchMode
+                ? () =>
+                    handleUpdateSettings({
+                      ...currentSettings,
+                      maintenanceMode: false,
+                    })
+                : undefined
+            }
             theme={theme}
             onToggleTheme={handleToggleTheme}
             onLogout={handleLogout}
@@ -2907,7 +3548,9 @@ export default function App() {
               const passengerRidesList =
                 envMode === 'sandbox'
                   ? visibleSandboxRides.filter((r) => r.passengerId === currentUser.uid)
-                  : visibleFbPassengerRides;
+                  : isFirebaseAdmin
+                    ? visibleFbAdminRides.filter((r) => r.passengerId === currentUser.uid)
+                    : visibleFbPassengerRides;
               const passengerActiveRide = passengerRidesList.find(
                 (r) =>
                   r.status === 'accepted' ||
@@ -2938,6 +3581,7 @@ export default function App() {
                   }
                   onSubmitRating={handleSubmitRating}
                   onMarkNotificationRead={handleMarkNotificationRead}
+                  onMarkAllNotificationsRead={handleMarkAllNotificationsRead}
                   onUpdateProfile={handleUpdateProfile}
                   onRegisterPushToken={handleRegisterPushToken}
                   onRegisterExpoToken={handleRegisterExpoToken}
@@ -2951,6 +3595,8 @@ export default function App() {
                   onSendChatMessage={handleSendChatMessage}
                   theme={theme}
                   onToggleTheme={handleToggleTheme}
+                  onLogout={handleLogout}
+                  requestedTabSignal={passengerTabSignal}
                 />
               );
             })()}
@@ -2959,7 +3605,9 @@ export default function App() {
               const driverRidesList =
                 envMode === 'sandbox'
                   ? visibleSandboxRides.filter((r) => r.driverId === currentUser.uid)
-                  : visibleFbDriverRides;
+                  : isFirebaseAdmin
+                    ? visibleFbAdminRides.filter((r) => r.driverId === currentUser.uid)
+                    : visibleFbDriverRides;
               const driverActiveRide = driverRidesList.find(
                 (r) =>
                   r.status === 'accepted' ||
@@ -2988,7 +3636,12 @@ export default function App() {
                           (r) =>
                             r.status === 'requested' || r.status === 'searching_driver'
                         )
-                      : fbOpenRides
+                      : isFirebaseAdmin
+                        ? visibleFbAdminRides.filter(
+                            (r) =>
+                              r.status === 'requested' || r.status === 'searching_driver'
+                          )
+                        : fbOpenRides
                   }
                   notifications={userNotifications}
                   pushTokens={userPushTokens}
@@ -3008,6 +3661,7 @@ export default function App() {
                   onUpdateProfile={handleUpdateProfile}
                   onUpdatePixKey={handleUpdateDriverPixKey}
                   onMarkNotificationRead={handleMarkNotificationRead}
+                  onMarkAllNotificationsRead={handleMarkAllNotificationsRead}
                   onRegisterPushToken={handleRegisterPushToken}
                   onRegisterExpoToken={handleRegisterExpoToken}
                   onSendTestPush={handleSendTestPush}
@@ -3017,8 +3671,23 @@ export default function App() {
                     envMode === 'sandbox' ? sandbox.rideMessages : fbRideChatMessages
                   }
                   onSendChatMessage={handleSendChatMessage}
+                  commissions={
+                    envMode === 'sandbox'
+                      ? sandbox.driverCommissions.filter((c) => c.driverId === currentUser.uid)
+                      : fbDriverCommissions
+                  }
+                  monthlyStatements={
+                    envMode === 'sandbox'
+                      ? sandbox.driverMonthlyStatements.filter(
+                          (s) => s.driverId === currentUser.uid
+                        )
+                      : fbDriverStatements
+                  }
+                  onReportCommissionPayment={handleReportCommissionPayment}
                   theme={theme}
                   onToggleTheme={handleToggleTheme}
+                  onLogout={handleLogout}
+                  requestedTabSignal={driverTabSignal}
                 />
               );
             })()}
@@ -3042,6 +3711,14 @@ export default function App() {
                 auditLogs={
                   envMode === 'sandbox' ? sandbox.adminAuditLogs : fbAdminAuditLogs
                 }
+                commissions={
+                  envMode === 'sandbox' ? sandbox.driverCommissions : fbAdminCommissions
+                }
+                monthlyStatements={
+                  envMode === 'sandbox'
+                    ? sandbox.driverMonthlyStatements
+                    : fbAdminStatements
+                }
                 settings={currentSettings}
                 onUpdateSettings={handleUpdateSettings}
                 onToggleUserActive={handleToggleUserActive}
@@ -3049,6 +3726,7 @@ export default function App() {
                 onUpdateReportReview={handleUpdateReportReview}
                 onApplyModerationPenalty={handleApplyModerationPenalty}
                 onSendBroadcastPush={handleSendBroadcastPush}
+                onConfirmCommissionPayment={handleConfirmCommissionPayment}
               />
             )}
           </>

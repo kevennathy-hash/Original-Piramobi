@@ -64,6 +64,14 @@ test('findMatchingMaranhaoDestination matches accented and unaccented MA cities'
   const codo = findMatchingMaranhaoDestination('codo ma', MARANHAO_DESTINATIONS);
   assert.ok(codo);
   assert.equal(codo.address, 'Codó - MA');
+
+  const saoMatheus = findMatchingMaranhaoDestination('São Matheus', MARANHAO_DESTINATIONS);
+  assert.ok(saoMatheus);
+  assert.equal(saoMatheus.address, 'São Mateus do Maranhão - MA');
+
+  const catanhede = findMatchingMaranhaoDestination('Catanhede', MARANHAO_DESTINATIONS);
+  assert.ok(catanhede);
+  assert.equal(catanhede.address, 'Cantanhede - MA');
 });
 
 test('formatFullAddressBR formats street, number, neighborhood, and city cleanly', () => {

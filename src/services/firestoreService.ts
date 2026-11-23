@@ -31,7 +31,10 @@ import { auth, db, handleFirestoreError, OperationType } from '../firebase/confi
 import type {
   AdminAuditLog,
   AppNotification,
+  CommissionPaymentStatus,
   DriverApprovalStatus,
+  DriverCommissionRecord,
+  DriverMonthlyStatement,
   DriverProfile,
   FirebaseCollectionCount,
   GeoPointData,
@@ -56,7 +59,19 @@ import type {
   Vehicle,
   VehicleCategory,
 } from '../types';
-import { canTransitionRideStatus, generateSafeId, sanitizePixKey } from '../utils/rideEngine';
+import {
+  buildDriverMonthlyStatementsFromRecords,
+  calculateRideFinancialSplit,
+  DEFAULT_COMMISSION_PERCENT,
+  formatCompetenceMonth,
+  getCommissionRecordId,
+} from '../utils/driverFinance';
+import {
+  canTransitionRideStatus,
+  generateSafeId,
+  migrateLegacyDefaultTariffSettings,
+  sanitizePixKey,
+} from '../utils/rideEngine';
 import {
   NOTIFICATION_RETENTION_MS,
   RIDE_HISTORY_RETENTION_MS,
@@ -181,6 +196,17 @@ export async function fetchUserProfile(uid: string): Promise<UserProfile | null>
     const snap = await getDoc(doc(db, 'users', uid));
     if (!snap.exists()) return null;
     return mapUserDoc(snap.data());
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function fetchDriverProfile(uid: string): Promise<DriverProfile | null> {
+  const path = `drivers/${uid}`;
+  try {
+    const snap = await getDoc(doc(db, 'drivers', uid));
+    if (!snap.exists()) return null;
+    return mapDriverDoc(snap.data());
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, path);
   }
@@ -933,6 +959,20 @@ export async function markNotificationRead(notificationId: string): Promise<void
   }
 }
 
+export async function markAllNotificationsRead(notificationIds: string[]): Promise<void> {
+  if (notificationIds.length === 0) return;
+  const path = 'notifications';
+  try {
+    const batch = writeBatch(db);
+    notificationIds.slice(0, 400).forEach((id) => {
+      batch.update(doc(db, 'notifications', id), { read: true });
+    });
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
 export async function registerDevicePushToken(
   userId: string,
   token: string,
@@ -1136,6 +1176,19 @@ export async function saveTariffSettings(settings: TariffSettings): Promise<void
       maxPlausibleSpeedMps: Number(
         settings.maxPlausibleSpeedMps ?? DEFAULT_TARIFF_SETTINGS.maxPlausibleSpeedMps
       ),
+      commissionPercent: Number(
+        settings.commissionPercent ?? DEFAULT_TARIFF_SETTINGS.commissionPercent ?? 10
+      ),
+      companyPixKey: sanitizePixKey(
+        settings.companyPixKey ?? DEFAULT_TARIFF_SETTINGS.companyPixKey ?? ''
+      ).slice(0, 140),
+      companyPixReceiverName: (
+        settings.companyPixReceiverName ??
+        DEFAULT_TARIFF_SETTINGS.companyPixReceiverName ??
+        'PiraMobi Mobilidade Urbana'
+      )
+        .trim()
+        .slice(0, 100),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -1340,6 +1393,8 @@ export async function fetchFirestoreCollectionCounts(): Promise<FirebaseCollecti
     { collection: 'ratings', label: 'Avaliações (ratings)' },
     { collection: 'reports', label: 'Denúncias (reports)' },
     { collection: 'adminAuditLogs', label: 'Trilha de Auditoria (adminAuditLogs)' },
+    { collection: 'driverCommissions', label: 'Comissões (driverCommissions)' },
+    { collection: 'driverMonthlyStatements', label: 'Fechamentos Mensais (driverMonthlyStatements)' },
   ];
 
   return Promise.all(
@@ -1372,59 +1427,79 @@ export function subscribeTariffSettings(cb: (settings: TariffSettings) => void):
     (snap) => {
       if (snap.exists()) {
         const d = snap.data();
-        cb({
-          baseFare: Number(d.baseFare ?? DEFAULT_TARIFF_SETTINGS.baseFare),
-          pricePerKm: Number(d.pricePerKm ?? DEFAULT_TARIFF_SETTINGS.pricePerKm),
-          pricePerMinute: Number(d.pricePerMinute ?? DEFAULT_TARIFF_SETTINGS.pricePerMinute),
-          extraPassengerFeePercent: Number(
-            d.extraPassengerFeePercent ?? DEFAULT_TARIFF_SETTINGS.extraPassengerFeePercent
-          ),
-          minimumFare: Number(d.minimumFare ?? DEFAULT_TARIFF_SETTINGS.minimumFare),
-          motoBaseFare: Number(d.motoBaseFare ?? DEFAULT_TARIFF_SETTINGS.motoBaseFare),
-          motoPricePerKm: Number(d.motoPricePerKm ?? DEFAULT_TARIFF_SETTINGS.motoPricePerKm),
-          motoPricePerMinute: Number(
-            d.motoPricePerMinute ?? DEFAULT_TARIFF_SETTINGS.motoPricePerMinute
-          ),
-          motoMinimumFare: Number(d.motoMinimumFare ?? DEFAULT_TARIFF_SETTINGS.motoMinimumFare),
-          currency: d.currency || 'BRL',
-          searchRadius: Number(d.searchRadius ?? DEFAULT_TARIFF_SETTINGS.searchRadius),
-          requestExpirationSeconds: Number(
-            d.requestExpirationSeconds ?? DEFAULT_TARIFF_SETTINGS.requestExpirationSeconds
-          ),
-          proximityAlertMeters: Number(
-            d.proximityAlertMeters ?? DEFAULT_TARIFF_SETTINGS.proximityAlertMeters
-          ),
-          arrivalRadiusMeters: Number(
-            d.arrivalRadiusMeters ?? DEFAULT_TARIFF_SETTINGS.arrivalRadiusMeters
-          ),
-          maxGpsAccuracyMeters: Number(
-            d.maxGpsAccuracyMeters ?? DEFAULT_TARIFF_SETTINGS.maxGpsAccuracyMeters
-          ),
-          distantUpdateIntervalSeconds: Number(
-            d.distantUpdateIntervalSeconds ?? DEFAULT_TARIFF_SETTINGS.distantUpdateIntervalSeconds
-          ),
-          nearUpdateIntervalSeconds: Number(
-            d.nearUpdateIntervalSeconds ?? DEFAULT_TARIFF_SETTINGS.nearUpdateIntervalSeconds
-          ),
-          inProgressUpdateIntervalSeconds: Number(
-            d.inProgressUpdateIntervalSeconds ??
-              DEFAULT_TARIFF_SETTINGS.inProgressUpdateIntervalSeconds
-          ),
-          minDisplacementMeters: Number(
-            d.minDisplacementMeters ?? DEFAULT_TARIFF_SETTINGS.minDisplacementMeters
-          ),
-          arrivalConsecutiveReadings: Number(
-            d.arrivalConsecutiveReadings ?? DEFAULT_TARIFF_SETTINGS.arrivalConsecutiveReadings
-          ),
-          staleLocationThresholdSeconds: Number(
-            d.staleLocationThresholdSeconds ??
-              DEFAULT_TARIFF_SETTINGS.staleLocationThresholdSeconds
-          ),
-          maxPlausibleSpeedMps: Number(
-            d.maxPlausibleSpeedMps ?? DEFAULT_TARIFF_SETTINGS.maxPlausibleSpeedMps
-          ),
-          updatedAt: d.updatedAt ? tsToIso(d.updatedAt) : undefined,
-        });
+        cb(
+          migrateLegacyDefaultTariffSettings({
+            baseFare: Number(d.baseFare ?? DEFAULT_TARIFF_SETTINGS.baseFare),
+            pricePerKm: Number(d.pricePerKm ?? DEFAULT_TARIFF_SETTINGS.pricePerKm),
+            pricePerMinute: Number(d.pricePerMinute ?? DEFAULT_TARIFF_SETTINGS.pricePerMinute),
+            extraPassengerFeePercent: Number(
+              d.extraPassengerFeePercent ?? DEFAULT_TARIFF_SETTINGS.extraPassengerFeePercent
+            ),
+            minimumFare: Number(d.minimumFare ?? DEFAULT_TARIFF_SETTINGS.minimumFare),
+            motoBaseFare: Number(d.motoBaseFare ?? DEFAULT_TARIFF_SETTINGS.motoBaseFare),
+            motoPricePerKm: Number(d.motoPricePerKm ?? DEFAULT_TARIFF_SETTINGS.motoPricePerKm),
+            motoPricePerMinute: Number(
+              d.motoPricePerMinute ?? DEFAULT_TARIFF_SETTINGS.motoPricePerMinute
+            ),
+            motoMinimumFare: Number(d.motoMinimumFare ?? DEFAULT_TARIFF_SETTINGS.motoMinimumFare),
+            currency: d.currency || 'BRL',
+            searchRadius: Number(d.searchRadius ?? DEFAULT_TARIFF_SETTINGS.searchRadius),
+            requestExpirationSeconds: Number(
+              d.requestExpirationSeconds ?? DEFAULT_TARIFF_SETTINGS.requestExpirationSeconds
+            ),
+            proximityAlertMeters: Number(
+              d.proximityAlertMeters ?? DEFAULT_TARIFF_SETTINGS.proximityAlertMeters
+            ),
+            arrivalRadiusMeters: Number(
+              d.arrivalRadiusMeters ?? DEFAULT_TARIFF_SETTINGS.arrivalRadiusMeters
+            ),
+            maxGpsAccuracyMeters: Number(
+              d.maxGpsAccuracyMeters ?? DEFAULT_TARIFF_SETTINGS.maxGpsAccuracyMeters
+            ),
+            distantUpdateIntervalSeconds: Number(
+              d.distantUpdateIntervalSeconds ?? DEFAULT_TARIFF_SETTINGS.distantUpdateIntervalSeconds
+            ),
+            nearUpdateIntervalSeconds: Number(
+              d.nearUpdateIntervalSeconds ?? DEFAULT_TARIFF_SETTINGS.nearUpdateIntervalSeconds
+            ),
+            inProgressUpdateIntervalSeconds: Number(
+              d.inProgressUpdateIntervalSeconds ??
+                DEFAULT_TARIFF_SETTINGS.inProgressUpdateIntervalSeconds
+            ),
+            minDisplacementMeters: Number(
+              d.minDisplacementMeters ?? DEFAULT_TARIFF_SETTINGS.minDisplacementMeters
+            ),
+            arrivalConsecutiveReadings: Number(
+              d.arrivalConsecutiveReadings ?? DEFAULT_TARIFF_SETTINGS.arrivalConsecutiveReadings
+            ),
+            staleLocationThresholdSeconds: Number(
+              d.staleLocationThresholdSeconds ??
+                DEFAULT_TARIFF_SETTINGS.staleLocationThresholdSeconds
+            ),
+            maxPlausibleSpeedMps: Number(
+              d.maxPlausibleSpeedMps ?? DEFAULT_TARIFF_SETTINGS.maxPlausibleSpeedMps
+            ),
+            commissionPercent: Number(
+              d.commissionPercent ?? DEFAULT_TARIFF_SETTINGS.commissionPercent ?? 10
+            ),
+            companyPixKey:
+              typeof d.companyPixKey === 'string'
+                ? d.companyPixKey
+                : DEFAULT_TARIFF_SETTINGS.companyPixKey,
+            companyPixReceiverName:
+              typeof d.companyPixReceiverName === 'string'
+                ? d.companyPixReceiverName
+                : DEFAULT_TARIFF_SETTINGS.companyPixReceiverName,
+            maintenanceMode: Boolean(d.maintenanceMode),
+            maintenanceMessage:
+              typeof d.maintenanceMessage === 'string' && d.maintenanceMessage.trim()
+                ? d.maintenanceMessage
+                : DEFAULT_TARIFF_SETTINGS.maintenanceMessage,
+            maintenanceUpdatedBy:
+              typeof d.maintenanceUpdatedBy === 'string' ? d.maintenanceUpdatedBy : undefined,
+            updatedAt: d.updatedAt ? tsToIso(d.updatedAt) : undefined,
+          })
+        );
       } else {
         cb(DEFAULT_TARIFF_SETTINGS);
       }
@@ -1960,5 +2035,531 @@ export async function deleteExpiredNotificationRecord(notificationId: string): P
   } catch {
     // Ignore benign not-found/race errors during 24h notification cleanup
   }
+}
+
+function mapDriverCommissionDoc(d: Record<string, unknown>): DriverCommissionRecord {
+  return {
+    id: String(d.id),
+    rideId: String(d.rideId),
+    driverId: String(d.driverId),
+    driverName: String(d.driverName || 'Motorista PiraMobi'),
+    passengerName: d.passengerName ? String(d.passengerName) : undefined,
+    originAddress: String(d.originAddress || 'Pirapemas - MA'),
+    destinationAddress: String(d.destinationAddress || 'Destino'),
+    vehicleType: d.vehicleType === 'moto' ? 'moto' : 'car',
+    paymentMethod: d.paymentMethod === 'cash' ? 'cash' : 'pix',
+    competenceMonth: String(d.competenceMonth || formatCompetenceMonth(tsToIso(d.rideCompletedAt))),
+    rideCompletedAt: tsToIso(d.rideCompletedAt),
+    grossAmount: Number(d.grossAmount ?? 0),
+    commissionRate: Number(d.commissionRate ?? DEFAULT_COMMISSION_PERCENT),
+    commissionAmount: Number(d.commissionAmount ?? 0),
+    netAmount: Number(d.netAmount ?? 0),
+    status: (d.status as CommissionPaymentStatus) || 'pending',
+    driverReportedPaidAt: d.driverReportedPaidAt ? tsToIso(d.driverReportedPaidAt) : undefined,
+    driverPaymentNote: d.driverPaymentNote ? String(d.driverPaymentNote) : undefined,
+    paidAt: d.paidAt ? tsToIso(d.paidAt) : undefined,
+    confirmedBy: d.confirmedBy ? String(d.confirmedBy) : undefined,
+    confirmedByName: d.confirmedByName ? String(d.confirmedByName) : undefined,
+    createdAt: tsToIso(d.createdAt),
+    updatedAt: tsToIso(d.updatedAt),
+  };
+}
+
+function mapDriverMonthlyStatementDoc(d: Record<string, unknown>): DriverMonthlyStatement {
+  return {
+    id: String(d.id),
+    driverId: String(d.driverId),
+    driverName: String(d.driverName || 'Motorista PiraMobi'),
+    competenceMonth: String(d.competenceMonth || ''),
+    closed: Boolean(d.closed),
+    closedAt: d.closedAt ? tsToIso(d.closedAt) : undefined,
+    completedRidesCount: Number(d.completedRidesCount ?? 0),
+    grossTotal: Number(d.grossTotal ?? 0),
+    commissionRateSnapshot: Number(d.commissionRateSnapshot ?? DEFAULT_COMMISSION_PERCENT),
+    commissionTotal: Number(d.commissionTotal ?? 0),
+    paidCommissionTotal: Number(d.paidCommissionTotal ?? 0),
+    awaitingConfirmationTotal: Number(d.awaitingConfirmationTotal ?? 0),
+    pendingCommissionTotal: Number(d.pendingCommissionTotal ?? 0),
+    netTotal: Number(d.netTotal ?? 0),
+    updatedAt: tsToIso(d.updatedAt),
+  };
+}
+
+async function calculateValidatedSplit(params: {
+  rideId: string;
+  grossAmount: number;
+  commissionRate: number;
+  completedAtIso: string;
+}) {
+  const local = calculateRideFinancialSplit(params.grossAmount, params.commissionRate);
+  try {
+    const token = await auth.currentUser?.getIdToken().catch(() => null);
+    if (!token || typeof fetch === 'undefined') {
+      return {
+        ...local,
+        competenceMonth: formatCompetenceMonth(params.completedAtIso),
+      };
+    }
+    const res = await fetch('/api/finance/calculate', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        rideId: params.rideId,
+        grossAmount: params.grossAmount,
+        commissionRate: params.commissionRate,
+        completedAt: params.completedAtIso,
+      }),
+    });
+    if (!res.ok) {
+      return {
+        ...local,
+        competenceMonth: formatCompetenceMonth(params.completedAtIso),
+      };
+    }
+    const json = (await res.json()) as {
+      ok?: boolean;
+      grossAmount?: number;
+      commissionRate?: number;
+      commissionAmount?: number;
+      netAmount?: number;
+      competenceMonth?: string;
+    };
+    if (json.ok && typeof json.commissionAmount === 'number' && typeof json.netAmount === 'number') {
+      return {
+        grossAmount: json.grossAmount ?? local.grossAmount,
+        commissionRate: json.commissionRate ?? local.commissionRate,
+        commissionAmount: json.commissionAmount,
+        netAmount: json.netAmount,
+        competenceMonth: json.competenceMonth || formatCompetenceMonth(params.completedAtIso),
+      };
+    }
+  } catch {
+    // Fallback to deterministic local math when offline
+  }
+  return {
+    ...local,
+    competenceMonth: formatCompetenceMonth(params.completedAtIso),
+  };
+}
+
+export async function syncDriverMonthlyStatementsInFirestore(params: {
+  driverId: string;
+  driverName: string;
+  records: DriverCommissionRecord[];
+  existingStatements?: DriverMonthlyStatement[];
+  commissionRateDefault?: number;
+  targetMonthsOnly?: string[];
+  allowPaidUpdate?: boolean;
+}): Promise<void> {
+  const computed = buildDriverMonthlyStatementsFromRecords({
+    driverId: params.driverId,
+    driverName: params.driverName,
+    records: params.records,
+    existingStatements: params.existingStatements,
+    commissionRateDefault: params.commissionRateDefault,
+  });
+
+  const existingById = new Map<string, DriverMonthlyStatement>();
+  for (const s of params.existingStatements || []) {
+    existingById.set(s.id, s);
+  }
+
+  const targetSet = params.targetMonthsOnly ? new Set(params.targetMonthsOnly) : null;
+
+  for (const stmt of computed) {
+    if (targetSet && !targetSet.has(stmt.competenceMonth)) continue;
+    const prev = existingById.get(stmt.id);
+    const unchanged =
+      prev &&
+      prev.closed === stmt.closed &&
+      prev.completedRidesCount === stmt.completedRidesCount &&
+      prev.grossTotal === stmt.grossTotal &&
+      prev.commissionTotal === stmt.commissionTotal &&
+      prev.paidCommissionTotal === stmt.paidCommissionTotal &&
+      prev.awaitingConfirmationTotal === stmt.awaitingConfirmationTotal &&
+      prev.pendingCommissionTotal === stmt.pendingCommissionTotal &&
+      prev.netTotal === stmt.netTotal;
+
+    if (unchanged) continue;
+
+    // Non-admin callers cannot modify paidCommissionTotal if a doc already exists with a different value
+    if (prev && !params.allowPaidUpdate && prev.paidCommissionTotal !== stmt.paidCommissionTotal) {
+      continue;
+    }
+
+    const payload: Record<string, unknown> = {
+      id: stmt.id,
+      driverId: stmt.driverId,
+      driverName: stmt.driverName.slice(0, 100),
+      competenceMonth: stmt.competenceMonth,
+      closed: stmt.closed,
+      completedRidesCount: stmt.completedRidesCount,
+      grossTotal: stmt.grossTotal,
+      commissionRateSnapshot: stmt.commissionRateSnapshot,
+      commissionTotal: stmt.commissionTotal,
+      paidCommissionTotal: stmt.paidCommissionTotal,
+      awaitingConfirmationTotal: stmt.awaitingConfirmationTotal,
+      pendingCommissionTotal: stmt.pendingCommissionTotal,
+      netTotal: stmt.netTotal,
+      updatedAt: serverTimestamp(),
+    };
+    if (stmt.closedAt) {
+      payload.closedAt = Timestamp.fromDate(new Date(stmt.closedAt));
+    }
+
+    await setDoc(doc(db, 'driverMonthlyStatements', stmt.id), payload).catch(() => {});
+  }
+}
+
+export async function recordRideCompletionFinance(params: {
+  ride: Ride;
+  commissionRate?: number;
+}): Promise<DriverCommissionRecord | null> {
+  const { ride } = params;
+  if (!ride.driverId) return null;
+
+  const commId = getCommissionRecordId(ride.id);
+  const commRef = doc(db, 'driverCommissions', commId);
+
+  try {
+    const existingSnap = await getDoc(commRef);
+    if (existingSnap.exists()) {
+      return mapDriverCommissionDoc(existingSnap.data());
+    }
+
+    const completedAtIso = ride.completedAt || new Date().toISOString();
+    const grossRaw =
+      typeof ride.finalPrice === 'number' && Number.isFinite(ride.finalPrice) && ride.finalPrice > 0
+        ? ride.finalPrice
+        : ride.estimatedPrice;
+
+    const split = await calculateValidatedSplit({
+      rideId: ride.id,
+      grossAmount: grossRaw,
+      commissionRate: params.commissionRate ?? DEFAULT_COMMISSION_PERCENT,
+      completedAtIso,
+    });
+
+    await setDoc(commRef, {
+      id: commId,
+      rideId: ride.id,
+      driverId: ride.driverId,
+      driverName: (ride.driverName || 'Motorista PiraMobi').trim().slice(0, 100),
+      passengerName: (ride.passengerName || 'Passageiro').trim().slice(0, 100),
+      originAddress: (ride.origin?.address || 'Pirapemas - MA').trim().slice(0, 240),
+      destinationAddress: (ride.destination?.address || 'Destino').trim().slice(0, 240),
+      vehicleType: ride.vehicleType === 'moto' ? 'moto' : 'car',
+      paymentMethod: ride.paymentMethod === 'cash' ? 'cash' : 'pix',
+      competenceMonth: split.competenceMonth,
+      rideCompletedAt: Timestamp.fromDate(new Date(completedAtIso)),
+      grossAmount: split.grossAmount,
+      commissionRate: split.commissionRate,
+      commissionAmount: split.commissionAmount,
+      netAmount: split.netAmount,
+      status: 'pending',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    // Update driver aggregate earnings & ride count atomically
+    const driverRef = doc(db, 'drivers', ride.driverId);
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(driverRef);
+      if (!snap.exists()) return;
+      const d = snap.data();
+      tx.update(driverRef, {
+        totalRides: Number(d.totalRides ?? 0) + 1,
+        totalEarnings: Number((Number(d.totalEarnings ?? 0) + split.netAmount).toFixed(2)),
+        updatedAt: serverTimestamp(),
+      });
+    }).catch(() => {});
+
+    // Recompute monthly statement for the driver's competence month
+    const q = query(collection(db, 'driverCommissions'), where('driverId', '==', ride.driverId));
+    const snap = await getDocs(q);
+    const records = snap.docs.map((s) => mapDriverCommissionDoc(s.data()));
+    await syncDriverMonthlyStatementsInFirestore({
+      driverId: ride.driverId,
+      driverName: ride.driverName || 'Motorista PiraMobi',
+      records,
+      commissionRateDefault: split.commissionRate,
+      targetMonthsOnly: [split.competenceMonth],
+    });
+
+    return {
+      id: commId,
+      rideId: ride.id,
+      driverId: ride.driverId,
+      driverName: ride.driverName || 'Motorista PiraMobi',
+      passengerName: ride.passengerName || 'Passageiro',
+      originAddress: ride.origin?.address || 'Pirapemas - MA',
+      destinationAddress: ride.destination?.address || 'Destino',
+      vehicleType: ride.vehicleType || 'car',
+      paymentMethod: ride.paymentMethod || 'pix',
+      competenceMonth: split.competenceMonth,
+      rideCompletedAt: completedAtIso,
+      grossAmount: split.grossAmount,
+      commissionRate: split.commissionRate,
+      commissionAmount: split.commissionAmount,
+      netAmount: split.netAmount,
+      status: 'pending',
+      createdAt: completedAtIso,
+      updatedAt: completedAtIso,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `driverCommissions/${commId}`);
+    return null;
+  }
+}
+
+export function subscribeDriverCommissions(
+  driverId: string,
+  cb: (records: DriverCommissionRecord[]) => void
+): () => void {
+  const path = 'driverCommissions';
+  const q = query(collection(db, 'driverCommissions'), where('driverId', '==', driverId));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs
+        .map((s) => mapDriverCommissionDoc(s.data()))
+        .sort((a, b) => new Date(b.rideCompletedAt).getTime() - new Date(a.rideCompletedAt).getTime());
+      cb(items);
+    },
+    (error) => handleFirestoreError(error, OperationType.LIST, path)
+  );
+}
+
+export function subscribeDriverMonthlyStatements(
+  driverId: string,
+  cb: (statements: DriverMonthlyStatement[]) => void
+): () => void {
+  const path = 'driverMonthlyStatements';
+  const q = query(collection(db, 'driverMonthlyStatements'), where('driverId', '==', driverId));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs
+        .map((s) => mapDriverMonthlyStatementDoc(s.data()))
+        .sort((a, b) => b.competenceMonth.localeCompare(a.competenceMonth));
+      cb(items);
+    },
+    (error) => handleFirestoreError(error, OperationType.LIST, path)
+  );
+}
+
+export function subscribeAdminFinanceCollections(callbacks: {
+  onCommissions: (records: DriverCommissionRecord[]) => void;
+  onStatements: (statements: DriverMonthlyStatement[]) => void;
+}): () => void {
+  const unsubComm = onSnapshot(
+    collection(db, 'driverCommissions'),
+    (snap) => {
+      const items = snap.docs
+        .map((s) => mapDriverCommissionDoc(s.data()))
+        .sort((a, b) => new Date(b.rideCompletedAt).getTime() - new Date(a.rideCompletedAt).getTime());
+      callbacks.onCommissions(items);
+    },
+    (error) => handleFirestoreError(error, OperationType.LIST, 'driverCommissions')
+  );
+
+  const unsubStmt = onSnapshot(
+    collection(db, 'driverMonthlyStatements'),
+    (snap) => {
+      const items = snap.docs
+        .map((s) => mapDriverMonthlyStatementDoc(s.data()))
+        .sort((a, b) => b.competenceMonth.localeCompare(a.competenceMonth));
+      callbacks.onStatements(items);
+    },
+    (error) => handleFirestoreError(error, OperationType.LIST, 'driverMonthlyStatements')
+  );
+
+  return () => {
+    unsubComm();
+    unsubStmt();
+  };
+}
+
+export async function reportDriverCommissionPayment(params: {
+  commissionIds: string[];
+  driverId: string;
+  driverName: string;
+  paymentNote?: string;
+  allDriverRecords?: DriverCommissionRecord[];
+  existingStatements?: DriverMonthlyStatement[];
+}): Promise<number> {
+  const uniqueIds = Array.from(new Set(params.commissionIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return 0;
+
+  let updatedCount = 0;
+  try {
+    for (let i = 0; i < uniqueIds.length; i += 400) {
+      const slice = uniqueIds.slice(i, i + 400);
+      const batch = writeBatch(db);
+      for (const commId of slice) {
+        const updatePayload: Record<string, unknown> = {
+          status: 'awaiting_confirmation',
+          driverReportedPaidAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        };
+        if (params.paymentNote && params.paymentNote.trim()) {
+          updatePayload.driverPaymentNote = params.paymentNote.trim().slice(0, 240);
+        }
+        batch.update(doc(db, 'driverCommissions', commId), updatePayload);
+        updatedCount += 1;
+      }
+      await batch.commit();
+    }
+
+    if (params.allDriverRecords && params.allDriverRecords.length > 0) {
+      const idSet = new Set(uniqueIds);
+      const nowIso = new Date().toISOString();
+      const updatedRecords = params.allDriverRecords.map((r) =>
+        idSet.has(r.id) && r.status === 'pending'
+          ? {
+              ...r,
+              status: 'awaiting_confirmation' as CommissionPaymentStatus,
+              driverReportedPaidAt: nowIso,
+              driverPaymentNote: params.paymentNote?.trim() || r.driverPaymentNote,
+              updatedAt: nowIso,
+            }
+          : r
+      );
+      await syncDriverMonthlyStatementsInFirestore({
+        driverId: params.driverId,
+        driverName: params.driverName,
+        records: updatedRecords,
+        existingStatements: params.existingStatements,
+      });
+    }
+    return updatedCount;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, 'driverCommissions');
+    return 0;
+  }
+}
+
+export async function confirmCommissionPaymentAdmin(params: {
+  commissionIds: string[];
+  driverId: string;
+  driverName: string;
+  adminId: string;
+  adminEmail: string;
+  adminName: string;
+  allDriverRecords: DriverCommissionRecord[];
+  existingStatements?: DriverMonthlyStatement[];
+}): Promise<number> {
+  const uniqueIds = Array.from(new Set(params.commissionIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return 0;
+
+  try {
+    for (let i = 0; i < uniqueIds.length; i += 400) {
+      const slice = uniqueIds.slice(i, i + 400);
+      const batch = writeBatch(db);
+      for (const commId of slice) {
+        batch.update(doc(db, 'driverCommissions', commId), {
+          status: 'paid',
+          paidAt: serverTimestamp(),
+          confirmedBy: params.adminId,
+          confirmedByName: params.adminName.trim().slice(0, 100),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+    }
+
+    const idSet = new Set(uniqueIds);
+    const nowIso = new Date().toISOString();
+    let confirmedTotal = 0;
+    const updatedRecords = params.allDriverRecords.map((r) => {
+      if (idSet.has(r.id)) {
+        confirmedTotal += r.commissionAmount;
+        return {
+          ...r,
+          status: 'paid' as CommissionPaymentStatus,
+          paidAt: nowIso,
+          confirmedBy: params.adminId,
+          confirmedByName: params.adminName,
+          updatedAt: nowIso,
+        };
+      }
+      return r;
+    });
+
+    await syncDriverMonthlyStatementsInFirestore({
+      driverId: params.driverId,
+      driverName: params.driverName,
+      records: updatedRecords,
+      existingStatements: params.existingStatements,
+      allowPaidUpdate: true,
+    });
+
+    const logId = generateSafeId('aud');
+    await setDoc(doc(db, 'adminAuditLogs', logId), {
+      id: logId,
+      actionType: 'commission_paid_confirmed',
+      targetUserId: params.driverId,
+      targetUserName: params.driverName.slice(0, 100),
+      relatedId: uniqueIds[0],
+      adminId: params.adminId,
+      adminEmail: params.adminEmail.slice(0, 150),
+      summary: `Recebimento Pix de comissão confirmado para ${params.driverName} (R$ ${confirmedTotal.toFixed(2)}).`.slice(
+        0,
+        300
+      ),
+      details: `${uniqueIds.length} lançamento(s) marcado(s) como pago(s).`,
+      createdAt: serverTimestamp(),
+    });
+
+    return uniqueIds.length;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, 'driverCommissions');
+    return 0;
+  }
+}
+
+export async function createBatchAdminNotifications(params: {
+  userIds: string[];
+  title: string;
+  body: string;
+  type?: AppNotification['type'];
+  rideId?: string;
+}): Promise<number> {
+  const uniqueUserIds = Array.from(
+    new Set(params.userIds.map((u) => u.trim()).filter((u) => u.length > 0))
+  );
+  if (uniqueUserIds.length === 0) return 0;
+
+  let created = 0;
+  const expiresAt = Timestamp.fromMillis(Date.now() + NOTIFICATION_RETENTION_MS);
+
+  for (let i = 0; i < uniqueUserIds.length; i += 450) {
+    const chunk = uniqueUserIds.slice(i, i + 450);
+    const batch = writeBatch(db);
+    for (const userId of chunk) {
+      const notifId = generateSafeId('notif');
+      batch.set(doc(db, 'notifications', notifId), {
+        id: notifId,
+        userId,
+        title: params.title.trim().slice(0, 120),
+        body: params.body.trim().slice(0, 400),
+        type: params.type || 'admin_broadcast',
+        rideId: params.rideId || '',
+        read: false,
+        createdAt: serverTimestamp(),
+        expiresAt,
+      });
+      created += 1;
+    }
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, 'notifications');
+    }
+  }
+  return created;
 }
 

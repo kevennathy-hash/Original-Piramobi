@@ -33,6 +33,7 @@ interface AuthOnboardingProps {
     role: 'passenger' | 'driver';
     vehicle?: Omit<Vehicle, 'id' | 'driverId'>;
   }) => Promise<void>;
+  onRegistrationStateChange?: (inProgress: boolean) => void;
   firebaseConnected: boolean;
   theme: AppTheme;
   onToggleTheme: () => void;
@@ -42,6 +43,7 @@ type AuthTab = 'login' | 'register' | 'recovery';
 
 export function AuthOnboarding({
   onCompleteEmailRegistration,
+  onRegistrationStateChange,
   theme,
   onToggleTheme,
 }: AuthOnboardingProps) {
@@ -166,6 +168,7 @@ export function AuthOnboarding({
     }
 
     setLoading(true);
+    onRegistrationStateChange?.(true);
     try {
       const uid = await registerWithEmailPassword(email, password, name);
       await onCompleteEmailRegistration({
@@ -195,6 +198,7 @@ export function AuthOnboarding({
         setErrorMsg('Não foi possível concluir o cadastro. Verifique os dados e tente novamente.');
       }
     } finally {
+      onRegistrationStateChange?.(false);
       setLoading(false);
     }
   };

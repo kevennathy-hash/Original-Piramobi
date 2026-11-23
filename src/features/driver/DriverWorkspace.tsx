@@ -4,22 +4,26 @@ import {
   Bell,
   Bike,
   Car,
+  CheckCheck,
   CheckCircle2,
   Clock,
   DollarSign,
   ExternalLink,
   History,
   KeyRound,
+  LogOut,
   MapPin,
   Navigation,
   Power,
   Radar,
+  Sparkles,
   Star,
   User,
   Volume2,
   VolumeX,
   XCircle,
 } from 'lucide-react';
+import { DriverFinancePanel } from '../../components/DriverFinancePanel';
 import { LegalDocumentPage, type LegalDocType } from '../../components/LegalDocumentModal';
 import { OpenStreetMapView } from '../../components/OpenStreetMapView';
 import { PushNotificationPanel } from '../../components/PushNotificationPanel';
@@ -39,6 +43,8 @@ import { useRoadRoute } from '../../hooks/useRoadRoute';
 import { getMedianBackgroundGpsStatusNotice } from '../../services/medianBridge';
 import type {
   AppNotification,
+  DriverCommissionRecord,
+  DriverMonthlyStatement,
   DriverProfile,
   OnlineDriverPresence,
   PushTokenRecord,
@@ -88,8 +94,14 @@ import {
   getActiveDriverVehicle,
   isVehicleComplete,
 } from '../../utils/vehicleSwitch';
+import {
+  formatBellBadgeCount,
+  getUnreadNotificationCount,
+  isImportantNotification,
+  sortNotificationsForDisplay,
+} from '../../utils/notifications';
 
-type DriverTab = 'operation' | 'earnings' | 'vehicle' | 'notifications' | 'profile';
+export type DriverTab = 'operation' | 'earnings' | 'vehicle' | 'notifications' | 'profile';
 
 interface VehicleDraft {
   brand: string;
@@ -169,6 +181,7 @@ interface DriverWorkspaceProps {
   onUpdateProfile: (updates: { name: string; phone: string }) => Promise<void>;
   onUpdatePixKey?: (pixKey: string) => Promise<void>;
   onMarkNotificationRead: (id: string) => Promise<void>;
+  onMarkAllNotificationsRead?: (ids: string[]) => Promise<void>;
   onRegisterPushToken: () => Promise<void>;
   onRegisterExpoToken: (expoToken: string) => Promise<void>;
   onSendTestPush: () => Promise<{ ok: boolean; message: string }>;
@@ -193,8 +206,16 @@ interface DriverWorkspaceProps {
   }) => Promise<void>;
   chatMessages?: RideChatMessage[];
   onSendChatMessage?: (ride: Ride, text: string) => Promise<void>;
+  commissions?: DriverCommissionRecord[];
+  monthlyStatements?: DriverMonthlyStatement[];
+  onReportCommissionPayment?: (params: {
+    commissionIds: string[];
+    paymentNote?: string;
+  }) => Promise<void>;
   theme?: AppTheme;
   onToggleTheme?: () => void;
+  onLogout?: () => Promise<void> | void;
+  requestedTabSignal?: { tab: DriverTab; seq: number } | null;
 }
 
 export function DriverWorkspace({
@@ -220,6 +241,7 @@ export function DriverWorkspace({
   onUpdateProfile,
   onUpdatePixKey,
   onMarkNotificationRead,
+  onMarkAllNotificationsRead,
   onRegisterPushToken,
   onRegisterExpoToken,
   onSendTestPush,
@@ -227,12 +249,23 @@ export function DriverWorkspace({
   onSubmitReport,
   chatMessages = [],
   onSendChatMessage,
+  commissions = [],
+  monthlyStatements = [],
+  onReportCommissionPayment,
   theme,
   onToggleTheme,
+  onLogout,
+  requestedTabSignal = null,
 }: DriverWorkspaceProps) {
   const [tab, setTab] = useState<DriverTab>('operation');
   const [openLegalDoc, setOpenLegalDoc] = useState<LegalDocType | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (requestedTabSignal) {
+      setTab(requestedTabSignal.tab);
+    }
+  }, [requestedTabSignal]);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [busyRideId, setBusyRideId] = useState<string | null>(null);
   const [switchingVehicle, setSwitchingVehicle] = useState(false);
@@ -692,7 +725,12 @@ export function DriverWorkspace({
   );
 
   const unreadCount = useMemo(
-    () => notifications.filter((n) => !n.read).length,
+    () => getUnreadNotificationCount(notifications),
+    [notifications]
+  );
+  const bellBadgeText = formatBellBadgeCount(unreadCount);
+  const sortedNotifications = useMemo(
+    () => sortNotificationsForDisplay(notifications),
     [notifications]
   );
 
@@ -906,7 +944,7 @@ export function DriverWorkspace({
           { id: 'vehicle' as const, label: 'Veículos (Carro e Moto)', icon: Car },
           {
             id: 'notifications' as const,
-            label: `Notificações${unreadCount > 0 ? ` (${unreadCount})` : ''}`,
+            label: 'Notificações',
             icon: Bell,
           },
           { id: 'profile' as const, label: 'Perfil', icon: User },
@@ -917,6 +955,7 @@ export function DriverWorkspace({
             <button
               key={item.id}
               type="button"
+              data-testid={`driver-tab-${item.id}`}
               onClick={() => setTab(item.id)}
               className={`min-h-[40px] px-4 rounded-xl text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap ${
                 active
@@ -924,7 +963,17 @@ export function DriverWorkspace({
                   : 'pm-text-muted hover:opacity-90 pm-card border border-transparent hover:border-[var(--pm-border)]'
               }`}
             >
-              <Icon className="w-4 h-4" />
+              <span className="relative inline-flex items-center justify-center">
+                <Icon className="w-4 h-4" />
+                {item.id === 'notifications' && bellBadgeText && (
+                  <span
+                    data-testid="driver-tab-notifications-badge"
+                    className="ml-1.5 px-1.5 py-0.5 rounded-full bg-red-500 text-white text-[10px] font-bold leading-none tabular-nums"
+                  >
+                    {bellBadgeText}
+                  </span>
+                )}
+              </span>
               <span>{item.label}</span>
             </button>
           );
@@ -1470,33 +1519,32 @@ export function DriverWorkspace({
       {/* TAB: EARNINGS & HISTORY */}
       {tab === 'earnings' && (
         <div className="space-y-6">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <div className="pm-card border rounded-2xl p-5">
-              <p className="text-xs pm-text-muted">Total recebido (últimas 24h)</p>
-              <p className="font-mono text-2xl font-bold tabular-nums mt-1">
-                {formatBRL(totalEarnings)}
-              </p>
-            </div>
-            <div className="pm-card border rounded-2xl p-5">
-              <p className="text-xs pm-text-muted">Corridas finalizadas</p>
-              <p className="font-mono text-2xl font-bold tabular-nums mt-1">
-                {completedRides.length}
-              </p>
-            </div>
-            <div className="pm-card border rounded-2xl p-5">
-              <p className="text-xs pm-text-muted">Nota média</p>
-              <p className="font-mono text-2xl font-bold tabular-nums mt-1">
-                {driver.rating.toFixed(1)} / 5.0
-              </p>
-            </div>
-          </div>
+          <DriverFinancePanel
+            commissions={commissions}
+            monthlyStatements={monthlyStatements}
+            settings={settings}
+            onReportCommissionPayment={async (params) => {
+              if (onReportCommissionPayment) {
+                await onReportCommissionPayment(params);
+                setActionMsg(
+                  'Aviso de pagamento Pix enviado! Suas comissões estão com status "Aguardando confirmação".'
+                );
+              }
+            }}
+            onCopySuccess={(msg) => setActionMsg(msg)}
+          />
 
           <section className="pm-card border rounded-2xl p-5 sm:p-6 space-y-4">
-            <div>
-              <h2 className="font-display text-lg font-bold">Histórico de corridas do motorista</h2>
-              <p className="text-xs pm-text-muted mt-0.5">
-                Histórico das últimas 24h · Corridas finalizadas ou canceladas são apagadas automaticamente após 24 horas para economizar dados.
-              </p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-display text-lg font-bold">Corridas recentes (janela 24h)</h2>
+                <p className="text-xs pm-text-muted mt-0.5">
+                  Acompanhamento de avaliações e denúncias · Os lançamentos financeiros acima permanecem salvos mesmo após a expiração de 24h das corridas.
+                </p>
+              </div>
+              <span className="text-xs font-mono pm-text-muted">
+                Nota média: <strong className="text-[var(--pm-text)]">{driver.rating.toFixed(1)} / 5.0</strong>
+              </span>
             </div>
             {driverRides.length === 0 ? (
               <p className="text-sm pm-text-muted py-8 text-center">
@@ -1891,11 +1939,32 @@ export function DriverWorkspace({
       {/* TAB: NOTIFICATIONS */}
       {tab === 'notifications' && (
         <section className="pm-card border rounded-2xl p-5 sm:p-6 space-y-5">
-          <div>
-            <h2 className="font-display text-lg font-bold">Notificações do motorista</h2>
-            <p className="text-xs pm-text-muted mt-0.5">
-              Novas solicitações, aprovação, cancelamentos e avisos. Notificações são apagadas automaticamente após 24 horas para economizar dados.
-            </p>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="font-display text-lg font-bold">Notificações do motorista</h2>
+              <p className="text-xs pm-text-muted mt-0.5">
+                Novas solicitações, aprovação, repasses e avisos importantes. Notificações são apagadas automaticamente após 24 horas para economizar dados.
+              </p>
+            </div>
+            {unreadCount > 0 && (
+              <button
+                type="button"
+                data-testid="driver-mark-all-notifs-btn"
+                onClick={async () => {
+                  const ids = notifications.filter((n) => !n.read).map((n) => n.id);
+                  if (ids.length === 0) return;
+                  if (onMarkAllNotificationsRead) {
+                    await onMarkAllNotificationsRead(ids);
+                  } else {
+                    await Promise.all(ids.map((id) => onMarkNotificationRead(id)));
+                  }
+                }}
+                className="min-h-[38px] px-3.5 rounded-xl border pm-subcard text-xs font-semibold text-[#2563EB] dark:text-blue-400 hover:opacity-90 inline-flex items-center gap-1.5"
+              >
+                <CheckCheck className="w-4 h-4" />
+                <span>Marcar todas como lidas</span>
+              </button>
+            )}
           </div>
 
           <PushNotificationPanel
@@ -1905,12 +1974,13 @@ export function DriverWorkspace({
             onSendTestPush={onSendTestPush}
           />
 
-          {notifications.length === 0 ? (
+          {sortedNotifications.length === 0 ? (
             <p className="text-sm pm-text-muted py-8 text-center">Sem notificações no momento.</p>
           ) : (
             <div className="divide-y divide-[var(--pm-border)]">
-              {notifications.map((n) => {
+              {sortedNotifications.map((n) => {
                 const ttlLabel = formatRemainingNotificationTtlBR(n);
+                const important = isImportantNotification(n);
                 return (
                   <button
                     key={n.id}
@@ -1926,7 +1996,15 @@ export function DriverWorkspace({
                     }`}
                   >
                     <div className="space-y-1">
-                      <p className="text-sm font-semibold">{n.title}</p>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {important && (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-600 dark:text-amber-300 text-[10px] font-bold">
+                            <Sparkles className="w-2.5 h-2.5" />
+                            Importante
+                          </span>
+                        )}
+                        <p className="text-sm font-semibold">{n.title}</p>
+                      </div>
                       <p className="text-xs pm-text-muted">{n.body}</p>
                       <div className="flex flex-wrap items-center gap-2 text-[11px] pm-text-muted">
                         <span>{formatDateTimeBR(n.createdAt)}</span>
@@ -2042,19 +2120,41 @@ export function DriverWorkspace({
             </div>
           </form>
 
-          {theme && onToggleTheme && (
-            <section className="pm-card border rounded-2xl p-5 flex items-center justify-between gap-4 self-start">
-              <div>
-                <h2 className="font-display text-sm font-bold">Aparência do aplicativo</h2>
-                <p className="text-xs pm-text-muted mt-0.5">
-                  {theme === 'dark'
-                    ? 'Modo escuro ativo para dirigir com conforto à noite e de dia.'
-                    : 'Modo claro ativo com contraste suave.'}
-                </p>
-              </div>
-              <ThemeToggleButton theme={theme} onToggle={onToggleTheme} variant="surface" />
-            </section>
-          )}
+          <div className="space-y-6 self-start">
+            {theme && onToggleTheme && (
+              <section className="pm-card border rounded-2xl p-5 flex items-center justify-between gap-4">
+                <div>
+                  <h2 className="font-display text-sm font-bold">Aparência do aplicativo</h2>
+                  <p className="text-xs pm-text-muted mt-0.5">
+                    {theme === 'dark'
+                      ? 'Modo escuro ativo para dirigir com conforto à noite e de dia.'
+                      : 'Modo claro ativo com contraste suave.'}
+                  </p>
+                </div>
+                <ThemeToggleButton theme={theme} onToggle={onToggleTheme} variant="surface" />
+              </section>
+            )}
+
+            {onLogout && (
+              <section className="pm-card border rounded-2xl p-5 flex items-center justify-between gap-4">
+                <div>
+                  <h2 className="font-display text-sm font-bold">Conta e sessão</h2>
+                  <p className="text-xs pm-text-muted mt-0.5">
+                    Encerre sua sessão neste aparelho com segurança.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  data-testid="driver-logout-btn"
+                  onClick={onLogout}
+                  className="min-h-[40px] px-4 rounded-xl border border-red-500/35 bg-red-500/10 text-red-600 dark:text-red-300 text-xs font-bold hover:bg-red-500/15 active:scale-[0.98] transition-all inline-flex items-center gap-2 whitespace-nowrap"
+                >
+                  <LogOut className="w-4 h-4" />
+                  <span>Sair da conta</span>
+                </button>
+              </section>
+            )}
+          </div>
         </div>
       )}
 
@@ -2218,12 +2318,28 @@ export function DriverWorkspace({
             <button
               key={item.id}
               type="button"
+              data-testid={`driver-mobile-tab-${item.id}`}
+              aria-label={
+                item.id === 'notifications' && unreadCount > 0
+                  ? `Avisos (${unreadCount} não lidas)`
+                  : item.label
+              }
               onClick={() => setTab(item.id)}
               className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold active:scale-95 transition-transform ${
                 active ? 'text-blue-400' : 'text-slate-400'
               }`}
             >
-              <Icon className="w-5 h-5" />
+              <span className="relative inline-flex">
+                <Icon className="w-5 h-5" />
+                {item.id === 'notifications' && bellBadgeText && (
+                  <span
+                    data-testid="driver-mobile-bell-badge"
+                    className="absolute -top-1.5 -right-2.5 min-w-[16px] h-[16px] px-1 rounded-full bg-red-500 text-white text-[9px] font-bold flex items-center justify-center leading-none ring-2 ring-[#0F172A] tabular-nums"
+                  >
+                    {bellBadgeText}
+                  </span>
+                )}
+              </span>
               <span>{item.label}</span>
             </button>
           );

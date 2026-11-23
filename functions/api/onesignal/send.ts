@@ -7,11 +7,17 @@
  */
 
 import { verifyFirebaseAdminBearer } from '../../../src/services/cloudMonitoringServer';
+import {
+  buildOneSignalNotificationPayload,
+  buildOneSignalTargetClause,
+  resolveCanonicalAppUrl,
+} from '../../../src/services/oneSignalTargeting';
 
 interface Env {
   ONESIGNAL_APP_ID?: string;
   ONESIGNAL_REST_API_KEY?: string;
   FIREBASE_WEB_API_KEY?: string;
+  APP_URL?: string;
 }
 
 interface OneSignalRequestBody {
@@ -66,16 +72,6 @@ export const onRequestPost = async (context: {
     return jsonResponse({ ok: false, error: 'Informe title e body para enviar a notificação.' }, 400);
   }
 
-  const externalIds = Array.isArray(payload.externalUserIds)
-    ? Array.from(
-        new Set(
-          payload.externalUserIds
-            .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
-            .map((id) => id.trim())
-        )
-      ).slice(0, 50)
-    : [];
-
   const toOneSignalUuid = (input: string): string => {
     const clean = input.trim();
     if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(clean)) {
@@ -109,52 +105,38 @@ export const onRequestPost = async (context: {
     }
   }
 
-  const appUrl = new URL(context.request.url).origin;
+  const targetClause = buildOneSignalTargetClause({
+    externalUserIds: payload.externalUserIds,
+    targetAudience: payload.targetAudience,
+    targetRole: payload.targetRole,
+  });
 
-  const oneSignalBody: Record<string, unknown> = {
-    app_id: appId,
-    target_channel: 'push',
-    headings: { pt: title, en: title },
-    contents: { pt: body, en: body },
-    url: appUrl,
-    chrome_web_icon: `${appUrl}/pwa-192x192.png`,
-    chrome_web_badge: `${appUrl}/pwa-192x192.png`,
-    android_accent_color: 'FF2563EB',
-    ttl: payload.eventType && privilegedEvents.has(payload.eventType) ? 86400 : 300,
-    data: {
-      eventType: payload.eventType || 'system',
-      rideId: payload.rideId || '',
-      app: 'piramobi-beta',
-    },
-    priority: 10,
-  };
-
-  if (payload.idempotencyKey && typeof payload.idempotencyKey === 'string') {
-    oneSignalBody.external_id = toOneSignalUuid(payload.idempotencyKey);
-  }
-
-  const audience = payload.targetAudience || payload.targetRole;
-
-  if (externalIds.length > 0) {
-    oneSignalBody.include_aliases = { external_id: externalIds };
-  } else if (audience === 'all') {
-    oneSignalBody.included_segments = ['Subscribed Users'];
-  } else if (audience === 'online_drivers') {
-    oneSignalBody.filters = [
-      { field: 'tag', key: 'role', relation: '=', value: 'driver' },
-      { operator: 'AND' },
-      { field: 'tag', key: 'driver_online', relation: '=', value: 'true' },
-    ];
-  } else if (audience) {
-    oneSignalBody.filters = [
-      { field: 'tag', key: 'role', relation: '=', value: audience },
-    ];
-  } else {
+  if (!targetClause) {
     return jsonResponse(
       { ok: false, error: 'Informe externalUserIds, targetAudience ou targetRole para segmentar o push.' },
       400
     );
   }
+
+  const canonicalAppUrl = resolveCanonicalAppUrl(
+    context.env.APP_URL,
+    new URL(context.request.url).origin
+  );
+
+  const oneSignalBody = buildOneSignalNotificationPayload({
+    appId,
+    title,
+    body,
+    targetClause,
+    canonicalAppUrl,
+    eventType: payload.eventType,
+    rideId: payload.rideId,
+    idempotencyUuid:
+      payload.idempotencyKey && typeof payload.idempotencyKey === 'string'
+        ? toOneSignalUuid(payload.idempotencyKey)
+        : undefined,
+    ttlSeconds: payload.eventType && privilegedEvents.has(payload.eventType) ? 86400 : 300,
+  });
 
   try {
     const upstream = await fetch('https://api.onesignal.com/notifications', {

@@ -6,7 +6,12 @@ import {
   shouldSkipDuplicatePush,
   toOneSignalUuid,
 } from './oneSignalService.ts';
-import { buildOneSignalTargetClause } from './oneSignalTargeting.ts';
+import {
+  buildOneSignalNotificationPayload,
+  buildOneSignalTargetClause,
+  DEFAULT_PRODUCTION_APP_URL,
+  resolveCanonicalAppUrl,
+} from './oneSignalTargeting.ts';
 
 test('buildPushIdempotencyKey creates deterministic, safe keys', () => {
   const key = buildPushIdempotencyKey('ride_accepted', 'ride_123', 'user-abc');
@@ -70,3 +75,28 @@ test('buildOneSignalTargetClause targets passengers by role tag and returns null
   });
   assert.equal(buildOneSignalTargetClause({}), null);
 });
+
+test('resolveCanonicalAppUrl falls back to canonical production workers.dev domain and normalizes slash', () => {
+  assert.equal(resolveCanonicalAppUrl('', ''), DEFAULT_PRODUCTION_APP_URL);
+  assert.equal(
+    resolveCanonicalAppUrl('https://original-piramobi.kevennathy.workers.dev', null),
+    'https://original-piramobi.kevennathy.workers.dev/'
+  );
+});
+
+test('buildOneSignalNotificationPayload sets web_url ONLY and omits top-level url for Median.co in-app launch', () => {
+  const payload = buildOneSignalNotificationPayload({
+    appId: 'test-app-id',
+    title: 'Nova corrida',
+    body: 'Passageiro solicitou corrida',
+    targetClause: { include_aliases: { external_id: ['driver_1'] } },
+    canonicalAppUrl: DEFAULT_PRODUCTION_APP_URL,
+    eventType: 'ride_requested',
+    rideId: 'ride_1',
+  });
+
+  assert.equal('url' in payload, false);
+  assert.equal(payload.web_url, DEFAULT_PRODUCTION_APP_URL);
+  assert.equal((payload.data as Record<string, unknown>).targetUrl, DEFAULT_PRODUCTION_APP_URL);
+});
+
