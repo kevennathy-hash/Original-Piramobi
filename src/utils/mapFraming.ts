@@ -96,6 +96,7 @@ export function computeMapViewportPlan(params: {
   routeGeometry?: [number, number][] | null;
   approachRouteGeometry?: [number, number][] | null;
   focusPreference?: MapFocusPreference;
+  prioritizePickupStop?: boolean;
 }): MapViewportPlan {
   const {
     center,
@@ -106,20 +107,80 @@ export function computeMapViewportPlan(params: {
     routeGeometry,
     approachRouteGeometry,
     focusPreference = 'auto',
+    prioritizePickupStop = false,
   } = params;
 
   const isDriverInSameCity = isWithinSameCity(driverLocation, origin);
   const isLocalCityRoute = isWithinSameCity(origin, destination);
   const isIntercityTrip = Boolean(origin && destination && !isLocalCityRoute);
+  const isApproach = isPickupApproachPhase(rideStatus);
 
-  // User can toggle between same-city zoom and full route whenever driver is in the same city on an intercity trip
-  const canToggleCityZoom = isDriverInSameCity && isIntercityTrip;
+  // User can toggle between same-city zoom and full route whenever pickup focus differs from full trip
+  const canToggleCityZoom =
+    Boolean(origin && destination) &&
+    (isIntercityTrip ? isDriverInSameCity || (prioritizePickupStop && isApproach) : prioritizePickupStop && isApproach);
+
+  // Driver pickup-first mode: before passenger boards, point FIRST to customer pickup address
+  if (prioritizePickupStop && isApproach && origin && focusPreference !== 'full_route') {
+    if (driverLocation) {
+      const distanceDriverToOrigin = calculateRawDistanceKm(driverLocation, origin);
+      if (
+        distanceDriverToOrigin < 0.06 &&
+        (!approachRouteGeometry || approachRouteGeometry.length < 2)
+      ) {
+        return {
+          mode: 'same_city_pickup',
+          isDriverInSameCity,
+          isLocalCityRoute,
+          canToggleCityZoom,
+          action: 'setView',
+          center: [
+            (driverLocation.lat + origin.lat) / 2,
+            (driverLocation.lng + origin.lng) / 2,
+          ],
+          zoom: 17,
+          maxZoom: 17,
+          padding: [40, 40],
+        };
+      }
+
+      const pickupPoints: [number, number][] = [
+        [driverLocation.lat, driverLocation.lng],
+        [origin.lat, origin.lng],
+      ];
+      if (approachRouteGeometry && approachRouteGeometry.length >= 2) {
+        pickupPoints.push(...collectBoundsCorners(approachRouteGeometry));
+      }
+      return {
+        mode: 'same_city_pickup',
+        isDriverInSameCity,
+        isLocalCityRoute,
+        canToggleCityZoom,
+        action: 'fitBounds',
+        boundsPoints: pickupPoints,
+        maxZoom: 17,
+        padding: [48, 48],
+      };
+    }
+
+    // Even before driver GPS locks in, point camera first to customer pickup address
+    return {
+      mode: 'same_city_pickup',
+      isDriverInSameCity,
+      isLocalCityRoute,
+      canToggleCityZoom,
+      action: 'setView',
+      center: [origin.lat, origin.lng],
+      zoom: 16,
+      maxZoom: 17,
+      padding: [40, 40],
+    };
+  }
 
   const shouldFocusSameCityPickup =
     isDriverInSameCity &&
     (focusPreference === 'same_city' ||
-      (focusPreference === 'auto' &&
-        (isPickupApproachPhase(rideStatus) || !destination)));
+      (focusPreference === 'auto' && (isApproach || !destination)));
 
   // 1. Driver is in the same city as the passenger and approaching/waiting (or user requested city zoom)
   if (shouldFocusSameCityPickup && driverLocation && origin) {

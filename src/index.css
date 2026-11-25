@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "leaflet/dist/leaflet.css";
+@import "maplibre-gl/dist/maplibre-gl.css";
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
@@ -125,66 +126,92 @@ html.dark {
 /* Keep Leaflet map layers cleanly below modals & sticky navigation */
 .leaflet-container {
   font-family: var(--font-sans);
+  background-color: #e6ecf4;
   z-index: 1;
 }
 
 .leaflet-bar {
-  border: 1px solid var(--pm-border-strong) !important;
-  border-radius: 12px !important;
+  border: 1px solid rgba(15, 23, 42, 0.14) !important;
+  border-radius: 14px !important;
   overflow: hidden;
-  box-shadow: 0 4px 12px rgba(2, 6, 23, 0.16) !important;
+  box-shadow: 0 8px 24px rgba(2, 6, 23, 0.16) !important;
 }
 
 .leaflet-bar a {
-  background-color: var(--pm-surface-elevated) !important;
-  color: var(--pm-text) !important;
-  border-bottom-color: var(--pm-border) !important;
-  width: 34px !important;
-  height: 34px !important;
-  line-height: 34px !important;
+  background-color: rgba(255, 255, 255, 0.96) !important;
+  color: #0f172a !important;
+  border-bottom-color: rgba(15, 23, 42, 0.08) !important;
+  width: 38px !important;
+  height: 38px !important;
+  line-height: 38px !important;
+  font-weight: 700 !important;
+  transition: background-color 150ms ease;
 }
 
 .leaflet-bar a:hover {
-  background-color: var(--pm-surface-muted) !important;
+  background-color: #f1f5f9 !important;
 }
 
 .leaflet-control-attribution {
-  background-color: rgba(238, 242, 248, 0.85) !important;
+  background-color: rgba(255, 255, 255, 0.78) !important;
+  backdrop-filter: blur(6px);
   color: #475569 !important;
-  font-size: 10px !important;
+  font-size: 9px !important;
+  padding: 2px 6px !important;
   border-top-left-radius: 8px;
+}
+
+.leaflet-popup-content-wrapper {
+  border-radius: 14px !important;
+  padding: 2px !important;
+  box-shadow: 0 12px 30px rgba(2, 6, 23, 0.22) !important;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  color: #0f172a;
+}
+
+.leaflet-popup-tip {
+  box-shadow: none !important;
 }
 
 html.dark .leaflet-container {
   background-color: #0b111c;
 }
 
-html.dark .leaflet-tile-pane {
+/* Only invert tiles if CARTO Dark Matter fails and OSM fallback is active */
+html.dark .piramobi-osm-dark-fallback .leaflet-tile-pane {
   filter: brightness(0.76) invert(1) contrast(1.06) hue-rotate(200deg) saturate(0.48);
 }
 
 html.dark .leaflet-bar {
-  border-color: #334769 !important;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45) !important;
+  border-color: rgba(148, 163, 184, 0.22) !important;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.5) !important;
 }
 
 html.dark .leaflet-bar a {
-  background-color: #0f172a !important;
+  background-color: rgba(15, 23, 42, 0.94) !important;
   color: #f1f5f9 !important;
-  border-bottom-color: #25344e !important;
+  border-bottom-color: rgba(148, 163, 184, 0.16) !important;
 }
 
 html.dark .leaflet-bar a:hover {
-  background-color: #162133 !important;
+  background-color: #1e293b !important;
 }
 
 html.dark .leaflet-control-attribution {
-  background-color: rgba(15, 23, 42, 0.82) !important;
+  background-color: rgba(11, 17, 28, 0.78) !important;
   color: #94a3b8 !important;
 }
 
 html.dark .leaflet-control-attribution a {
   color: #60a5fa !important;
+}
+
+html.dark .leaflet-popup-content-wrapper,
+html.dark .leaflet-popup-tip {
+  background-color: #0f172a !important;
+  color: #f1f5f9 !important;
+  border: 1px solid rgba(148, 163, 184, 0.2);
 }
 
 .leaflet-pane {
@@ -195,3 +222,121 @@ html.dark .leaflet-control-attribution a {
 .leaflet-bottom {
   z-index: 10;
 }
+
+@keyframes piramobi-route-flow {
+  from {
+    stroke-dashoffset: 36;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.piramobi-route-flow-path {
+  animation: piramobi-route-flow 1.35s linear infinite;
+}
+
+@keyframes piramobi-gps-pulse {
+  0% {
+    transform: scale(0.72);
+    opacity: 0.65;
+  }
+  70% {
+    transform: scale(1.65);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.65);
+    opacity: 0;
+  }
+}
+
+.piramobi-gps-pulse-ring {
+  animation: piramobi-gps-pulse 2.2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .piramobi-route-flow-path,
+  .piramobi-gps-pulse-ring {
+    animation: none;
+  }
+}
+
+/* MapLibre GL Uber-style controls & popups */
+.maplibregl-map {
+  font-family: var(--font-sans);
+}
+
+.maplibregl-ctrl-top-left {
+  top: 6px;
+  left: 6px;
+}
+
+.maplibregl-ctrl-group {
+  border-radius: 14px !important;
+  border: 1px solid rgba(15, 23, 42, 0.14) !important;
+  background-color: rgba(255, 255, 255, 0.96) !important;
+  box-shadow: 0 8px 24px rgba(2, 6, 23, 0.16) !important;
+  overflow: hidden;
+}
+
+.maplibregl-ctrl-group button {
+  width: 38px !important;
+  height: 38px !important;
+}
+
+html.dark .maplibregl-ctrl-group {
+  background-color: rgba(15, 23, 42, 0.94) !important;
+  border-color: rgba(148, 163, 184, 0.22) !important;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.5) !important;
+}
+
+html.dark .maplibregl-ctrl-group button + button {
+  border-top-color: rgba(148, 163, 184, 0.16) !important;
+}
+
+html.dark .maplibregl-ctrl-group button .maplibregl-ctrl-icon {
+  filter: invert(1) brightness(1.1);
+}
+
+.maplibregl-ctrl-attrib {
+  background-color: rgba(255, 255, 255, 0.78) !important;
+  backdrop-filter: blur(6px);
+  color: #475569 !important;
+  font-size: 9px !important;
+  border-top-left-radius: 8px;
+}
+
+html.dark .maplibregl-ctrl-attrib {
+  background-color: rgba(11, 17, 28, 0.78) !important;
+  color: #94a3b8 !important;
+}
+
+html.dark .maplibregl-ctrl-attrib a {
+  color: #60a5fa !important;
+}
+
+.maplibregl-popup-content {
+  border-radius: 14px !important;
+  padding: 10px 12px !important;
+  box-shadow: 0 12px 30px rgba(2, 6, 23, 0.24) !important;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  color: #0f172a;
+}
+
+html.dark .maplibregl-popup-content {
+  background-color: #0f172a !important;
+  color: #f1f5f9 !important;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+}
+
+html.dark .maplibregl-popup-anchor-bottom .maplibregl-popup-tip {
+  border-top-color: #0f172a !important;
+}
+
+html.dark .maplibregl-popup-close-button {
+  color: #94a3b8 !important;
+}
+
+

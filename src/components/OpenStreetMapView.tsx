@@ -1,11 +1,30 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
-import { Crosshair, Maximize2, ZoomIn } from 'lucide-react';
+import * as maplibregl from 'maplibre-gl';
+import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
+import { Box, Crosshair, Layers, Maximize2, Minimize2, ZoomIn } from 'lucide-react';
 import type { GeoPointData, OnlineDriverPresence, RideStatus, VehicleCategory } from '../types';
+
+if (typeof window !== 'undefined' && maplibreWorkerUrl) {
+  maplibregl.setWorkerUrl(maplibreWorkerUrl);
+}
 import {
   computeMapViewportPlan,
   type MapFocusPreference,
+  type MapViewportPlan,
 } from '../utils/mapFraming';
+import {
+  computeDeterministicStreetBearing,
+  formatCompactMapLabel,
+  resolveMapCameraPitch,
+  resolveVehicleHeading,
+  selectMapTileConfig,
+  selectOpenFreeMapStyleOrSpec,
+  shouldShowUserGpsDot,
+  toLngLatCoordinates,
+  type MapThemeMode,
+  type MapVisualStyle,
+} from '../utils/mapVisuals';
 
 interface OpenStreetMapViewProps {
   center: { lat: number; lng: number };
@@ -21,133 +40,195 @@ interface OpenStreetMapViewProps {
   routeSource?: 'road' | 'estimate';
   onRequestGps?: () => void;
   gpsSource?: 'gps' | 'default';
+  prioritizePickupStop?: boolean;
+  isFullScreen?: boolean;
+  onToggleFullScreen?: () => void;
   heightClass?: string;
 }
 
-function createDriverCarIcon() {
-  return L.divIcon({
-    className: 'piramobi-map-pin-driver',
-    html: `
-      <div style="position:relative;display:flex;align-items:center;justify-content:center;width:40px;height:40px;">
-        <div style="position:absolute;inset:0;border-radius:9999px;background:rgba(5,150,105,0.22);"></div>
-        <div style="position:relative;display:flex;align-items:center;justify-content:center;width:32px;height:32px;border-radius:9999px;background:#059669;border:2.5px solid #FFFFFF;box-shadow:0 4px 14px rgba(5,150,105,0.45);">
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M19 17h2c.6 0 1-.4 1-1v-3c0-.9-.7-1.7-1.5-1.9C18.7 10.6 16 10 16 10s-1.3-1.4-2.2-2.3c-.5-.4-1.1-.7-1.8-.7H5c-.6 0-1.1.4-1.4.9l-1.4 2.9A3.7 3.7 0 0 0 2 12v4c0 .6.4 1 1 1h2"/>
-            <circle cx="7" cy="17" r="2"/>
-            <path d="M9 17h6"/>
-            <circle cx="17" cy="17" r="2"/>
-          </svg>
-        </div>
-      </div>
-    `,
-    iconSize: [40, 40],
-    iconAnchor: [20, 20],
-    popupAnchor: [0, -18],
-  });
+function escapeHtml(raw: string): string {
+  return raw
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
 }
 
-function createDriverMotoIcon() {
-  return L.divIcon({
-    className: 'piramobi-map-pin-driver-moto',
-    html: `
-      <div style="position:relative;display:flex;align-items:center;justify-content:center;width:40px;height:40px;">
-        <div style="position:absolute;inset:0;border-radius:9999px;background:rgba(5,150,105,0.22);"></div>
-        <div style="position:relative;display:flex;align-items:center;justify-content:center;width:32px;height:32px;border-radius:9999px;background:#059669;border:2.5px solid #FFFFFF;box-shadow:0 4px 14px rgba(5,150,105,0.45);">
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="5.5" cy="17.5" r="3.5"/>
-            <circle cx="18.5" cy="17.5" r="3.5"/>
-            <path d="M15 6a1 1 0 1 0 0-2 1 1 0 0 0 0 2zm-3 11.5V14l-3-3 4-3 2 3h2"/>
-          </svg>
-        </div>
-      </div>
-    `,
-    iconSize: [40, 40],
-    iconAnchor: [20, 20],
-    popupAnchor: [0, -18],
-  });
+function isWebGLAvailable(): boolean {
+  if (typeof document === 'undefined') return false;
+  try {
+    const canvas = document.createElement('canvas');
+    return Boolean(
+      canvas.getContext('webgl2') ||
+        canvas.getContext('webgl') ||
+        canvas.getContext('experimental-webgl')
+    );
+  } catch {
+    return false;
+  }
 }
 
-function createOnlineStreetCarIcon() {
-  return L.divIcon({
-    className: 'piramobi-map-pin-online-driver',
-    html: `
-      <div style="position:relative;display:flex;align-items:center;justify-content:center;width:32px;height:32px;">
-        <div style="display:flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:9999px;background:#0A0D14;border:2px solid #FFFFFF;box-shadow:0 3px 10px rgba(10,13,20,0.32);">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M19 17h2c.6 0 1-.4 1-1v-3c0-.9-.7-1.7-1.5-1.9C18.7 10.6 16 10 16 10s-1.3-1.4-2.2-2.3c-.5-.4-1.1-.7-1.8-.7H5c-.6 0-1.1.4-1.4.9l-1.4 2.9A3.7 3.7 0 0 0 2 12v4c0 .6.4 1 1 1h2"/>
-            <circle cx="7" cy="17" r="2"/>
-            <path d="M9 17h6"/>
-            <circle cx="17" cy="17" r="2"/>
-          </svg>
-        </div>
-        <span style="position:absolute;top:1px;right:1px;width:9px;height:9px;border-radius:9999px;background:#10B981;border:1.5px solid #FFFFFF;"></span>
-      </div>
-    `,
-    iconSize: [32, 32],
-    iconAnchor: [16, 16],
-    popupAnchor: [0, -14],
-  });
+function readDocumentTheme(): MapThemeMode {
+  if (typeof document === 'undefined') return 'dark';
+  return document.documentElement.classList.contains('dark') ? 'dark' : 'light';
 }
 
-function createOnlineStreetMotoIcon() {
-  return L.divIcon({
-    className: 'piramobi-map-pin-online-moto',
-    html: `
-      <div style="position:relative;display:flex;align-items:center;justify-content:center;width:32px;height:32px;">
-        <div style="display:flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:9999px;background:#D97706;border:2px solid #FFFFFF;box-shadow:0 3px 10px rgba(217,119,6,0.38);">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="5.5" cy="17.5" r="3.5"/>
-            <circle cx="18.5" cy="17.5" r="3.5"/>
-            <path d="M15 6a1 1 0 1 0 0-2 1 1 0 0 0 0 2zm-3 11.5V14l-3-3 4-3 2 3h2"/>
-          </svg>
-        </div>
-        <span style="position:absolute;top:1px;right:1px;width:9px;height:9px;border-radius:9999px;background:#10B981;border:1.5px solid #FFFFFF;"></span>
-      </div>
-    `,
-    iconSize: [32, 32],
-    iconAnchor: [16, 16],
-    popupAnchor: [0, -14],
-  });
+function createTopDownCarSvg(bodyColor: string, accentColor: string): string {
+  return `
+    <svg width="26" height="26" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+      <ellipse cx="16" cy="17" rx="8.5" ry="13.5" fill="rgba(2,6,23,0.32)"/>
+      <rect x="8.5" y="3.5" width="15" height="25" rx="6" fill="${bodyColor}" stroke="#FFFFFF" stroke-width="1.8"/>
+      <path d="M10.5 10.5C11 8.5 12.2 7.5 16 7.5C19.8 7.5 21 8.5 21.5 10.5L20.8 14.5H11.2L10.5 10.5Z" fill="#0F172A"/>
+      <rect x="11.4" y="14.6" width="9.2" height="5.4" rx="1.6" fill="${accentColor}" fill-opacity="0.92"/>
+      <path d="M11.6 21.2H20.4L19.8 24.4C19.5 25.1 18.6 25.5 16 25.5C13.4 25.5 12.5 25.1 12.2 24.4L11.6 21.2Z" fill="#0F172A"/>
+      <rect x="9.6" y="4.5" width="3.2" height="1.5" rx="0.7" fill="#FEF08A"/>
+      <rect x="19.2" y="4.5" width="3.2" height="1.5" rx="0.7" fill="#FEF08A"/>
+      <rect x="6.8" y="11" width="1.8" height="3" rx="0.7" fill="${bodyColor}" stroke="#FFFFFF" stroke-width="0.8"/>
+      <rect x="23.4" y="11" width="1.8" height="3" rx="0.7" fill="${bodyColor}" stroke="#FFFFFF" stroke-width="0.8"/>
+    </svg>
+  `;
 }
 
-function createPassengerPinIcon() {
-  return L.divIcon({
-    className: 'piramobi-map-pin-passenger',
-    html: `
-      <div style="display:flex;flex-direction:column;align-items:center;">
-        <div style="display:flex;align-items:center;justify-content:center;width:34px;height:34px;border-radius:9999px;background:#0A0D14;border:2.5px solid #FFFFFF;box-shadow:0 4px 14px rgba(10,13,20,0.38);">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="12" cy="7.5" r="3.5"/>
-            <path d="M5 20v-1.5a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5V20"/>
-          </svg>
-        </div>
-        <div style="width:0;height:0;border-left:6px solid transparent;border-right:6px solid transparent;border-top:7px solid #0A0D14;margin-top:-2px;"></div>
-      </div>
-    `,
-    iconSize: [34, 41],
-    iconAnchor: [17, 40],
-    popupAnchor: [0, -36],
-  });
+function createTopDownMotoSvg(bodyColor: string): string {
+  return `
+    <svg width="24" height="24" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+      <ellipse cx="16" cy="17" rx="5.5" ry="12" fill="rgba(2,6,23,0.32)"/>
+      <rect x="14.2" y="3.5" width="3.6" height="6.2" rx="1.8" fill="#0F172A" stroke="#FFFFFF" stroke-width="1.2"/>
+      <rect x="14.2" y="22.3" width="3.6" height="6.2" rx="1.8" fill="#0F172A" stroke="#FFFFFF" stroke-width="1.2"/>
+      <path d="M10.2 9.5H21.8" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round"/>
+      <rect x="12" y="8.5" width="8" height="15" rx="4" fill="${bodyColor}" stroke="#FFFFFF" stroke-width="1.6"/>
+      <circle cx="16" cy="15.5" r="3.2" fill="#0F172A" stroke="#FFFFFF" stroke-width="1.2"/>
+      <rect x="14.5" y="4.4" width="3" height="1.4" rx="0.7" fill="#FEF08A"/>
+    </svg>
+  `;
 }
 
-function createDestinationPinIcon() {
-  return L.divIcon({
-    className: 'piramobi-map-pin-destination',
-    html: `
-      <div style="display:flex;flex-direction:column;align-items:center;">
-        <div style="display:flex;align-items:center;justify-content:center;width:34px;height:34px;border-radius:9999px;background:#2563EB;border:2.5px solid #FFFFFF;box-shadow:0 4px 14px rgba(37,99,235,0.42);">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/>
-            <line x1="4" y1="22" x2="4" y2="15"/>
-          </svg>
-        </div>
-        <div style="width:0;height:0;border-left:6px solid transparent;border-right:6px solid transparent;border-top:7px solid #2563EB;margin-top:-2px;"></div>
+function buildAssignedDriverHtml(vehicleType: VehicleCategory, headingDeg: number): string {
+  const isMoto = vehicleType === 'moto';
+  const vehicleSvg = isMoto
+    ? createTopDownMotoSvg('#059669')
+    : createTopDownCarSvg('#059669', '#34D399');
+  return `
+    <div style="position:relative;display:flex;align-items:center;justify-content:center;width:48px;height:48px;cursor:pointer;">
+      <div class="piramobi-gps-pulse-ring" style="position:absolute;inset:4px;border-radius:9999px;background:rgba(16,185,129,0.28);border:1.5px solid rgba(16,185,129,0.55);"></div>
+      <div style="position:relative;display:flex;align-items:center;justify-content:center;width:36px;height:36px;transform:rotate(${Math.round(headingDeg)}deg);transition:transform 320ms ease-out;filter:drop-shadow(0 4px 10px rgba(5,150,105,0.45));">
+        ${vehicleSvg}
       </div>
-    `,
-    iconSize: [34, 41],
-    iconAnchor: [17, 40],
-    popupAnchor: [0, -36],
-  });
+    </div>
+  `;
+}
+
+function buildOnlineStreetVehicleHtml(vehicleType: VehicleCategory, headingDeg: number): string {
+  const isMoto = vehicleType === 'moto';
+  const vehicleSvg = isMoto
+    ? createTopDownMotoSvg('#D97706')
+    : createTopDownCarSvg('#111827', '#E2E8F0');
+  return `
+    <div style="position:relative;display:flex;align-items:center;justify-content:center;width:34px;height:34px;cursor:pointer;">
+      <div style="display:flex;align-items:center;justify-content:center;width:30px;height:30px;transform:rotate(${Math.round(headingDeg)}deg);filter:drop-shadow(0 3px 6px rgba(2,6,23,0.34));">
+        ${vehicleSvg}
+      </div>
+    </div>
+  `;
+}
+
+function buildOriginPinHtml(label: string): string {
+  const safeLabel = escapeHtml(formatCompactMapLabel(label, 'Embarque'));
+  return `
+    <div style="position:relative;display:flex;flex-direction:column;align-items:center;cursor:pointer;">
+      <div style="margin-bottom:5px;padding:3px 8px;border-radius:8px;background:#0F172A;color:#FFFFFF;border:1px solid rgba(255,255,255,0.24);box-shadow:0 6px 16px rgba(2,6,23,0.32);font-size:10px;font-weight:700;line-height:1.25;white-space:nowrap;max-width:168px;overflow:hidden;text-overflow:ellipsis;">
+        <span style="color:#34D399;margin-right:4px;">●</span>${safeLabel}
+      </div>
+      <div style="display:flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:6px;background:#0F172A;border:2.5px solid #FFFFFF;box-shadow:0 4px 12px rgba(2,6,23,0.42);">
+        <div style="width:7px;height:7px;border-radius:9999px;background:#10B981;"></div>
+      </div>
+      <div style="width:2px;height:7px;background:#0F172A;border-radius:1px;"></div>
+    </div>
+  `;
+}
+
+function buildDestinationPinHtml(label: string): string {
+  const safeLabel = escapeHtml(formatCompactMapLabel(label, 'Destino'));
+  return `
+    <div style="position:relative;display:flex;flex-direction:column;align-items:center;cursor:pointer;">
+      <div style="margin-bottom:5px;padding:3px 8px;border-radius:8px;background:#2563EB;color:#FFFFFF;border:1px solid rgba(255,255,255,0.28);box-shadow:0 6px 16px rgba(37,99,235,0.38);font-size:10px;font-weight:700;line-height:1.25;white-space:nowrap;max-width:168px;overflow:hidden;text-overflow:ellipsis;">
+        <span style="margin-right:4px;">■</span>${safeLabel}
+      </div>
+      <div style="display:flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:9999px;background:#2563EB;border:2.5px solid #FFFFFF;box-shadow:0 4px 12px rgba(37,99,235,0.45);">
+        <div style="width:7px;height:7px;border-radius:2px;background:#FFFFFF;"></div>
+      </div>
+      <div style="width:0;height:0;border-left:5px solid transparent;border-right:5px solid transparent;border-top:7px solid #2563EB;margin-top:-1px;"></div>
+    </div>
+  `;
+}
+
+function buildUserBluePulseHtml(): string {
+  return `
+    <div style="position:relative;display:flex;align-items:center;justify-content:center;width:36px;height:36px;">
+      <div class="piramobi-gps-pulse-ring" style="position:absolute;inset:2px;border-radius:9999px;background:rgba(37,99,235,0.26);border:1px solid rgba(37,99,235,0.45);"></div>
+      <div style="position:relative;width:15px;height:15px;border-radius:9999px;background:#2563EB;border:3px solid #FFFFFF;box-shadow:0 2px 10px rgba(37,99,235,0.55);"></div>
+    </div>
+  `;
+}
+
+function createHtmlElement(html: string): HTMLDivElement {
+  const el = document.createElement('div');
+  el.innerHTML = html.trim();
+  return el;
+}
+
+function buildBoundsFromLatLngPoints(
+  points: [number, number][]
+): [[number, number], [number, number]] {
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  let minLng = Infinity;
+  let maxLng = -Infinity;
+  for (const [lat, lng] of points) {
+    if (lat < minLat) minLat = lat;
+    if (lat > maxLat) maxLat = lat;
+    if (lng < minLng) minLng = lng;
+    if (lng > maxLng) maxLng = lng;
+  }
+  return [
+    [minLng, minLat],
+    [maxLng, maxLat],
+  ];
+}
+
+function ensure3DBuildingsLayer(map: maplibregl.Map, theme: MapThemeMode) {
+  if (!map.getSource('openmaptiles') || map.getLayer('piramobi-3d-buildings')) {
+    return;
+  }
+
+  const styleLayers = map.getStyle()?.layers as
+    | Array<{ id: string; type: string; layout?: Record<string, unknown> }>
+    | undefined;
+  const labelLayerId = styleLayers?.find(
+    (layer) => layer.type === 'symbol' && layer.layout && 'text-field' in layer.layout
+  )?.id;
+
+  try {
+    map.addLayer(
+      {
+        id: 'piramobi-3d-buildings',
+        source: 'openmaptiles',
+        'source-layer': 'building',
+        type: 'fill-extrusion',
+        minzoom: 14,
+        paint: {
+          'fill-extrusion-color': theme === 'dark' ? '#1E293B' : '#CBD5E1',
+          'fill-extrusion-height': ['coalesce', ['get', 'render_height'], 8],
+          'fill-extrusion-base': ['coalesce', ['get', 'render_min_height'], 0],
+          'fill-extrusion-opacity': theme === 'dark' ? 0.58 : 0.65,
+        },
+      },
+      labelLayerId
+    );
+  } catch {
+    // Style without compatible building source layer
+  }
 }
 
 export function OpenStreetMapView({
@@ -164,20 +245,49 @@ export function OpenStreetMapView({
   routeSource = 'estimate',
   onRequestGps,
   gpsSource = 'default',
+  prioritizePickupStop = false,
+  isFullScreen = false,
+  onToggleFullScreen,
   heightClass = 'h-[320px] lg:h-[520px]',
 }: OpenStreetMapViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const mapRef = useRef<L.Map | null>(null);
-  const layerGroupRef = useRef<L.LayerGroup | null>(null);
+  const maplibreRef = useRef<maplibregl.Map | null>(null);
+  const maplibreMarkersRef = useRef<maplibregl.Marker[]>([]);
+  const leafletMapRef = useRef<L.Map | null>(null);
+  const leafletBaseLayerRef = useRef<L.TileLayer | null>(null);
+  const leafletRoadsLayerRef = useRef<L.TileLayer | null>(null);
+  const leafletLabelsLayerRef = useRef<L.TileLayer | null>(null);
+  const leafletGroupRef = useRef<L.LayerGroup | null>(null);
+  const previousDriverLocationRef = useRef<{ lat: number; lng: number } | null>(null);
+  const appliedStyleKeyRef = useRef<string>('');
+
   const [focusPreference, setFocusPreference] = useState<MapFocusPreference>('auto');
   const [currentZoom, setCurrentZoom] = useState<number>(15);
+  const [mapStyle, setMapStyle] = useState<MapVisualStyle>('uber');
+  const [is3DEnabled, setIs3DEnabled] = useState<boolean>(true);
+  const [themeMode, setThemeMode] = useState<MapThemeMode>(readDocumentTheme);
+  const [useLeafletFallback, setUseLeafletFallback] = useState<boolean>(
+    () => !isWebGLAvailable()
+  );
 
-  // Reset manual toggle back to auto whenever the ride phase changes
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    setThemeMode(readDocumentTheme());
+    const observer = new MutationObserver(() => {
+      setThemeMode(readDocumentTheme());
+    });
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['class'],
+    });
+    return () => observer.disconnect();
+  }, []);
+
   useEffect(() => {
     setFocusPreference('auto');
   }, [rideStatus]);
 
-  const viewportPlan = useMemo(
+  const viewportPlan: MapViewportPlan = useMemo(
     () =>
       computeMapViewportPlan({
         center,
@@ -188,6 +298,7 @@ export function OpenStreetMapView({
         routeGeometry,
         approachRouteGeometry,
         focusPreference,
+        prioritizePickupStop,
       }),
     [
       center.lat,
@@ -202,11 +313,446 @@ export function OpenStreetMapView({
       routeGeometry,
       approachRouteGeometry,
       focusPreference,
+      prioritizePickupStop,
     ]
   );
 
+  const showUserGpsDot = useMemo(
+    () =>
+      shouldShowUserGpsDot({
+        gpsSource,
+        center,
+        driverLocation,
+      }),
+    [gpsSource, center.lat, center.lng, driverLocation?.lat, driverLocation?.lng]
+  );
+
+  const syncVectorRoutesAndMarkers = useCallback(
+    (map: maplibregl.Map) => {
+      const isDarkTiles = themeMode === 'dark' && mapStyle === 'uber';
+      const routeCasingColor = isDarkTiles ? '#020617' : '#FFFFFF';
+      const isApproachView = viewportPlan.mode === 'same_city_pickup';
+
+      if (mapStyle === 'uber') {
+        ensure3DBuildingsLayer(map, themeMode);
+      }
+
+      const tripCoords: [number, number][] =
+        Array.isArray(routeGeometry) && routeGeometry.length >= 2
+          ? toLngLatCoordinates(routeGeometry)
+          : origin && destination
+            ? [
+                [origin.lng, origin.lat],
+                [destination.lng, destination.lat],
+              ]
+            : [];
+
+      const approachCoords: [number, number][] =
+        Array.isArray(approachRouteGeometry) && approachRouteGeometry.length >= 2
+          ? toLngLatCoordinates(approachRouteGeometry)
+          : isApproachView && driverLocation && origin
+            ? [
+                [driverLocation.lng, driverLocation.lat],
+                [origin.lng, origin.lat],
+              ]
+            : [];
+
+      const tripGeoJson: GeoJSON.FeatureCollection = {
+        type: 'FeatureCollection',
+        features:
+          tripCoords.length >= 2
+            ? [
+                {
+                  type: 'Feature',
+                  properties: {},
+                  geometry: { type: 'LineString', coordinates: tripCoords },
+                },
+              ]
+            : [],
+      };
+
+      const approachGeoJson: GeoJSON.FeatureCollection = {
+        type: 'FeatureCollection',
+        features:
+          approachCoords.length >= 2
+            ? [
+                {
+                  type: 'Feature',
+                  properties: {},
+                  geometry: { type: 'LineString', coordinates: approachCoords },
+                },
+              ]
+            : [],
+      };
+
+      const existingTripSource = map.getSource('piramobi-trip-route') as
+        | maplibregl.GeoJSONSource
+        | undefined;
+      if (existingTripSource) {
+        existingTripSource.setData(tripGeoJson);
+      } else {
+        map.addSource('piramobi-trip-route', { type: 'geojson', data: tripGeoJson });
+        map.addLayer({
+          id: 'piramobi-trip-glow',
+          type: 'line',
+          source: 'piramobi-trip-route',
+          layout: { 'line-join': 'round', 'line-cap': 'round' },
+          paint: {
+            'line-color': '#2563EB',
+            'line-width': 13,
+            'line-opacity': isApproachView ? 0.12 : 0.22,
+          },
+        });
+        map.addLayer({
+          id: 'piramobi-trip-casing',
+          type: 'line',
+          source: 'piramobi-trip-route',
+          layout: { 'line-join': 'round', 'line-cap': 'round' },
+          paint: {
+            'line-color': routeCasingColor,
+            'line-width': 8.5,
+            'line-opacity': isApproachView ? 0.5 : 0.92,
+          },
+        });
+        map.addLayer({
+          id: 'piramobi-trip-core',
+          type: 'line',
+          source: 'piramobi-trip-route',
+          layout: { 'line-join': 'round', 'line-cap': 'round' },
+          paint: {
+            'line-color': isDarkTiles || mapStyle === 'satellite' ? '#3B82F6' : '#1D4ED8',
+            'line-width': 5,
+            'line-opacity': isApproachView ? 0.58 : 0.98,
+          },
+        });
+        map.addLayer({
+          id: 'piramobi-trip-dash',
+          type: 'line',
+          source: 'piramobi-trip-route',
+          layout: { 'line-join': 'round', 'line-cap': 'round' },
+          paint: {
+            'line-color': '#BFDBFE',
+            'line-width': 2.2,
+            'line-dasharray': [2, 3],
+            'line-opacity': isApproachView ? 0.35 : 0.72,
+          },
+        });
+      }
+
+      if (map.getLayer('piramobi-trip-casing')) {
+        map.setPaintProperty('piramobi-trip-casing', 'line-color', routeCasingColor);
+        map.setPaintProperty(
+          'piramobi-trip-core',
+          'line-color',
+          isDarkTiles || mapStyle === 'satellite' ? '#3B82F6' : '#1D4ED8'
+        );
+      }
+
+      const existingApproachSource = map.getSource('piramobi-approach-route') as
+        | maplibregl.GeoJSONSource
+        | undefined;
+      if (existingApproachSource) {
+        existingApproachSource.setData(approachGeoJson);
+      } else {
+        map.addSource('piramobi-approach-route', { type: 'geojson', data: approachGeoJson });
+        map.addLayer({
+          id: 'piramobi-approach-glow',
+          type: 'line',
+          source: 'piramobi-approach-route',
+          layout: { 'line-join': 'round', 'line-cap': 'round' },
+          paint: {
+            'line-color': '#10B981',
+            'line-width': 12,
+            'line-opacity': 0.24,
+          },
+        });
+        map.addLayer({
+          id: 'piramobi-approach-casing',
+          type: 'line',
+          source: 'piramobi-approach-route',
+          layout: { 'line-join': 'round', 'line-cap': 'round' },
+          paint: {
+            'line-color': routeCasingColor,
+            'line-width': 8,
+            'line-opacity': 0.94,
+          },
+        });
+        map.addLayer({
+          id: 'piramobi-approach-core',
+          type: 'line',
+          source: 'piramobi-approach-route',
+          layout: { 'line-join': 'round', 'line-cap': 'round' },
+          paint: {
+            'line-color': '#059669',
+            'line-width': 4.8,
+            'line-opacity': 0.98,
+          },
+        });
+      }
+
+      if (map.getLayer('piramobi-approach-casing')) {
+        map.setPaintProperty('piramobi-approach-casing', 'line-color', routeCasingColor);
+      }
+    },
+    [routeGeometry, approachRouteGeometry, origin, destination, driverLocation, viewportPlan.mode, themeMode, mapStyle]
+  );
+
+  const syncVectorRoutesRef = useRef(syncVectorRoutesAndMarkers);
+  syncVectorRoutesRef.current = syncVectorRoutesAndMarkers;
+
+  // ------------------------------------------------------------------
+  // PRIMARY RENDERER: MapLibre GL JS + Free OpenFreeMap / Esri Satellite
+  // ------------------------------------------------------------------
   useEffect(() => {
-    if (!containerRef.current || mapRef.current) return;
+    if (useLeafletFallback || !containerRef.current || maplibreRef.current) return;
+
+    try {
+      const initialStyleKey = `${mapStyle}:${themeMode}`;
+      appliedStyleKeyRef.current = initialStyleKey;
+
+      const map = new maplibregl.Map({
+        container: containerRef.current,
+        style: selectOpenFreeMapStyleOrSpec({
+          style: mapStyle,
+          theme: themeMode,
+        }) as maplibregl.MapOptions['style'],
+        center: [center.lng, center.lat],
+        zoom: 15,
+        pitch: resolveMapCameraPitch({ is3DEnabled, zoomMode: viewportPlan.mode }),
+        bearing: 0,
+        attributionControl: false,
+        canvasContextAttributes: {
+          antialias: true,
+          preserveDrawingBuffer: true,
+        },
+      });
+
+      map.addControl(new maplibregl.AttributionControl({ compact: true }), 'bottom-right');
+      map.addControl(new maplibregl.NavigationControl({ showCompass: true }), 'bottom-right');
+
+      map.on('zoomend', () => {
+        setCurrentZoom(Math.round(map.getZoom()));
+      });
+
+      map.on('error', (evt: maplibregl.Event & { error?: Error }) => {
+        const msg = evt?.error?.message?.toLowerCase() || '';
+        if (msg.includes('webgl')) {
+          setUseLeafletFallback(true);
+        }
+      });
+
+      map.on('style.load', () => {
+        syncVectorRoutesRef.current(map);
+      });
+      map.on('styledata', () => {
+        if (map.getStyle()?.layers?.length && !map.getSource('piramobi-trip-route')) {
+          syncVectorRoutesRef.current(map);
+        }
+      });
+
+      maplibreRef.current = map;
+
+      let resizeObserver: ResizeObserver | null = null;
+      if (typeof ResizeObserver !== 'undefined' && containerRef.current) {
+        resizeObserver = new ResizeObserver(() => {
+          map.resize();
+        });
+        resizeObserver.observe(containerRef.current);
+      }
+
+      return () => {
+        resizeObserver?.disconnect();
+        maplibreMarkersRef.current.forEach((m) => m.remove());
+        maplibreMarkersRef.current = [];
+        map.remove();
+        maplibreRef.current = null;
+      };
+    } catch {
+      setUseLeafletFallback(true);
+      return undefined;
+    }
+  }, [useLeafletFallback]);
+
+  // Update Vector/Satellite style when Claro/Escuro or Mapa/Satélite changes
+  useEffect(() => {
+    if (useLeafletFallback) return;
+    const map = maplibreRef.current;
+    if (!map) return;
+
+    const nextKey = `${mapStyle}:${themeMode}`;
+    if (appliedStyleKeyRef.current === nextKey) return;
+    appliedStyleKeyRef.current = nextKey;
+
+    const styleOrSpec = selectOpenFreeMapStyleOrSpec({
+      style: mapStyle,
+      theme: themeMode,
+    });
+    map.once('style.load', () => {
+      syncVectorRoutesRef.current(map);
+    });
+    map.setStyle(styleOrSpec as NonNullable<maplibregl.MapOptions['style']>);
+  }, [useLeafletFallback, mapStyle, themeMode]);
+
+  // Sync routes, markers, and camera viewport on MapLibre
+  useEffect(() => {
+    if (useLeafletFallback) return;
+    const map = maplibreRef.current;
+    if (!map) return;
+
+    if (map.getStyle()?.layers?.length) {
+      syncVectorRoutesAndMarkers(map);
+    }
+
+    maplibreMarkersRef.current.forEach((m) => m.remove());
+    maplibreMarkersRef.current = [];
+
+    const isApproachView = viewportPlan.mode === 'same_city_pickup';
+    const hasRoadPolyline = Array.isArray(routeGeometry) && routeGeometry.length >= 2;
+    const hasApproachPolyline =
+      Array.isArray(approachRouteGeometry) && approachRouteGeometry.length >= 2;
+
+    if (origin) {
+      const el = createHtmlElement(buildOriginPinHtml(origin.address));
+      const marker = new maplibregl.Marker({ element: el, anchor: 'bottom' })
+        .setLngLat([origin.lng, origin.lat])
+        .setPopup(
+          new maplibregl.Popup({ offset: 22 }).setHTML(
+            `<strong>Ponto de embarque</strong><br/>${escapeHtml(origin.address)}`
+          )
+        )
+        .addTo(map);
+      maplibreMarkersRef.current.push(marker);
+    }
+
+    if (destination) {
+      const el = createHtmlElement(buildDestinationPinHtml(destination.address));
+      const marker = new maplibregl.Marker({ element: el, anchor: 'bottom' })
+        .setLngLat([destination.lng, destination.lat])
+        .setPopup(
+          new maplibregl.Popup({ offset: 22 }).setHTML(
+            `<strong>Destino</strong><br/>${escapeHtml(destination.address)}`
+          )
+        )
+        .addTo(map);
+      maplibreMarkersRef.current.push(marker);
+    }
+
+    const activeStreetDrivers = onlineDrivers.filter(
+      (d) => d.online && d.gpsActive && (!assignedDriverId || d.uid !== assignedDriverId)
+    );
+    activeStreetDrivers.forEach((d) => {
+      const isMoto = d.vehicleType === 'moto';
+      const heading = computeDeterministicStreetBearing(d.uid);
+      const el = createHtmlElement(
+        buildOnlineStreetVehicleHtml(isMoto ? 'moto' : 'car', heading)
+      );
+      const marker = new maplibregl.Marker({ element: el, anchor: 'center' })
+        .setLngLat([d.lng, d.lat])
+        .setPopup(
+          new maplibregl.Popup({ offset: 16 }).setHTML(
+            `<strong>${isMoto ? 'Mototáxi online' : 'Motorista online'}</strong><br/>${escapeHtml(
+              d.vehicleLabel || 'Disponível em Pirapemas - MA'
+            )}`
+          )
+        )
+        .addTo(map);
+      maplibreMarkersRef.current.push(marker);
+    });
+
+    if (driverLocation) {
+      const isAssignedMoto = assignedVehicleType === 'moto';
+      const activePath =
+        hasApproachPolyline && isApproachView
+          ? approachRouteGeometry
+          : hasRoadPolyline
+            ? routeGeometry
+            : approachRouteGeometry;
+      const heading = resolveVehicleHeading({
+        current: driverLocation,
+        previous: previousDriverLocationRef.current,
+        target: isApproachView ? origin : destination || origin,
+        routePoints: activePath,
+      });
+      previousDriverLocationRef.current = driverLocation;
+
+      const el = createHtmlElement(
+        buildAssignedDriverHtml(isAssignedMoto ? 'moto' : 'car', heading)
+      );
+      const marker = new maplibregl.Marker({ element: el, anchor: 'center' })
+        .setLngLat([driverLocation.lng, driverLocation.lat])
+        .setPopup(
+          new maplibregl.Popup({ offset: 18 }).setHTML(
+            `<strong>${isAssignedMoto ? 'Mototáxi PiraMobi' : 'Motorista PiraMobi'}</strong>`
+          )
+        )
+        .addTo(map);
+      maplibreMarkersRef.current.push(marker);
+    } else {
+      previousDriverLocationRef.current = null;
+    }
+
+    if (showUserGpsDot) {
+      const el = createHtmlElement(buildUserBluePulseHtml());
+      const marker = new maplibregl.Marker({ element: el, anchor: 'center' })
+        .setLngLat([center.lng, center.lat])
+        .addTo(map);
+      maplibreMarkersRef.current.push(marker);
+    }
+
+    const targetPitch = resolveMapCameraPitch({
+      is3DEnabled,
+      zoomMode: viewportPlan.mode,
+    });
+
+    if (viewportPlan.action === 'setView' && viewportPlan.center) {
+      map.easeTo({
+        center: [viewportPlan.center[1], viewportPlan.center[0]],
+        zoom: viewportPlan.zoom ?? 15.5,
+        pitch: targetPitch,
+        duration: 480,
+      });
+    } else if (
+      viewportPlan.action === 'fitBounds' &&
+      viewportPlan.boundsPoints &&
+      viewportPlan.boundsPoints.length >= 2
+    ) {
+      map.fitBounds(buildBoundsFromLatLngPoints(viewportPlan.boundsPoints), {
+        padding: {
+          top: 96,
+          bottom: 88,
+          left: 56,
+          right: 64,
+        },
+        maxZoom: viewportPlan.maxZoom,
+        pitch: targetPitch,
+        duration: 520,
+      });
+    }
+
+    setCurrentZoom(Math.round(map.getZoom()));
+  }, [
+    useLeafletFallback,
+    center.lat,
+    center.lng,
+    origin,
+    destination,
+    driverLocation,
+    assignedDriverId,
+    assignedVehicleType,
+    onlineDrivers,
+    routeGeometry,
+    approachRouteGeometry,
+    viewportPlan,
+    showUserGpsDot,
+    is3DEnabled,
+    syncVectorRoutesAndMarkers,
+  ]);
+
+  // ------------------------------------------------------------------
+  // FALLBACK RENDERER: Leaflet + Watermark-Free Esri Tiles (if no WebGL)
+  // ------------------------------------------------------------------
+  useEffect(() => {
+    if (!useLeafletFallback || !containerRef.current || leafletMapRef.current) return;
 
     const map = L.map(containerRef.current, {
       center: [center.lat, center.lng],
@@ -215,39 +761,97 @@ export function OpenStreetMapView({
       attributionControl: true,
     });
 
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      attribution: '&copy; OpenStreetMap',
-      maxZoom: 19,
-    }).addTo(map);
-
     map.on('zoomend', () => {
       setCurrentZoom(map.getZoom());
     });
 
     const group = L.layerGroup().addTo(map);
-    mapRef.current = map;
-    layerGroupRef.current = group;
+    leafletMapRef.current = map;
+    leafletGroupRef.current = group;
+
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && containerRef.current) {
+      resizeObserver = new ResizeObserver(() => {
+        map.invalidateSize();
+      });
+      resizeObserver.observe(containerRef.current);
+    }
 
     return () => {
+      resizeObserver?.disconnect();
       map.remove();
-      mapRef.current = null;
-      layerGroupRef.current = null;
+      leafletMapRef.current = null;
+      leafletBaseLayerRef.current = null;
+      leafletRoadsLayerRef.current = null;
+      leafletLabelsLayerRef.current = null;
+      leafletGroupRef.current = null;
     };
-  }, []);
+  }, [useLeafletFallback]);
 
   useEffect(() => {
-    const map = mapRef.current;
-    const group = layerGroupRef.current;
+    if (!useLeafletFallback) return;
+    const map = leafletMapRef.current;
+    if (!map) return;
+
+    if (leafletBaseLayerRef.current) {
+      map.removeLayer(leafletBaseLayerRef.current);
+      leafletBaseLayerRef.current = null;
+    }
+    if (leafletRoadsLayerRef.current) {
+      map.removeLayer(leafletRoadsLayerRef.current);
+      leafletRoadsLayerRef.current = null;
+    }
+    if (leafletLabelsLayerRef.current) {
+      map.removeLayer(leafletLabelsLayerRef.current);
+      leafletLabelsLayerRef.current = null;
+    }
+
+    const config = selectMapTileConfig({ style: mapStyle, theme: themeMode });
+    const base = L.tileLayer(config.baseUrl, {
+      attribution: config.attribution,
+      maxZoom: config.maxZoom,
+    }).addTo(map);
+    base.bringToBack();
+    leafletBaseLayerRef.current = base;
+
+    if (config.roadsOverlayUrl) {
+      leafletRoadsLayerRef.current = L.tileLayer(config.roadsOverlayUrl, {
+        maxZoom: config.maxZoom,
+        pane: 'overlayPane',
+      }).addTo(map);
+    }
+    if (config.labelsOverlayUrl) {
+      leafletLabelsLayerRef.current = L.tileLayer(config.labelsOverlayUrl, {
+        maxZoom: config.maxZoom,
+        pane: 'overlayPane',
+      }).addTo(map);
+    }
+  }, [useLeafletFallback, mapStyle, themeMode]);
+
+  useEffect(() => {
+    if (!useLeafletFallback) return;
+    const map = leafletMapRef.current;
+    const group = leafletGroupRef.current;
     if (!map || !group) return;
 
     group.clearLayers();
+    const isDarkTiles = themeMode === 'dark' && mapStyle === 'uber';
+    const routeCasingColor = isDarkTiles ? '#020617' : '#FFFFFF';
+    const isApproachView = viewportPlan.mode === 'same_city_pickup';
 
     const hasRoadPolyline = Array.isArray(routeGeometry) && routeGeometry.length >= 2;
     if (hasRoadPolyline) {
       L.polyline(routeGeometry, {
-        color: '#2563EB',
+        color: routeCasingColor,
+        weight: 8.5,
+        opacity: isApproachView ? 0.45 : 0.9,
+        lineJoin: 'round',
+        lineCap: 'round',
+      }).addTo(group);
+      L.polyline(routeGeometry, {
+        color: isDarkTiles || mapStyle === 'satellite' ? '#3B82F6' : '#1D4ED8',
         weight: 5,
-        opacity: viewportPlan.mode === 'same_city_pickup' ? 0.5 : 0.9,
+        opacity: isApproachView ? 0.55 : 0.98,
         lineJoin: 'round',
         lineCap: 'round',
       }).addTo(group);
@@ -260,89 +864,102 @@ export function OpenStreetMapView({
         {
           color: '#2563EB',
           weight: 4,
-          opacity: viewportPlan.mode === 'same_city_pickup' ? 0.45 : 0.75,
+          opacity: 0.85,
           dashArray: '8 8',
         }
       ).addTo(group);
     }
 
-    // Highlight driver -> passenger approach road route in emerald when driver is approaching in same city
     const hasApproachPolyline =
       Array.isArray(approachRouteGeometry) && approachRouteGeometry.length >= 2;
     if (hasApproachPolyline) {
       L.polyline(approachRouteGeometry, {
-        color: '#059669',
-        weight: 5,
-        opacity: 0.95,
+        color: routeCasingColor,
+        weight: 8,
+        opacity: 0.92,
         lineJoin: 'round',
         lineCap: 'round',
       }).addTo(group);
-    } else if (
-      viewportPlan.mode === 'same_city_pickup' &&
-      driverLocation &&
-      origin
-    ) {
-      L.polyline(
-        [
-          [driverLocation.lat, driverLocation.lng],
-          [origin.lat, origin.lng],
-        ],
-        {
-          color: '#059669',
-          weight: 4,
-          opacity: 0.85,
-          dashArray: '6 6',
-        }
-      ).addTo(group);
+      L.polyline(approachRouteGeometry, {
+        color: '#059669',
+        weight: 4.5,
+        opacity: 0.98,
+        lineJoin: 'round',
+        lineCap: 'round',
+      }).addTo(group);
     }
 
     if (origin) {
       L.marker([origin.lat, origin.lng], {
-        icon: createPassengerPinIcon(),
+        icon: L.divIcon({
+          className: 'piramobi-map-pin-passenger',
+          html: buildOriginPinHtml(origin.address),
+          iconSize: [180, 58],
+          iconAnchor: [90, 56],
+        }),
       })
-        .bindPopup(`<strong>Passageiro (Origem)</strong><br/>${origin.address}`)
+        .bindPopup(`<strong>Ponto de embarque</strong><br/>${escapeHtml(origin.address)}`)
         .addTo(group);
     }
 
     if (destination) {
       L.marker([destination.lat, destination.lng], {
-        icon: createDestinationPinIcon(),
+        icon: L.divIcon({
+          className: 'piramobi-map-pin-destination',
+          html: buildDestinationPinHtml(destination.address),
+          iconSize: [180, 60],
+          iconAnchor: [90, 58],
+        }),
       })
-        .bindPopup(`<strong>Destino</strong><br/>${destination.address}`)
+        .bindPopup(`<strong>Destino</strong><br/>${escapeHtml(destination.address)}`)
         .addTo(group);
     }
 
-    // Render all online drivers with active GPS on the streets (excluding assigned ride driver already shown in green)
     const activeStreetDrivers = onlineDrivers.filter(
       (d) => d.online && d.gpsActive && (!assignedDriverId || d.uid !== assignedDriverId)
     );
     activeStreetDrivers.forEach((d) => {
       const isMoto = d.vehicleType === 'moto';
+      const heading = computeDeterministicStreetBearing(d.uid);
       L.marker([d.lat, d.lng], {
-        icon: isMoto ? createOnlineStreetMotoIcon() : createOnlineStreetCarIcon(),
-      })
-        .bindPopup(
-          `<strong>${isMoto ? 'Mototáxi online' : 'Motorista online'}</strong><br/>${d.vehicleLabel || 'Disponível em Pirapemas - MA'}`
-        )
-        .addTo(group);
+        icon: L.divIcon({
+          className: 'piramobi-map-pin-online-driver',
+          html: buildOnlineStreetVehicleHtml(isMoto ? 'moto' : 'car', heading),
+          iconSize: [34, 34],
+          iconAnchor: [17, 17],
+        }),
+      }).addTo(group);
     });
 
     if (driverLocation) {
       const isAssignedMoto = assignedVehicleType === 'moto';
+      const heading = resolveVehicleHeading({
+        current: driverLocation,
+        previous: previousDriverLocationRef.current,
+        target: isApproachView ? origin : destination || origin,
+        routePoints: hasApproachPolyline ? approachRouteGeometry : routeGeometry,
+      });
+      previousDriverLocationRef.current = driverLocation;
       L.marker([driverLocation.lat, driverLocation.lng], {
-        icon: isAssignedMoto ? createDriverMotoIcon() : createDriverCarIcon(),
-      })
-        .bindPopup(`<strong>${isAssignedMoto ? 'Mototáxi PiraMobi' : 'Motorista PiraMobi'}</strong>`)
-        .addTo(group);
+        icon: L.divIcon({
+          className: 'piramobi-map-pin-driver',
+          html: buildAssignedDriverHtml(isAssignedMoto ? 'moto' : 'car', heading),
+          iconSize: [48, 48],
+          iconAnchor: [24, 24],
+        }),
+      }).addTo(group);
+    } else {
+      previousDriverLocationRef.current = null;
     }
 
-    if (viewportPlan.mode === 'center_default') {
-      L.circleMarker([center.lat, center.lng], {
-        radius: 8,
-        fillColor: '#2563EB',
-        color: '#FFFFFF',
-        weight: 3,
-        fillOpacity: 1,
+    if (showUserGpsDot) {
+      L.marker([center.lat, center.lng], {
+        icon: L.divIcon({
+          className: 'piramobi-map-user-gps',
+          html: buildUserBluePulseHtml(),
+          iconSize: [36, 36],
+          iconAnchor: [18, 18],
+        }),
       }).addTo(group);
     }
 
@@ -362,6 +979,7 @@ export function OpenStreetMapView({
 
     setCurrentZoom(map.getZoom());
   }, [
+    useLeafletFallback,
     center.lat,
     center.lng,
     origin,
@@ -373,6 +991,9 @@ export function OpenStreetMapView({
     routeGeometry,
     approachRouteGeometry,
     viewportPlan,
+    showUserGpsDot,
+    themeMode,
+    mapStyle,
   ]);
 
   const isCityFocused =
@@ -380,41 +1001,85 @@ export function OpenStreetMapView({
 
   const statusBadgeText =
     viewportPlan.mode === 'same_city_pickup'
-      ? 'Motorista próximo ao embarque'
+      ? prioritizePickupStop
+        ? '1ª parada · Indo até o cliente'
+        : 'Motorista próximo ao embarque'
       : viewportPlan.mode === 'same_city_route'
         ? routeSource === 'road'
-          ? 'Rota urbana calculada'
+          ? 'Rota urbana traçada'
           : 'Mapa urbano · Pirapemas - MA'
         : routeSource === 'road'
-          ? 'Rota calculada · Pirapemas - MA'
-          : 'Mapa em tempo real · Pirapemas - MA';
+          ? 'Rota regional traçada'
+          : 'Pirapemas - MA';
+
+  const onlineStreetCount = onlineDrivers.filter((d) => d.online && d.gpsActive).length;
 
   return (
     <div
-      className={`relative w-full ${heightClass} rounded-2xl overflow-hidden border pm-divider pm-muted-well`}
+      className={`relative w-full ${heightClass} ${
+        isFullScreen
+          ? 'rounded-none border-0'
+          : 'rounded-2xl border pm-divider shadow-sm'
+      } overflow-hidden pm-muted-well`}
       data-testid="osm-map-container"
+      data-map-engine={useLeafletFallback ? 'leaflet' : 'maplibre'}
+      data-map-style={mapStyle}
+      data-map-theme={themeMode}
+      data-map-3d={is3DEnabled ? 'on' : 'off'}
       data-zoom-mode={viewportPlan.mode}
+      data-user-gps-dot={showUserGpsDot ? 'visible' : 'hidden'}
       data-map-zoom={currentZoom}
     >
       <div ref={containerRef} className="w-full h-full" />
 
+      {/* Top-right floating Uber-style quick controls */}
       <div className="absolute top-3 right-3 z-20 flex flex-wrap items-center justify-end gap-2">
+        {!useLeafletFallback && mapStyle === 'uber' && (
+          <button
+            type="button"
+            data-testid="map-pitch-toggle"
+            onClick={() => setIs3DEnabled((prev) => !prev)}
+            aria-label={is3DEnabled ? 'Mudar mapa para visão 2D' : 'Mudar mapa para visão 3D'}
+            className={`min-h-[40px] px-3 rounded-xl backdrop-blur-md border text-xs font-bold flex items-center gap-1.5 shadow-md transition-colors whitespace-nowrap ${
+              is3DEnabled
+                ? 'bg-[#2563EB] border-[#2563EB] text-white'
+                : 'bg-white/95 dark:bg-[#0F172A]/92 border-slate-900/12 dark:border-slate-700 text-slate-900 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-[#162133]'
+            }`}
+          >
+            <Box className="w-3.5 h-3.5 shrink-0" />
+            <span>{is3DEnabled ? '3D' : '2D'}</span>
+          </button>
+        )}
+
+        <button
+          type="button"
+          data-testid="map-style-toggle"
+          onClick={() => setMapStyle((prev) => (prev === 'uber' ? 'satellite' : 'uber'))}
+          aria-label={
+            mapStyle === 'satellite' ? 'Voltar para mapa de ruas' : 'Ativar visão por satélite'
+          }
+          className="min-h-[40px] px-3 rounded-xl bg-white/95 dark:bg-[#0F172A]/92 backdrop-blur-md border border-slate-900/12 dark:border-slate-700 text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5 shadow-md hover:bg-slate-100 dark:hover:bg-[#162133] transition-colors whitespace-nowrap"
+        >
+          <Layers className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400 shrink-0" />
+          <span>{mapStyle === 'satellite' ? 'Mapa' : 'Satélite'}</span>
+        </button>
+
         {viewportPlan.canToggleCityZoom && (
           <button
             type="button"
             onClick={() =>
               setFocusPreference(isCityFocused ? 'full_route' : 'same_city')
             }
-            className="min-h-[40px] px-3 rounded-xl bg-[#0F172A]/90 backdrop-blur-sm border border-slate-700 text-xs font-semibold text-white flex items-center gap-1.5 shadow-sm hover:bg-[#162133] transition-colors"
+            className="min-h-[40px] px-3 rounded-xl bg-white/95 dark:bg-[#0F172A]/92 backdrop-blur-md border border-slate-900/12 dark:border-slate-700 text-xs font-semibold text-slate-900 dark:text-white flex items-center gap-1.5 shadow-md hover:bg-slate-100 dark:hover:bg-[#162133] transition-colors whitespace-nowrap"
           >
             {isCityFocused ? (
               <>
-                <Maximize2 className="w-3.5 h-3.5 text-blue-400" />
+                <Maximize2 className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400 shrink-0" />
                 <span>Ver rota completa</span>
               </>
             ) : (
               <>
-                <ZoomIn className="w-3.5 h-3.5 text-emerald-400" />
+                <ZoomIn className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                 <span>Zoom na cidade</span>
               </>
             )}
@@ -426,29 +1091,51 @@ export function OpenStreetMapView({
             type="button"
             onClick={onRequestGps}
             aria-label="Centralizar na minha localização GPS"
-            className="min-h-[40px] px-3 rounded-xl bg-[#0F172A]/90 backdrop-blur-sm border border-slate-700 text-xs font-semibold text-slate-100 flex items-center gap-1.5 shadow-sm hover:bg-[#162133] transition-colors"
+            className="min-h-[40px] px-3 rounded-xl bg-white/95 dark:bg-[#0F172A]/92 backdrop-blur-md border border-slate-900/12 dark:border-slate-700 text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5 shadow-md hover:bg-slate-100 dark:hover:bg-[#162133] transition-colors whitespace-nowrap"
           >
-            <Crosshair className="w-4 h-4 text-blue-400" />
+            <Crosshair className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0" />
             <span>{gpsSource === 'gps' ? 'GPS ativo' : 'Usar GPS'}</span>
+          </button>
+        )}
+
+        {onToggleFullScreen && (
+          <button
+            type="button"
+            data-testid="map-fullscreen-toggle"
+            onClick={onToggleFullScreen}
+            aria-label={isFullScreen ? 'Sair da tela cheia do mapa' : 'Abrir mapa em tela cheia'}
+            className="min-h-[40px] px-3 rounded-xl bg-white/95 dark:bg-[#0F172A]/92 backdrop-blur-md border border-slate-900/12 dark:border-slate-700 text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5 shadow-md hover:bg-slate-100 dark:hover:bg-[#162133] transition-colors whitespace-nowrap"
+          >
+            {isFullScreen ? (
+              <>
+                <Minimize2 className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400 shrink-0" />
+                <span>Sair</span>
+              </>
+            ) : (
+              <>
+                <Maximize2 className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400 shrink-0" />
+                <span>Tela cheia</span>
+              </>
+            )}
           </button>
         )}
       </div>
 
-      <div className="absolute bottom-3 left-3 z-20 flex flex-wrap items-center gap-2">
-        <div className="px-3 py-1.5 rounded-lg bg-[#0F172A]/90 backdrop-blur-sm border border-slate-700 text-[11px] text-slate-200 font-medium">
-          {statusBadgeText}
-        </div>
-        {onlineDrivers.filter((d) => d.online && d.gpsActive).length > 0 && (
-          <div className="px-3 py-1.5 rounded-lg bg-[#0F172A]/90 backdrop-blur-sm border border-slate-700 text-[11px] text-white font-semibold flex items-center gap-1.5">
-            <span className="w-2 h-2 rounded-full bg-emerald-400" aria-hidden="true" />
-            <span>
-              {onlineDrivers.filter((d) => d.online && d.gpsActive).length}{' '}
-              {onlineDrivers.filter((d) => d.online && d.gpsActive).length === 1
-                ? 'motorista online nas ruas'
-                : 'motoristas online nas ruas'}
+      {/* Bottom-left compact map status overlay (clean unboxed metadata) */}
+      <div className="pointer-events-none absolute bottom-9 sm:bottom-3 left-3 z-20 max-w-[calc(100%-5.5rem)]">
+        <div className="px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-xl bg-white/95 dark:bg-[#0F172A]/92 backdrop-blur-md border border-slate-900/12 dark:border-slate-700 shadow-md flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] sm:text-[11px] text-slate-700 dark:text-slate-200 font-medium">
+          <span className="font-semibold text-slate-900 dark:text-white whitespace-nowrap">
+            {statusBadgeText}
+          </span>
+          {onlineStreetCount > 0 && (
+            <span className="text-emerald-700 dark:text-emerald-400 font-semibold tabular-nums whitespace-nowrap">
+              · {onlineStreetCount}{' '}
+              {onlineStreetCount === 1
+                ? 'motorista nas ruas'
+                : 'motoristas nas ruas'}
             </span>
-          </div>
-        )}
+          )}
+        </div>
       </div>
     </div>
   );

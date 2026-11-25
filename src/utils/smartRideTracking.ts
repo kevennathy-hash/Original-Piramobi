@@ -4,6 +4,10 @@ import { calculateDirectDistanceMeters, isGpsAccuracyAcceptable } from './rideTr
 export const DEFAULT_DISTANT_INTERVAL_SEC = 18; // 15-20s range
 export const DEFAULT_NEAR_INTERVAL_SEC = 6; // 5-8s range
 export const DEFAULT_IN_PROGRESS_INTERVAL_SEC = 15; // 10-20s range
+export const DEFAULT_LONG_TRIP_MIN_KM = 15; // Long intercity/highway trips >= 15 km
+export const DEFAULT_HIGHWAY_ECO_INTERVAL_SEC = 50; // Eco sync cadence on long highways (>70% savings)
+export const DEFAULT_DESTINATION_PROXIMITY_METERS = 1500; // Re-enable frequent alerts within 1.5 km
+export const DEFAULT_NEAR_DESTINATION_INTERVAL_SEC = 10; // High precision reactivation near destination
 export const DEFAULT_MIN_DISPLACEMENT_METERS = 25;
 export const DEFAULT_ARRIVAL_CONSECUTIVE_READINGS = 2;
 export const DEFAULT_STALE_LOCATION_THRESHOLD_SEC = 45;
@@ -28,6 +32,8 @@ export type TrackingFrequencyTier =
   | 'near'
   | 'distant'
   | 'in_progress'
+  | 'highway_eco'
+  | 'near_destination'
   | 'network_saving';
 
 export interface AdaptiveIntervalResult {
@@ -43,6 +49,7 @@ export interface AdaptiveIntervalResult {
 export function selectAdaptiveTrackingIntervalMs(params: {
   status: RideStatus;
   distanceToTargetMeters?: number | null;
+  rideDistanceKm?: number | null;
   settings?: Partial<TariffSettings>;
   isOnline?: boolean;
   networkEffectiveType?: string | null;
@@ -51,6 +58,7 @@ export function selectAdaptiveTrackingIntervalMs(params: {
   const {
     status,
     distanceToTargetMeters = null,
+    rideDistanceKm = null,
     settings,
     isOnline = true,
     networkEffectiveType = null,
@@ -73,7 +81,7 @@ export function selectAdaptiveTrackingIntervalMs(params: {
     return {
       intervalMs: 30_000,
       tier: 'paused_offline',
-      label: 'Sem rede · aguardando reconexão',
+      label: 'Modo offline · rota e GPS locais ativos',
     };
   }
 
@@ -81,6 +89,10 @@ export function selectAdaptiveTrackingIntervalMs(params: {
   const nearSec = Math.max(5, Math.min(12, settings?.nearUpdateIntervalSeconds ?? DEFAULT_NEAR_INTERVAL_SEC));
   const inProgressSec = Math.max(10, Math.min(30, settings?.inProgressUpdateIntervalSeconds ?? DEFAULT_IN_PROGRESS_INTERVAL_SEC));
   const proximityMeters = settings?.proximityAlertMeters ?? 500;
+  const isLongTrip =
+    typeof rideDistanceKm === 'number' &&
+    Number.isFinite(rideDistanceKm) &&
+    rideDistanceKm >= DEFAULT_LONG_TRIP_MIN_KM;
 
   let baseSec = distantSec;
   let tier: TrackingFrequencyTier = 'distant';
@@ -97,14 +109,28 @@ export function selectAdaptiveTrackingIntervalMs(params: {
     tier = 'near';
     label = `Alta precisão (${nearSec}s · próximo ao embarque)`;
   } else if (status === 'in_progress') {
-    baseSec = inProgressSec;
-    tier = 'in_progress';
-    label = `Em corrida (${inProgressSec}s adaptativo)`;
+    if (
+      isLongTrip &&
+      typeof distanceToTargetMeters === 'number' &&
+      distanceToTargetMeters <= DEFAULT_DESTINATION_PROXIMITY_METERS
+    ) {
+      baseSec = DEFAULT_NEAR_DESTINATION_INTERVAL_SEC;
+      tier = 'near_destination';
+      label = `Perto do destino (${DEFAULT_NEAR_DESTINATION_INTERVAL_SEC}s · alertas reativados)`;
+    } else if (isLongTrip) {
+      baseSec = DEFAULT_HIGHWAY_ECO_INTERVAL_SEC;
+      tier = 'highway_eco';
+      label = `Viagem longa econômica (${DEFAULT_HIGHWAY_ECO_INTERVAL_SEC}s · economia de dados)`;
+    } else {
+      baseSec = inProgressSec;
+      tier = 'in_progress';
+      label = `Em corrida (${inProgressSec}s adaptativo)`;
+    }
   }
 
   const unstableNet = networkEffectiveType === '2g' || networkEffectiveType === 'slow-2g';
   if (unstableNet || lowBattery) {
-    const adjustedSec = Math.min(35, Math.round(baseSec * (unstableNet ? 1.8 : 1.5)));
+    const adjustedSec = Math.min(60, Math.round(baseSec * (unstableNet ? 1.8 : 1.5)));
     return {
       intervalMs: adjustedSec * 1000,
       tier: 'network_saving',
@@ -398,6 +424,50 @@ export function evaluateAutomatedRideLifecycle(params: {
     triggerNearbyPush,
     triggerArrivedPush,
     distanceToPickupMeters,
+  };
+}
+
+export interface DestinationProximityAlertResult {
+  triggerDestinationAlert: boolean;
+  distanceToDestMeters: number;
+}
+
+/**
+ * Evaluates whether the passenger should receive the "arriving at destination" alert
+ * (<= 1.5 km by default) to re-activate high-precision arrival monitoring after highway eco mode.
+ */
+export function evaluateDestinationProximityAlert(params: {
+  ride: Pick<Ride, 'id' | 'status' | 'destination'>;
+  driverLocation: { lat: number; lng: number };
+  gpsAccuracyMeters?: number | null;
+  gpsSource: 'gps' | 'default';
+  alreadyNotified: boolean;
+  settings?: Partial<TariffSettings>;
+  destinationProximityMeters?: number;
+}): DestinationProximityAlertResult {
+  const {
+    ride,
+    driverLocation,
+    gpsAccuracyMeters,
+    gpsSource,
+    alreadyNotified,
+    settings,
+    destinationProximityMeters = DEFAULT_DESTINATION_PROXIMITY_METERS,
+  } = params;
+
+  const distanceToDestMeters = calculateDirectDistanceMeters(driverLocation, ride.destination);
+  if (ride.status !== 'in_progress' || alreadyNotified) {
+    return { triggerDestinationAlert: false, distanceToDestMeters };
+  }
+
+  const maxAccuracy = settings?.maxGpsAccuracyMeters ?? 100;
+  if (gpsSource !== 'gps' || !isGpsAccuracyAcceptable(gpsAccuracyMeters, maxAccuracy)) {
+    return { triggerDestinationAlert: false, distanceToDestMeters };
+  }
+
+  return {
+    triggerDestinationAlert: distanceToDestMeters <= destinationProximityMeters,
+    distanceToDestMeters,
   };
 }
 

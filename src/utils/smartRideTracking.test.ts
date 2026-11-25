@@ -7,6 +7,7 @@ import {
   TRACKING_ARCHITECTURE_DECISION,
   computeTrackingConsumptionReport,
   evaluateAutomatedRideLifecycle,
+  evaluateDestinationProximityAlert,
   evaluateLocationSampleGate,
   formatLastGpsUpdateBR,
   formatPassengerTrackingStatusMessage,
@@ -72,6 +73,24 @@ test('5.12.1 selectAdaptiveTrackingIntervalMs adapts interval by distance, phase
   assert.equal(selectAdaptiveTrackingIntervalMs({ status: 'completed' }).intervalMs, null);
   assert.equal(selectAdaptiveTrackingIntervalMs({ status: 'cancelled' }).intervalMs, null);
   assert.equal(selectAdaptiveTrackingIntervalMs({ status: 'expired' }).intervalMs, null);
+
+  // Long trip (>= 15 km) switches to 50s highway eco mode while far from destination
+  const highwayEco = selectAdaptiveTrackingIntervalMs({
+    status: 'in_progress',
+    rideDistanceKm: 185,
+    distanceToTargetMeters: 45_000,
+  });
+  assert.equal(highwayEco.tier, 'highway_eco');
+  assert.equal(highwayEco.intervalMs, 50_000);
+
+  // Near destination (<= 1.5 km) on long trip reactivates 10s frequent updates
+  const nearDest = selectAdaptiveTrackingIntervalMs({
+    status: 'in_progress',
+    rideDistanceKm: 185,
+    distanceToTargetMeters: 1200,
+  });
+  assert.equal(nearDest.tier, 'near_destination');
+  assert.equal(nearDest.intervalMs, 10_000);
 });
 
 test('5.12.2 evaluateLocationSampleGate filters stationary and micro-displacement GPS readings', () => {
@@ -502,4 +521,38 @@ test('5.12.12 computeTrackingConsumptionReport aggregates per-ride telemetry acc
   assert.equal(report.estimatedTotalWrites, 22 + (12 + 2 + 1)); // 37
   assert.equal(report.estimatedTotalReads, 20 + (12 + 2)); // 34
   assert.ok((report.estimatedCostPer1kRidesUsd ?? 0) > 0);
+});
+
+test('evaluateDestinationProximityAlert fires once within 1.5km when GPS is valid in_progress', () => {
+  const slzDest = { address: 'Terminal, São Luís - MA', lat: -2.5307, lng: -44.3068 };
+
+  // Far from destination (> 1.5 km) -> false
+  const far = evaluateDestinationProximityAlert({
+    ride: { id: 'r1', status: 'in_progress', destination: slzDest },
+    driverLocation: { lat: -2.58, lng: -44.3068 },
+    gpsAccuracyMeters: 15,
+    gpsSource: 'gps',
+    alreadyNotified: false,
+  });
+  assert.equal(far.triggerDestinationAlert, false);
+
+  // Within ~1.1 km -> true
+  const near = evaluateDestinationProximityAlert({
+    ride: { id: 'r1', status: 'in_progress', destination: slzDest },
+    driverLocation: { lat: -2.5405, lng: -44.3068 },
+    gpsAccuracyMeters: 15,
+    gpsSource: 'gps',
+    alreadyNotified: false,
+  });
+  assert.equal(near.triggerDestinationAlert, true);
+
+  // Already notified -> false (idempotent)
+  const repeat = evaluateDestinationProximityAlert({
+    ride: { id: 'r1', status: 'in_progress', destination: slzDest },
+    driverLocation: { lat: -2.5405, lng: -44.3068 },
+    gpsAccuracyMeters: 15,
+    gpsSource: 'gps',
+    alreadyNotified: true,
+  });
+  assert.equal(repeat.triggerDestinationAlert, false);
 });

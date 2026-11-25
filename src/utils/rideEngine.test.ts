@@ -15,6 +15,7 @@ import {
   getNextDriverStatus,
   buildGoogleMapsDirectionsUrl,
   buildWazeNavigationUrl,
+  resolveDriverNavigationTarget,
   isValidBrazilianPlate,
   isValidPhoneBR,
   isActiveRideStatus,
@@ -104,8 +105,45 @@ test('external navigation URLs build valid Google Maps and Waze links', () => {
   );
   assert.ok(gmaps.startsWith('https://www.google.com/maps/dir/?api=1&origin=-22.7212,-47.6561'));
 
+  const gmapsWithWaypoint = buildGoogleMapsDirectionsUrl(
+    { lat: -22.7212, lng: -47.6561 },
+    { lat: -22.7031, lng: -47.6498 },
+    { lat: -22.715, lng: -47.652 }
+  );
+  assert.ok(gmapsWithWaypoint.includes('&waypoints=-22.715,-47.652'));
+
   const waze = buildWazeNavigationUrl({ lat: -22.7031, lng: -47.6498 });
   assert.equal(waze, 'https://waze.com/ul?ll=-22.7031,-47.6498&navigate=yes');
+});
+
+test('resolveDriverNavigationTarget points first to customer pickup then to destination', () => {
+  const origin = { address: 'Rua do Sol, 10, Pirapemas - MA', lat: -3.7267, lng: -44.2225 };
+  const destination = { address: 'Cantanhede - MA', lat: -3.6336, lng: -44.3769 };
+  const driverPos = { lat: -3.7295, lng: -44.2192 };
+
+  const pickup = resolveDriverNavigationTarget(
+    { status: 'accepted', origin, destination },
+    driverPos,
+    true
+  );
+  assert.equal(pickup.phase, 'pickup_first');
+  assert.equal(pickup.primaryStop.address, origin.address);
+  assert.equal(pickup.secondaryStop?.address, destination.address);
+  assert.ok(pickup.googleMapsUrl.includes(`waypoints=${origin.lat},${origin.lng}`));
+  assert.ok(pickup.googleMapsUrl.includes(`destination=${destination.lat},${destination.lng}`));
+  assert.equal(pickup.wazeUrl, `https://waze.com/ul?ll=${origin.lat},${origin.lng}&navigate=yes`);
+
+  const inTrip = resolveDriverNavigationTarget(
+    { status: 'in_progress', origin, destination },
+    driverPos,
+    false
+  );
+  assert.equal(inTrip.phase, 'destination_second');
+  assert.equal(inTrip.primaryStop.address, destination.address);
+  assert.equal(inTrip.secondaryStop, null);
+  assert.ok(!inTrip.googleMapsUrl.includes('&origin='));
+  assert.ok(!inTrip.googleMapsUrl.includes('&waypoints='));
+  assert.equal(inTrip.wazeUrl, `https://waze.com/ul?ll=${destination.lat},${destination.lng}&navigate=yes`);
 });
 
 test('Brazilian plate and phone validators accept valid formats and reject junk', () => {

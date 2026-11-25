@@ -1,4 +1,8 @@
 import type { GeoPointData } from '../types';
+import {
+  createPersistentCache,
+  simplifyRouteCoordinates,
+} from '../utils/persistentCache';
 import { calculateHaversineKm } from '../utils/rideEngine';
 
 export interface RoadRouteResult {
@@ -21,6 +25,11 @@ interface OsrmApiResponse {
 }
 
 const routeCache = new Map<string, RoadRouteResult>();
+const persistentRouteCache = createPersistentCache<RoadRouteResult>({
+  storageKey: 'piramobi_route_cache_v1',
+  maxEntries: 25,
+  ttlMs: 7 * 24 * 60 * 60 * 1000,
+});
 
 function makeCacheKey(
   origin: Pick<GeoPointData, 'lat' | 'lng'>,
@@ -108,6 +117,12 @@ export async function fetchRoadRoute(
   const cached = routeCache.get(key);
   if (cached) return cached;
 
+  const diskCached = persistentRouteCache.get(key);
+  if (diskCached && diskCached.source === 'road' && Array.isArray(diskCached.coordinates) && diskCached.coordinates.length >= 2) {
+    routeCache.set(key, diskCached);
+    return diskCached;
+  }
+
   const controller = new AbortController();
   const timeoutId = globalThis.setTimeout(() => controller.abort(), 6000);
 
@@ -128,6 +143,10 @@ export async function fetchRoadRoute(
     const parsed = parseOsrmRouteResponse(json);
     if (!parsed) return fallback;
     routeCache.set(key, parsed);
+    persistentRouteCache.set(key, {
+      ...parsed,
+      coordinates: simplifyRouteCoordinates(parsed.coordinates, 320),
+    });
     return parsed;
   } catch {
     return fallback;
@@ -223,6 +242,11 @@ export function formatFullAddressBR(parts: AddressParts): string {
 }
 
 const geocodeCache = new Map<string, GeoPointData | null>();
+const persistentGeocodeCache = createPersistentCache<GeoPointData>({
+  storageKey: 'piramobi_geocode_cache_v1',
+  maxEntries: 40,
+  ttlMs: 14 * 24 * 60 * 60 * 1000,
+});
 
 /**
  * Free OpenStreetMap Nominatim geocoding scoped to Maranhão, Brazil (no paid API key).
@@ -237,6 +261,12 @@ export async function geocodeMaranhaoAddress(
 
   const key = normalizeSearchText(trimmed);
   if (geocodeCache.has(key)) return geocodeCache.get(key) ?? null;
+
+  const diskHit = persistentGeocodeCache.get(key);
+  if (diskHit && Number.isFinite(diskHit.lat) && Number.isFinite(diskHit.lng)) {
+    geocodeCache.set(key, diskHit);
+    return diskHit;
+  }
 
   const searchQuery = /maranh[aã]o|\bma\b/i.test(trimmed)
     ? `${trimmed}, Brasil`
@@ -271,6 +301,7 @@ export async function geocodeMaranhaoAddress(
       lng,
     };
     geocodeCache.set(key, resolved);
+    persistentGeocodeCache.set(key, resolved);
     return resolved;
   } catch {
     return null;

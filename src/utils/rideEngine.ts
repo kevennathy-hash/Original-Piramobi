@@ -4,7 +4,8 @@ import {
   REGIONAL_INTERCITY_TARIFFS,
   type RegionalIntercityTariff,
 } from '../constants';
-import type { GeoPointData, RideStatus, TariffSettings, VehicleCategory } from '../types';
+import type { GeoPointData, Ride, RideStatus, TariffSettings, VehicleCategory } from '../types';
+import { isPickupApproachPhase, type LatLngPoint } from './mapFraming';
 
 export interface FareRouteContext {
   origin?: Partial<GeoPointData> & Pick<GeoPointData, 'lat' | 'lng'>;
@@ -352,18 +353,68 @@ export function getNextDriverStatus(current: RideStatus): {
 
 /**
  * Builds free external navigation URLs for Google Maps and Waze without any paid APIs.
+ * Supports an optional intermediate waypoint (e.g., 1st stop: customer pickup, 2nd stop: final destination).
  */
 export function buildGoogleMapsDirectionsUrl(
-  origin: Pick<GeoPointData, 'lat' | 'lng'>,
-  destination: Pick<GeoPointData, 'lat' | 'lng'>
+  origin: Pick<GeoPointData, 'lat' | 'lng'> | null | undefined,
+  destination: Pick<GeoPointData, 'lat' | 'lng'>,
+  waypoint?: Pick<GeoPointData, 'lat' | 'lng'> | null
 ): string {
-  return `https://www.google.com/maps/dir/?api=1&origin=${origin.lat},${origin.lng}&destination=${destination.lat},${destination.lng}&travelmode=driving`;
+  const originParam = origin ? `&origin=${origin.lat},${origin.lng}` : '';
+  const waypointParam = waypoint ? `&waypoints=${waypoint.lat},${waypoint.lng}` : '';
+  return `https://www.google.com/maps/dir/?api=1${originParam}&destination=${destination.lat},${destination.lng}${waypointParam}&travelmode=driving`;
 }
 
 export function buildWazeNavigationUrl(
   destination: Pick<GeoPointData, 'lat' | 'lng'>
 ): string {
   return `https://waze.com/ul?ll=${destination.lat},${destination.lng}&navigate=yes`;
+}
+
+export interface DriverNavigationTarget {
+  phase: 'pickup_first' | 'destination_second';
+  phaseLabel: string;
+  stopAddress: string;
+  primaryStop: GeoPointData;
+  secondaryStop: GeoPointData | null;
+  googleMapsUrl: string;
+  wazeUrl: string;
+}
+
+/**
+ * Resolves the driver's ordered navigation stops:
+ * 1st stop = passenger pickup address (origin) until boarding;
+ * 2nd stop = passenger destination once the trip is in_progress.
+ */
+export function resolveDriverNavigationTarget(
+  ride: Pick<Ride, 'status' | 'origin' | 'destination'>,
+  driverPoint?: LatLngPoint | null,
+  gpsActive = false
+): DriverNavigationTarget {
+  const isPickup = isPickupApproachPhase(ride.status);
+  const originArg = gpsActive && driverPoint ? driverPoint : null;
+
+  if (isPickup) {
+    return {
+      phase: 'pickup_first',
+      phaseLabel: '1ª parada · Buscar passageiro',
+      stopAddress: ride.origin.address,
+      primaryStop: ride.origin,
+      secondaryStop: ride.destination,
+      googleMapsUrl: buildGoogleMapsDirectionsUrl(originArg, ride.destination, ride.origin),
+      wazeUrl: buildWazeNavigationUrl(ride.origin),
+    };
+  }
+
+  return {
+    phase: 'destination_second',
+    phaseLabel: '2ª parada · Destino do passageiro',
+    stopAddress: ride.destination.address,
+    primaryStop: ride.destination,
+    secondaryStop: null,
+    googleMapsUrl: buildGoogleMapsDirectionsUrl(originArg, ride.destination),
+    wazeUrl: buildWazeNavigationUrl(ride.destination),
+  };
 }
 
 /**

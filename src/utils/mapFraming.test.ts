@@ -102,3 +102,41 @@ test('uses street-level maxZoom 17 for local same-city rides inside Pirapemas', 
   assert.equal(localPlan.isLocalCityRoute, true);
   assert.equal(localPlan.maxZoom, 17);
 });
+
+test('prioritizePickupStop always focuses first on customer pickup address before boarding', () => {
+  const withoutDriverGps = computeMapViewportPlan({
+    center: PIRAPEMAS_CENTRO,
+    origin: PIRAPEMAS_BAIRRO,
+    destination: SAO_LUIS,
+    driverLocation: null,
+    rideStatus: 'accepted',
+    focusPreference: 'auto',
+    prioritizePickupStop: true,
+  });
+
+  assert.equal(withoutDriverGps.mode, 'same_city_pickup');
+  assert.equal(withoutDriverGps.action, 'setView');
+  assert.deepEqual(withoutDriverGps.center, [PIRAPEMAS_BAIRRO.lat, PIRAPEMAS_BAIRRO.lng]);
+
+  const localWithDriverGps = computeMapViewportPlan({
+    center: PIRAPEMAS_CENTRO,
+    origin: PIRAPEMAS_CENTRO,
+    destination: PIRAPEMAS_BAIRRO,
+    driverLocation: PIRAPEMAS_RODOVIARIA,
+    rideStatus: 'accepted',
+    focusPreference: 'auto',
+    prioritizePickupStop: true,
+  });
+
+  assert.equal(localWithDriverGps.mode, 'same_city_pickup');
+  assert.equal(localWithDriverGps.action, 'fitBounds');
+  assert.equal(localWithDriverGps.canToggleCityZoom, true);
+  assert.equal(
+    localWithDriverGps.boundsPoints?.some(
+      ([lat, lng]) =>
+        Math.abs(lat - PIRAPEMAS_BAIRRO.lat) < 0.0001 &&
+        Math.abs(lng - PIRAPEMAS_BAIRRO.lng) < 0.0001
+    ),
+    false
+  );
+});

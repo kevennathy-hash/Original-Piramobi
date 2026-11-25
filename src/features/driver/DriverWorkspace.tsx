@@ -13,6 +13,8 @@ import {
   KeyRound,
   LogOut,
   MapPin,
+  Maximize2,
+  Minimize2,
   Navigation,
   Power,
   Radar,
@@ -21,6 +23,7 @@ import {
   User,
   Volume2,
   VolumeX,
+  WifiOff,
   XCircle,
 } from 'lucide-react';
 import { DriverFinancePanel } from '../../components/DriverFinancePanel';
@@ -59,14 +62,12 @@ import type {
   Vehicle,
   VehicleCategory,
 } from '../../types';
-import { isPickupApproachPhase, isWithinSameCity } from '../../utils/mapFraming';
+import { isPickupApproachPhase } from '../../utils/mapFraming';
 import {
   formatRemainingHistoryTtlBR,
   formatRemainingNotificationTtlBR,
 } from '../../utils/rideHistoryRetention';
 import {
-  buildGoogleMapsDirectionsUrl,
-  buildWazeNavigationUrl,
   doesRideMatchDriverVehicle,
   formatBRL,
   formatDateTimeBR,
@@ -74,6 +75,7 @@ import {
   isValidBrazilianPlate,
   isValidPixKey,
   normalizePlate,
+  resolveDriverNavigationTarget,
   sanitizePixKey,
 } from '../../utils/rideEngine';
 import {
@@ -86,6 +88,7 @@ import { calculateDirectDistanceMeters } from '../../utils/rideTracking';
 import {
   DEFAULT_ARRIVAL_CONSECUTIVE_READINGS,
   evaluateAutomatedRideLifecycle,
+  evaluateDestinationProximityAlert,
   evaluateLocationSampleGate,
   selectAdaptiveTrackingIntervalMs,
 } from '../../utils/smartRideTracking';
@@ -147,6 +150,7 @@ interface DriverWorkspaceProps {
     nextStatus?: 'driver_en_route' | 'driver_arriving' | 'driver_nearby' | 'driver_arrived';
     triggerProximityPush: boolean;
     triggerArrivalPush: boolean;
+    triggerDestinationProximityPush?: boolean;
     distanceToPickupMeters?: number;
     distanceToDestMeters?: number;
     etaMinutes?: number | null;
@@ -269,6 +273,7 @@ export function DriverWorkspace({
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [busyRideId, setBusyRideId] = useState<string | null>(null);
   const [switchingVehicle, setSwitchingVehicle] = useState(false);
+  const [fullScreenNavOpen, setFullScreenNavOpen] = useState(false);
 
   const activeRide = useMemo(
     () => driverRides.find((r) => isActiveRideStatus(r.status)) || null,
@@ -318,11 +323,27 @@ export function DriverWorkspace({
   const [editPixKey, setEditPixKey] = useState(driver.pixKey || '');
   const [profileSavedMsg, setProfileSavedMsg] = useState<string | null>(null);
 
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+
+  useEffect(() => {
+    const handleOnline = () => setIsOnline(true);
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
+
   const trackingTelemetryRef = useRef<{
     rideId: string;
     lastSentSample: { lat: number; lng: number; timestampMs: number } | null;
     proximitySent: boolean;
     arrivalSent: boolean;
+    destinationProximitySent: boolean;
     lastStatus?: RideStatus;
     consecutiveArrivalReadings: number;
     updatesCount: number;
@@ -337,11 +358,13 @@ export function DriverWorkspace({
     skippedCount: number;
     consecutiveArrivalReadings: number;
     intervalLabel: string;
+    tier: string;
   }>({
     updatesCount: 0,
     skippedCount: 0,
     consecutiveArrivalReadings: 0,
     intervalLabel: 'Rastreamento em espera',
+    tier: 'off',
   });
 
   useEffect(() => {
@@ -387,34 +410,33 @@ export function DriverWorkspace({
   }, [driver.online, activeRide?.id, geo.lat, geo.lng, geo.source]);
 
   const driverPoint = useMemo(() => ({ lat: geo.lat, lng: geo.lng }), [geo.lat, geo.lng]);
-  const shouldFetchDriverApproach = Boolean(
-    activeRide &&
-      isPickupApproachPhase(activeRide.status) &&
-      isWithinSameCity(driverPoint, activeRide.origin)
-  );
+  const driverGpsActive = geo.source === 'gps';
+  const isPickupStop = Boolean(activeRide && isPickupApproachPhase(activeRide.status));
+
+  const shouldFetchDriverApproach = Boolean(activeRide && isPickupStop && driverGpsActive);
   const {
     route: driverApproachRoute,
     etaAvailable: driverApproachEtaAvailable,
     fetchedAtMs: driverApproachEtaFetchedAtMs,
+    usingOfflineSavedRoute: usingOfflineApproachRoute,
   } = useRoadRoute(
     shouldFetchDriverApproach ? driverPoint : null,
     shouldFetchDriverApproach ? activeRide?.origin : null,
-    { throttleMovingOrigin: true }
+    { throttleMovingOrigin: true, rideId: activeRide?.id, stopPhase: 'pickup' }
   );
 
   const shouldFetchInProgressRoute = Boolean(
-    activeRide &&
-      activeRide.status === 'in_progress' &&
-      isWithinSameCity(driverPoint, activeRide.destination)
+    activeRide && activeRide.status === 'in_progress' && driverGpsActive
   );
   const {
     route: driverInProgressRoute,
     etaAvailable: driverInProgressEtaAvailable,
     fetchedAtMs: driverInProgressEtaFetchedAtMs,
+    usingOfflineSavedRoute: usingOfflineInProgressRoute,
   } = useRoadRoute(
     shouldFetchInProgressRoute ? driverPoint : null,
     shouldFetchInProgressRoute ? activeRide?.destination : null,
-    { throttleMovingOrigin: true }
+    { throttleMovingOrigin: true, rideId: activeRide?.id, stopPhase: 'destination' }
   );
 
   // Adaptive GPS tracking + gatekeeper + automated 6-step lifecycle for active tracked rides
@@ -440,6 +462,7 @@ export function DriverWorkspace({
             lastSentSample: null,
             proximitySent: Boolean(activeRide.proximityNotifiedAt),
             arrivalSent: Boolean(activeRide.arrivedNotifiedAt),
+            destinationProximitySent: false,
             lastStatus: activeRide.status,
             consecutiveArrivalReadings: liveTracking?.consecutiveArrivalReadings ?? 0,
             updatesCount: liveTracking?.updatesCount ?? activeRide.trackingMetrics?.updatesCount ?? 0,
@@ -470,7 +493,6 @@ export function DriverWorkspace({
       activeRide.destination
     );
 
-    const isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
     const networkEffectiveType =
       typeof navigator !== 'undefined'
         ? (navigator as Navigator & { connection?: { effectiveType?: string } }).connection
@@ -480,17 +502,19 @@ export function DriverWorkspace({
     const intervalDecision = selectAdaptiveTrackingIntervalMs({
       status: activeRide.status,
       distanceToTargetMeters,
+      rideDistanceKm: activeRide.distanceKm,
       settings,
       isOnline,
       networkEffectiveType,
     });
 
-    if (geo.source !== 'gps') {
+    if (geo.source !== 'gps' || !isOnline) {
       setTelemetrySnapshot({
         updatesCount: prevState.updatesCount,
         skippedCount: prevState.skippedStaticCount + prevState.skippedLowAccuracyCount,
         consecutiveArrivalReadings: prevState.consecutiveArrivalReadings,
         intervalLabel: intervalDecision.label,
+        tier: intervalDecision.tier,
       });
       return;
     }
@@ -512,6 +536,18 @@ export function DriverWorkspace({
           distanceToPickupMeters,
         };
 
+    const destAlertEval =
+      activeRide.status === 'in_progress'
+        ? evaluateDestinationProximityAlert({
+            ride: activeRide,
+            driverLocation: { lat: geo.lat, lng: geo.lng },
+            gpsAccuracyMeters: geo.accuracy,
+            gpsSource: geo.source,
+            alreadyNotified: prevState.destinationProximitySent,
+            settings,
+          })
+        : { triggerDestinationAlert: false, distanceToDestMeters };
+
     const nextTransition =
       lifecycle.nextStatus && lifecycle.nextStatus !== prevState.lastStatus
         ? (lifecycle.nextStatus as
@@ -522,8 +558,13 @@ export function DriverWorkspace({
         : undefined;
     const triggerProximityPush = lifecycle.triggerNearbyPush && !prevState.proximitySent;
     const triggerArrivalPush = lifecycle.triggerArrivedPush && !prevState.arrivalSent;
+    const triggerDestinationProximityPush =
+      destAlertEval.triggerDestinationAlert && !prevState.destinationProximitySent;
     const forceMilestoneTransition = Boolean(
-      nextTransition || triggerProximityPush || triggerArrivalPush
+      nextTransition ||
+        triggerProximityPush ||
+        triggerArrivalPush ||
+        triggerDestinationProximityPush
     );
 
     const sampleTimestampMs = geo.timestampMs || Date.now();
@@ -556,6 +597,7 @@ export function DriverWorkspace({
         skippedCount: prevState.skippedStaticCount + prevState.skippedLowAccuracyCount,
         consecutiveArrivalReadings: prevState.consecutiveArrivalReadings,
         intervalLabel: intervalDecision.label,
+        tier: intervalDecision.tier,
       });
       return;
     }
@@ -573,6 +615,7 @@ export function DriverWorkspace({
     prevState.consecutiveArrivalReadings = lifecycle.nextConsecutiveArrivalReadings;
     if (triggerProximityPush) prevState.proximitySent = true;
     if (triggerArrivalPush) prevState.arrivalSent = true;
+    if (triggerDestinationProximityPush) prevState.destinationProximitySent = true;
     if (nextTransition) prevState.lastStatus = nextTransition;
 
     setTelemetrySnapshot({
@@ -580,6 +623,7 @@ export function DriverWorkspace({
       skippedCount: prevState.skippedStaticCount + prevState.skippedLowAccuracyCount,
       consecutiveArrivalReadings: prevState.consecutiveArrivalReadings,
       intervalLabel: intervalDecision.label,
+      tier: intervalDecision.tier,
     });
 
     const routeState =
@@ -613,6 +657,7 @@ export function DriverWorkspace({
       nextStatus: nextTransition,
       triggerProximityPush,
       triggerArrivalPush,
+      triggerDestinationProximityPush,
       distanceToPickupMeters,
       distanceToDestMeters,
       etaMinutes: routeState.etaAvailable ? routeState.route?.durationMinutes ?? null : null,
@@ -657,6 +702,7 @@ export function DriverWorkspace({
     driverInProgressRoute,
     driverInProgressEtaAvailable,
     driverInProgressEtaFetchedAtMs,
+    isOnline,
     onSyncApproachTracking,
   ]);
 
@@ -700,9 +746,10 @@ export function DriverWorkspace({
   }, [alertLoopSignature]);
 
   const displayedRide = activeRide || eligibleOpenRides[0] || null;
-  const { route: driverRoadRoute } = useRoadRoute(
+  const { route: driverRoadRoute, usingOfflineSavedRoute: usingOfflineDisplayRoute } = useRoadRoute(
     displayedRide?.origin || null,
-    displayedRide?.destination || null
+    displayedRide?.destination || null,
+    { rideId: displayedRide?.id, stopPhase: 'destination' }
   );
 
   const completedRides = useMemo(
@@ -735,6 +782,23 @@ export function DriverWorkspace({
   );
 
   const gpsNotice = useMemo(() => getMedianBackgroundGpsStatusNotice(), []);
+
+  const navTarget = useMemo(
+    () =>
+      activeRide
+        ? resolveDriverNavigationTarget(activeRide, driverPoint, driverGpsActive)
+        : null,
+    [activeRide, driverPoint, driverGpsActive]
+  );
+
+  const activeMapRouteCoordinates =
+    activeRide?.status === 'in_progress'
+      ? driverInProgressRoute?.coordinates || driverRoadRoute?.coordinates || null
+      : driverRoadRoute?.coordinates || null;
+  const activeMapRouteSource =
+    activeRide?.status === 'in_progress'
+      ? driverInProgressRoute?.source || driverRoadRoute?.source || 'estimate'
+      : driverRoadRoute?.source || 'estimate';
 
   const liveDistanceToPickupMeters = useMemo(() => {
     if (!activeRide || !isPickupApproachPhase(activeRide.status) || geo.source !== 'gps') {
@@ -1015,15 +1079,21 @@ export function DriverWorkspace({
               center={{ lat: geo.lat, lng: geo.lng }}
               origin={activeRide?.origin || eligibleOpenRides[0]?.origin || null}
               destination={activeRide?.destination || eligibleOpenRides[0]?.destination || null}
-              driverLocation={driver.online || Boolean(activeRide) ? driverPoint : null}
+              driverLocation={
+                driverGpsActive && (driver.online || Boolean(activeRide))
+                  ? driverPoint
+                  : null
+              }
               assignedDriverId={user.uid}
               assignedVehicleType={driverVehicleType}
               onlineDrivers={onlineDrivers}
               rideStatus={activeRide?.status || null}
-              routeGeometry={driverRoadRoute?.coordinates || null}
+              routeGeometry={activeMapRouteCoordinates}
               approachRouteGeometry={driverApproachRoute?.coordinates || null}
-              routeSource={driverRoadRoute?.source || 'estimate'}
+              routeSource={activeMapRouteSource}
+              prioritizePickupStop={isPickupStop}
               onRequestGps={geo.requestLocation}
+              onToggleFullScreen={() => setFullScreenNavOpen(true)}
               gpsSource={geo.source}
             />
 
@@ -1202,25 +1272,49 @@ export function DriverWorkspace({
                   activeRide.status === 'in_progress') && (
                   <div
                     data-testid="driver-auto-approach-info"
-                    className="p-3.5 rounded-xl bg-[#2563EB]/10 border border-[#2563EB]/30 text-xs space-y-1.5"
+                    className={`p-3.5 rounded-xl border text-xs space-y-1.5 ${
+                      !isOnline
+                        ? 'bg-amber-500/12 border-amber-500/35'
+                        : 'bg-[#2563EB]/10 border-[#2563EB]/30'
+                    }`}
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <p className="font-bold text-[#2563EB] dark:text-blue-300 flex items-center gap-1.5">
-                        <Radar className="w-4 h-4 shrink-0" />
-                        {activeRide.status === 'in_progress'
-                          ? 'Rastreamento adaptativo em corrida'
-                          : 'Aproximação e chegada automáticas por GPS'}
+                      <p
+                        className={`font-bold flex items-center gap-1.5 ${
+                          !isOnline
+                            ? 'text-amber-600 dark:text-amber-300'
+                            : 'text-[#2563EB] dark:text-blue-300'
+                        }`}
+                      >
+                        {!isOnline ? (
+                          <WifiOff className="w-4 h-4 shrink-0" />
+                        ) : (
+                          <Radar className="w-4 h-4 shrink-0" />
+                        )}
+                        {!isOnline
+                          ? 'Sem internet · Modo offline de rota ativo'
+                          : activeRide.status === 'in_progress'
+                            ? telemetrySnapshot.tier === 'highway_eco'
+                              ? 'Viagem longa em modo econômico'
+                              : telemetrySnapshot.tier === 'near_destination'
+                                ? 'Chegando ao destino · alertas reativados'
+                                : 'Rastreamento adaptativo em corrida'
+                            : 'Aproximação e chegada automáticas por GPS'}
                       </p>
                       <span className="text-[11px] font-mono px-2 py-0.5 rounded-md pm-card border">
                         {telemetrySnapshot.intervalLabel}
                       </span>
                     </div>
                     <p className="pm-text-muted">
-                      {activeRide.status === 'in_progress'
-                        ? `Economia ativa: ${telemetrySnapshot.updatesCount} envio(s) reais · ${telemetrySnapshot.skippedCount} leitura(s) redundante(s) filtrada(s).`
-                        : liveDistanceToPickupMeters !== null
-                          ? `Distância atual até o embarque: ~${liveDistanceToPickupMeters} m (precisão ${geo.accuracy ?? 0} m · leituras na chegada: ${telemetrySnapshot.consecutiveArrivalReadings}/${settings.arrivalConsecutiveReadings ?? DEFAULT_ARRIVAL_CONSECUTIVE_READINGS}). Filtradas: ${telemetrySnapshot.skippedCount}.`
-                          : 'Ative o GPS de alta precisão para atualizar automaticamente a aproximação e a chegada ao passageiro.'}
+                      {!isOnline
+                        ? 'Sua rota já está salva no aparelho e o GPS local continua funcionando na tela até o sinal voltar.'
+                        : activeRide.status === 'in_progress'
+                          ? telemetrySnapshot.tier === 'highway_eco'
+                            ? `Banco atualizado a cada 50s na estrada (${telemetrySnapshot.updatesCount} envio(s)). Ao chegar a 1,5 km do destino, o app reativa os alertas.`
+                            : `Economia ativa: ${telemetrySnapshot.updatesCount} envio(s) reais · ${telemetrySnapshot.skippedCount} leitura(s) redundante(s) filtrada(s).`
+                          : liveDistanceToPickupMeters !== null
+                            ? `Distância atual até o embarque: ~${liveDistanceToPickupMeters} m (precisão ${geo.accuracy ?? 0} m · leituras na chegada: ${telemetrySnapshot.consecutiveArrivalReadings}/${settings.arrivalConsecutiveReadings ?? DEFAULT_ARRIVAL_CONSECUTIVE_READINGS}). Filtradas: ${telemetrySnapshot.skippedCount}.`
+                            : 'Ative o GPS de alta precisão para atualizar automaticamente a aproximação e a chegada ao passageiro.'}
                     </p>
                   </div>
                 )}
@@ -1265,36 +1359,60 @@ export function DriverWorkspace({
                   />
                 )}
 
-                {/* External Navigation Links */}
-                <div className="grid grid-cols-2 gap-2.5">
-                  <a
-                    href={buildGoogleMapsDirectionsUrl(
-                      { lat: geo.lat, lng: geo.lng },
-                      activeRide.status === 'in_progress'
-                        ? activeRide.destination
-                        : activeRide.origin
-                    )}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="min-h-[44px] px-3 rounded-xl border pm-subcard text-xs font-semibold flex items-center justify-center gap-1.5 hover:opacity-90"
-                  >
-                    <ExternalLink className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400" />
-                    Google Maps
-                  </a>
-                  <a
-                    href={buildWazeNavigationUrl(
-                      activeRide.status === 'in_progress'
-                        ? activeRide.destination
-                        : activeRide.origin
-                    )}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="min-h-[44px] px-3 rounded-xl border pm-subcard text-xs font-semibold flex items-center justify-center gap-1.5 hover:opacity-90"
-                  >
-                    <ExternalLink className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400" />
-                    Waze
-                  </a>
-                </div>
+                {/* 3 Navigation Choices: In-App Full-Screen Map, Google Maps, Waze */}
+                {navTarget && (
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span
+                        data-testid="driver-nav-phase-label"
+                        className="font-bold text-emerald-600 dark:text-emerald-400"
+                      >
+                        {navTarget.phaseLabel}
+                      </span>
+                      <span className="pm-text-muted truncate max-w-[260px]">
+                        {navTarget.stopAddress}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <button
+                        type="button"
+                        data-testid="driver-nav-in-app-btn"
+                        onClick={() => setFullScreenNavOpen(true)}
+                        className="min-h-[44px] px-3 rounded-xl border border-[#2563EB]/45 bg-[#2563EB]/12 text-[#2563EB] dark:text-blue-300 text-xs font-bold flex items-center justify-center gap-1.5 hover:bg-[#2563EB]/18 transition-colors whitespace-nowrap"
+                      >
+                        <Maximize2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>Mapa do app</span>
+                      </button>
+
+                      <a
+                        href={navTarget.googleMapsUrl}
+                        data-testid="driver-nav-gmaps-link"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="min-h-[44px] px-3 rounded-xl border pm-subcard text-xs font-semibold flex items-center justify-center gap-1.5 hover:opacity-90 whitespace-nowrap"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400 shrink-0" />
+                        <span>Google Maps</span>
+                      </a>
+
+                      <a
+                        href={navTarget.wazeUrl}
+                        data-testid="driver-nav-waze-link"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="min-h-[44px] px-3 rounded-xl border pm-subcard text-xs font-semibold flex items-center justify-center gap-1.5 hover:opacity-90 whitespace-nowrap"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400 shrink-0" />
+                        <span>Waze</span>
+                      </a>
+                    </div>
+
+                    <p className="text-[11px] pm-text-muted">
+                      Mapa do app em tela cheia usa apenas o GPS local e mapa em cache, sem consumo extra do banco de dados.
+                    </p>
+                  </div>
+                )}
 
                 {/* Primary Start / Complete Trip Button */}
                 <button
@@ -2352,6 +2470,136 @@ export function DriverWorkspace({
           onClose={() => setOpenLegalDoc(null)}
           onSwitchType={setOpenLegalDoc}
         />
+      )}
+
+      {fullScreenNavOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Mapa do app em tela cheia"
+          data-testid="driver-fullscreen-nav"
+          className="fixed inset-0 z-50 bg-[var(--pm-bg)] flex flex-col"
+        >
+          {/* Compact Top Navigation Header */}
+          <div className="flex-none px-3 sm:px-5 py-2.5 border-b pm-divider pm-card flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <p className="text-xs font-bold text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5">
+                <Navigation className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">
+                  {navTarget
+                    ? navTarget.phaseLabel
+                    : driver.online
+                      ? 'Online · Aguardando corrida'
+                      : 'Mapa de navegação'}
+                </span>
+                {isPickupStop && liveDistanceToPickupMeters !== null && (
+                  <span className="font-mono tabular-nums text-[var(--pm-text)]">
+                    · ~{liveDistanceToPickupMeters} m
+                  </span>
+                )}
+              </p>
+              <p className="text-xs sm:text-sm font-semibold text-[var(--pm-text)] truncate mt-0.5">
+                {navTarget
+                  ? navTarget.stopAddress
+                  : 'Pirapemas - MA · GPS local ativo sem gasto extra de banco'}
+              </p>
+              {navTarget?.secondaryStop && (
+                <p className="text-[11px] pm-text-muted truncate">
+                  2ª parada: {navTarget.secondaryStop.address}
+                </p>
+              )}
+              {(!isOnline ||
+                usingOfflineApproachRoute ||
+                usingOfflineInProgressRoute ||
+                usingOfflineDisplayRoute) && (
+                <p
+                  data-testid="driver-fullscreen-offline-badge"
+                  className="text-[11px] font-semibold text-amber-600 dark:text-amber-300 flex items-center gap-1 mt-0.5"
+                >
+                  <WifiOff className="w-3 h-3 shrink-0" />
+                  <span>Modo offline · rota salva e GPS local ativos</span>
+                </p>
+              )}
+            </div>
+
+            <button
+              type="button"
+              data-testid="driver-exit-fullscreen-btn"
+              onClick={() => setFullScreenNavOpen(false)}
+              className="min-h-[44px] px-3.5 rounded-xl border pm-subcard text-xs font-bold flex items-center gap-1.5 hover:opacity-90 whitespace-nowrap shrink-0"
+            >
+              <Minimize2 className="w-4 h-4 text-[#2563EB] dark:text-blue-400" />
+              <span>Fechar</span>
+            </button>
+          </div>
+
+          {/* Full-Screen Vector Map Canvas */}
+          <div className="flex-1 min-h-0 relative">
+            <OpenStreetMapView
+              center={{ lat: geo.lat, lng: geo.lng }}
+              origin={activeRide?.origin || eligibleOpenRides[0]?.origin || null}
+              destination={activeRide?.destination || eligibleOpenRides[0]?.destination || null}
+              driverLocation={
+                driverGpsActive && (driver.online || Boolean(activeRide))
+                  ? driverPoint
+                  : null
+              }
+              assignedDriverId={user.uid}
+              assignedVehicleType={driverVehicleType}
+              onlineDrivers={onlineDrivers}
+              rideStatus={activeRide?.status || null}
+              routeGeometry={activeMapRouteCoordinates}
+              approachRouteGeometry={driverApproachRoute?.coordinates || null}
+              routeSource={activeMapRouteSource}
+              prioritizePickupStop={isPickupStop}
+              isFullScreen
+              heightClass="h-full"
+              onRequestGps={geo.requestLocation}
+              gpsSource={geo.source}
+            />
+          </div>
+
+          {/* Thumb-Zone Bottom Control Bar (Active Ride) */}
+          {activeRide && navTarget && (
+            <div className="flex-none px-3 sm:px-5 py-3 border-t pm-divider pm-card safe-pb flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+              <button
+                type="button"
+                disabled={busyRideId === activeRide.id}
+                onClick={handleStartOrFinishRide}
+                className="flex-1 min-h-[48px] px-4 rounded-xl bg-[#2563EB] text-white text-sm font-bold hover:bg-[#1D4ED8] disabled:opacity-60 transition-colors whitespace-nowrap"
+              >
+                {busyRideId === activeRide.id
+                  ? 'Atualizando...'
+                  : activeRide.status === 'in_progress'
+                    ? 'Finalizar corrida'
+                    : activeRide.status === 'driver_arrived'
+                      ? 'Iniciar corrida'
+                      : 'Confirmar embarque e iniciar corrida'}
+              </button>
+
+              <div className="grid grid-cols-2 gap-2 sm:w-auto">
+                <a
+                  href={navTarget.googleMapsUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="min-h-[44px] px-3.5 rounded-xl border pm-subcard text-xs font-semibold flex items-center justify-center gap-1.5 hover:opacity-90 whitespace-nowrap"
+                >
+                  <ExternalLink className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400 shrink-0" />
+                  <span>Google Maps</span>
+                </a>
+                <a
+                  href={navTarget.wazeUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="min-h-[44px] px-3.5 rounded-xl border pm-subcard text-xs font-semibold flex items-center justify-center gap-1.5 hover:opacity-90 whitespace-nowrap"
+                >
+                  <ExternalLink className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400 shrink-0" />
+                  <span>Waze</span>
+                </a>
+              </div>
+            </div>
+          )}
+        </div>
       )}
     </div>
   );

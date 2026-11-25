@@ -1253,6 +1253,7 @@ export default function App() {
     nextStatus?: 'driver_en_route' | 'driver_arriving' | 'driver_nearby' | 'driver_arrived';
     triggerProximityPush: boolean;
     triggerArrivalPush: boolean;
+    triggerDestinationProximityPush?: boolean;
     distanceToPickupMeters?: number;
     distanceToDestMeters?: number;
     etaMinutes?: number | null;
@@ -1277,6 +1278,7 @@ export default function App() {
       nextStatus,
       triggerProximityPush,
       triggerArrivalPush,
+      triggerDestinationProximityPush = false,
       distanceToPickupMeters,
       distanceToDestMeters,
       etaMinutes = null,
@@ -1295,6 +1297,7 @@ export default function App() {
 
     const proxEventKey = `prox_${ride.id}`;
     const arrEventKey = `arr_${ride.id}`;
+    const destProxEventKey = `dest_prox_${ride.id}`;
 
     const shouldNotifyProximity =
       triggerProximityPush &&
@@ -1304,9 +1307,14 @@ export default function App() {
       triggerArrivalPush &&
       !ride.arrivedNotifiedAt &&
       !sentApproachEventsRef.current.has(arrEventKey);
+    const shouldNotifyDestinationProximity =
+      triggerDestinationProximityPush &&
+      ride.status === 'in_progress' &&
+      !sentApproachEventsRef.current.has(destProxEventKey);
 
     if (shouldNotifyProximity) sentApproachEventsRef.current.add(proxEventKey);
     if (shouldNotifyArrived) sentApproachEventsRef.current.add(arrEventKey);
+    if (shouldNotifyDestinationProximity) sentApproachEventsRef.current.add(destProxEventKey);
 
     const effectiveStatus = nextStatus || ride.status;
     const isMilestoneRideWrite = Boolean(
@@ -1319,7 +1327,10 @@ export default function App() {
         const prevLt = prev.liveTrackings[ride.id];
         const prevSentCount = prevLt?.notificationsSentCount ?? (ride.acceptedAt ? 1 : 0);
         const notificationsSentCount =
-          prevSentCount + (shouldNotifyProximity ? 1 : 0) + (shouldNotifyArrived ? 1 : 0);
+          prevSentCount +
+          (shouldNotifyProximity ? 1 : 0) +
+          (shouldNotifyArrived ? 1 : 0) +
+          (shouldNotifyDestinationProximity ? 1 : 0);
 
         const nextLiveTracking: RideLiveTracking = {
           rideId: ride.id,
@@ -1371,6 +1382,19 @@ export default function App() {
             title: ARRIVED_PUSH_TITLE,
             body: ARRIVED_PUSH_BODY,
             type: 'driver_arrived',
+            rideId: ride.id,
+            read: false,
+            createdAt: nowIso,
+            expiresAt: computeNotificationExpiresAtIso(),
+          });
+        }
+        if (shouldNotifyDestinationProximity) {
+          extraNotifs.push({
+            id: generateSafeId('notif'),
+            userId: ride.passengerId,
+            title: 'Chegando ao destino',
+            body: `O motorista está a menos de 1,5 km de ${ride.destination.address}. Acompanhamento reativado.`,
+            type: 'driver_nearby',
             rideId: ride.id,
             read: false,
             createdAt: nowIso,
@@ -1496,6 +1520,26 @@ export default function App() {
         idempotencyKey: `arrived-${ride.id}`,
       }).catch(() => {});
     }
+
+    if (shouldNotifyDestinationProximity) {
+      const destTitle = 'Chegando ao destino';
+      const destBody = `O motorista está a menos de 1,5 km de ${ride.destination.address}. Acompanhamento em alta precisão reativado.`;
+      createNotificationRecord({
+        userId: ride.passengerId,
+        title: destTitle,
+        body: destBody,
+        type: 'driver_nearby',
+        rideId: ride.id,
+      }).catch(() => {});
+      dispatchOneSignalPush({
+        eventType: 'driver_nearby',
+        title: destTitle,
+        body: destBody,
+        externalUserIds: [ride.passengerId],
+        rideId: ride.id,
+        idempotencyKey: `dest-nearby-${ride.id}`,
+      }).catch(() => {});
+    }
   };
 
   const buildFinalTrackingMetrics = (
@@ -1581,12 +1625,25 @@ export default function App() {
             }
           : prev.liveTrackings;
 
+        const startTitle =
+          nextStatus === 'in_progress'
+            ? 'Embarque confirmado · Rumo ao destino'
+            : RIDE_STATUS_LABELS[nextStatus];
+        const startBody =
+          nextStatus === 'in_progress'
+            ? `A rota agora aponta para ${ride.destination.address}.${
+                (ride.distanceKm ?? 0) >= 15
+                  ? ' Modo econômico de viagem longa ativado até 1,5 km do destino.'
+                  : ''
+              }`
+            : `Atualização da corrida #${ride.id.slice(-6)}: ${RIDE_STATUS_LABELS[nextStatus]}.`;
+
         const notif: AppNotification | null = milestonePushType
           ? {
               id: generateSafeId('notif'),
               userId: ride.passengerId,
-              title: RIDE_STATUS_LABELS[nextStatus],
-              body: `Atualização da corrida #${ride.id.slice(-6)}: ${RIDE_STATUS_LABELS[nextStatus]}.`,
+              title: startTitle,
+              body: startBody,
               type: milestonePushType,
               rideId: ride.id,
               read: false,
@@ -1695,17 +1752,30 @@ export default function App() {
       }
     }
     if (milestonePushType) {
+      const fbTitle =
+        nextStatus === 'in_progress'
+          ? 'Embarque confirmado · Rumo ao destino'
+          : RIDE_STATUS_LABELS[nextStatus];
+      const fbBody =
+        nextStatus === 'in_progress'
+          ? `A rota agora aponta para ${ride.destination.address}.${
+              (ride.distanceKm ?? 0) >= 15
+                ? ' Modo econômico de viagem longa ativado até 1,5 km do destino.'
+                : ''
+            }`
+          : `Sua corrida foi atualizada para: ${RIDE_STATUS_LABELS[nextStatus]}.`;
+
       await createNotificationRecord({
         userId: ride.passengerId,
-        title: RIDE_STATUS_LABELS[nextStatus],
-        body: `Sua corrida foi atualizada para: ${RIDE_STATUS_LABELS[nextStatus]}.`,
+        title: fbTitle,
+        body: fbBody,
         type: milestonePushType,
         rideId: ride.id,
       });
       dispatchOneSignalPush({
         eventType: milestonePushType,
-        title: RIDE_STATUS_LABELS[nextStatus],
-        body: `Sua corrida foi atualizada para: ${RIDE_STATUS_LABELS[nextStatus]}.`,
+        title: fbTitle,
+        body: fbBody,
         externalUserIds: [ride.passengerId],
         rideId: ride.id,
         idempotencyKey: `${milestonePushType}-${ride.id}`,
