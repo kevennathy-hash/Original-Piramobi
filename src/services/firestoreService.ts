@@ -646,26 +646,33 @@ export async function acceptRideAtomic(params: {
         : 5.0;
       const safePhoto = sanitizeSafeImageUrl(params.driverPhotoURL || '');
       const includePixKey = shouldExposeDriverPixKeyOnRide(data.paymentMethod);
+      const cleanPixKey = includePixKey ? sanitizePixKey(params.driverPixKey || '') : '';
+      const rawYear = Number(params.vehicle.year);
+      const safeYear = Number.isFinite(rawYear) && rawYear >= 1995 && rawYear <= 2030
+        ? Math.round(rawYear)
+        : new Date().getFullYear();
       const acceptUpdate: Record<string, unknown> = {
         driverId: params.driverId,
         driverName: (params.driverName || 'Motorista').trim().slice(0, 100) || 'Motorista',
         driverPhone: (params.driverPhone || '').trim().slice(0, 25),
-        driverPhotoURL: safePhoto,
         driverRating: rawRating,
         vehicleInfo: {
           vehicleType,
-          brand: params.vehicle.brand.trim().slice(0, 60),
-          model: params.vehicle.model.trim().slice(0, 60),
-          color: params.vehicle.color.trim().slice(0, 40),
-          plate: params.vehicle.plate.trim().toUpperCase().slice(0, 10),
-          year: Number(params.vehicle.year),
+          brand: (params.vehicle.brand || 'Veículo').trim().slice(0, 60) || 'Veículo',
+          model: (params.vehicle.model || 'Modelo').trim().slice(0, 60) || 'Modelo',
+          color: (params.vehicle.color || 'Padrão').trim().slice(0, 40) || 'Padrão',
+          plate: (params.vehicle.plate || 'SEMPLACA').trim().toUpperCase().slice(0, 10) || 'SEMPLACA',
+          year: safeYear,
         },
         driverLocation: safeDriverLocation || fallbackOriginLocation,
         status: 'accepted',
         acceptedAt: serverTimestamp(),
       };
-      if (includePixKey) {
-        acceptUpdate.driverPixKey = sanitizePixKey(params.driverPixKey || '');
+      if (safePhoto) {
+        acceptUpdate.driverPhotoURL = safePhoto;
+      }
+      if (cleanPixKey) {
+        acceptUpdate.driverPixKey = cleanPixKey;
       }
       tx.update(rideRef, acceptUpdate);
       return { accepted: true };

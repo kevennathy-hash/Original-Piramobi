@@ -438,8 +438,19 @@ export function DriverWorkspace({
   const driverPoint = useMemo(() => ({ lat: geo.lat, lng: geo.lng }), [geo.lat, geo.lng]);
   const driverGpsActive = geo.source === 'gps';
   const isPickupStop = Boolean(activeRide && isPickupApproachPhase(activeRide.status));
+  const approachOriginPoint = useMemo(() => {
+    if (driverGpsActive) return driverPoint;
+    if (
+      activeRide?.driverLocation &&
+      Number.isFinite(activeRide.driverLocation.lat) &&
+      Number.isFinite(activeRide.driverLocation.lng)
+    ) {
+      return activeRide.driverLocation;
+    }
+    return null;
+  }, [driverGpsActive, driverPoint, activeRide?.driverLocation]);
 
-  const shouldFetchDriverApproach = Boolean(activeRide && isPickupStop && driverGpsActive);
+  const shouldFetchDriverApproach = Boolean(activeRide && isPickupStop && approachOriginPoint);
   const {
     route: driverApproachRoute,
     etaAvailable: driverApproachEtaAvailable,
@@ -447,7 +458,7 @@ export function DriverWorkspace({
     usingOfflineSavedRoute: usingOfflineApproachRoute,
     recalculating: approachRecalculating,
   } = useRoadRoute(
-    shouldFetchDriverApproach ? driverPoint : null,
+    shouldFetchDriverApproach ? approachOriginPoint : null,
     shouldFetchDriverApproach ? activeRide?.origin : null,
     {
       throttleMovingOrigin: true,
@@ -859,12 +870,21 @@ export function DriverWorkspace({
 
   const activeMapRouteCoordinates =
     activeRide?.status === 'in_progress'
-      ? driverInProgressRoute?.coordinates || driverRoadRoute?.coordinates || null
-      : driverRoadRoute?.coordinates || null;
+      ? (driverInProgressRoute?.source === 'road' ? driverInProgressRoute.coordinates : null) ||
+        (driverRoadRoute?.source === 'road' ? driverRoadRoute.coordinates : null)
+      : driverRoadRoute?.source === 'road'
+        ? driverRoadRoute.coordinates
+        : null;
+  const activeApproachRouteCoordinates =
+    driverApproachRoute?.source === 'road' && driverApproachRoute.coordinates.length >= 2
+      ? driverApproachRoute.coordinates
+      : null;
   const activeMapRouteSource =
     activeRide?.status === 'in_progress'
       ? driverInProgressRoute?.source || driverRoadRoute?.source || 'estimate'
-      : driverRoadRoute?.source || 'estimate';
+      : isPickupStop && driverApproachRoute?.source === 'road'
+        ? 'road'
+        : driverRoadRoute?.source || 'estimate';
 
   const liveDistanceToPickupMeters = useMemo(() => {
     if (!activeRide || !isPickupApproachPhase(activeRide.status) || geo.source !== 'gps') {
@@ -1180,14 +1200,14 @@ export function DriverWorkspace({
               driverLocation={
                 driverGpsActive && (driver.online || Boolean(activeRide))
                   ? driverPoint
-                  : null
+                  : activeRide?.driverLocation || null
               }
               assignedDriverId={user.uid}
               assignedVehicleType={driverVehicleType}
               onlineDrivers={onlineDrivers}
               rideStatus={activeRide?.status || null}
               routeGeometry={activeMapRouteCoordinates}
-              approachRouteGeometry={driverApproachRoute?.coordinates || null}
+              approachRouteGeometry={activeApproachRouteCoordinates}
               routeSource={activeMapRouteSource}
               prioritizePickupStop={isPickupStop}
               followDriverCenter
@@ -1360,7 +1380,7 @@ export function DriverWorkspace({
                 </div>
               </div>
 
-              {actionMsg && (
+              {actionMsg && activeRide && (
                 <div
                   role="alert"
                   className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-700 dark:text-amber-300"
@@ -2694,14 +2714,14 @@ export function DriverWorkspace({
               driverLocation={
                 driverGpsActive && (driver.online || Boolean(activeRide))
                   ? driverPoint
-                  : null
+                  : activeRide?.driverLocation || null
               }
               assignedDriverId={user.uid}
               assignedVehicleType={driverVehicleType}
               onlineDrivers={onlineDrivers}
               rideStatus={activeRide?.status || null}
               routeGeometry={activeMapRouteCoordinates}
-              approachRouteGeometry={driverApproachRoute?.coordinates || null}
+              approachRouteGeometry={activeApproachRouteCoordinates}
               routeSource={activeMapRouteSource}
               prioritizePickupStop={isPickupStop}
               followDriverCenter

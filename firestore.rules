@@ -689,7 +689,7 @@ service cloud.firestore {
           (!(existing().status in ['completed', 'cancelled', 'expired']) && (
             // Exclusive Driver Acceptance (must be approved & unrestricted)
             (existing().status in ['requested', 'searching_driver'] &&
-              (!('driverId' in existing()) || existing().driverId == '') &&
+              (!('driverId' in existing()) || existing().driverId == '' || existing().driverId == null) &&
               isDriverApproved(request.auth.uid) &&
               !isCallerRestricted() &&
               incoming().driverId == request.auth.uid &&

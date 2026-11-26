@@ -50,9 +50,13 @@ interface OpenStreetMapViewProps {
 
 function isPickupApproachPhaseLabel(
   rideStatus: RideStatus | null | undefined,
-  prioritizePickupStop: boolean
+  prioritizePickupStop: boolean,
+  hasApproachRoadRoute: boolean
 ): string {
   if (isPickupApproachPhase(rideStatus)) {
+    if (!hasApproachRoadRoute) {
+      return 'Centralizado · Traçando vias até o cliente';
+    }
     return prioritizePickupStop
       ? 'Centralizado · 1ª parada cliente'
       : 'Centralizado · Indo ao embarque';
@@ -385,7 +389,8 @@ export function OpenStreetMapView({
     (map: maplibregl.Map) => {
       const isDarkTiles = themeMode === 'dark' && mapStyle === 'uber';
       const routeCasingColor = isDarkTiles ? '#020617' : '#FFFFFF';
-      const isApproachView = viewportPlan.mode === 'same_city_pickup';
+      const isApproachView =
+        isPickupApproachPhase(rideStatus) || viewportPlan.mode === 'same_city_pickup';
 
       if (mapStyle === 'uber') {
         ensure3DBuildingsLayer(map, themeMode);
@@ -394,22 +399,12 @@ export function OpenStreetMapView({
       const tripCoords: [number, number][] =
         Array.isArray(routeGeometry) && routeGeometry.length >= 2
           ? toLngLatCoordinates(routeGeometry)
-          : origin && destination
-            ? [
-                [origin.lng, origin.lat],
-                [destination.lng, destination.lat],
-              ]
-            : [];
+          : [];
 
       const approachCoords: [number, number][] =
         Array.isArray(approachRouteGeometry) && approachRouteGeometry.length >= 2
           ? toLngLatCoordinates(approachRouteGeometry)
-          : isApproachView && driverLocation && origin
-            ? [
-                [driverLocation.lng, driverLocation.lat],
-                [origin.lng, origin.lat],
-              ]
-            : [];
+          : [];
 
       const tripGeoJson: GeoJSON.FeatureCollection = {
         type: 'FeatureCollection',
@@ -548,7 +543,7 @@ export function OpenStreetMapView({
         map.setPaintProperty('piramobi-approach-casing', 'line-color', routeCasingColor);
       }
     },
-    [routeGeometry, approachRouteGeometry, origin, destination, driverLocation, viewportPlan.mode, themeMode, mapStyle]
+    [routeGeometry, approachRouteGeometry, rideStatus, viewportPlan.mode, themeMode, mapStyle]
   );
 
   const syncVectorRoutesRef = useRef(syncVectorRoutesAndMarkers);
@@ -681,7 +676,8 @@ export function OpenStreetMapView({
     maplibreMarkersRef.current.forEach((m) => m.remove());
     maplibreMarkersRef.current = [];
 
-    const isApproachView = viewportPlan.mode === 'same_city_pickup';
+    const isApproachView =
+      isPickupApproachPhase(rideStatus) || viewportPlan.mode === 'same_city_pickup';
     const hasRoadPolyline = Array.isArray(routeGeometry) && routeGeometry.length >= 2;
     const hasApproachPolyline =
       Array.isArray(approachRouteGeometry) && approachRouteGeometry.length >= 2;
@@ -942,7 +938,8 @@ export function OpenStreetMapView({
     group.clearLayers();
     const isDarkTiles = themeMode === 'dark' && mapStyle === 'uber';
     const routeCasingColor = isDarkTiles ? '#020617' : '#FFFFFF';
-    const isApproachView = viewportPlan.mode === 'same_city_pickup';
+    const isApproachView =
+      isPickupApproachPhase(rideStatus) || viewportPlan.mode === 'same_city_pickup';
 
     const hasRoadPolyline = Array.isArray(routeGeometry) && routeGeometry.length >= 2;
     if (hasRoadPolyline) {
@@ -960,19 +957,6 @@ export function OpenStreetMapView({
         lineJoin: 'round',
         lineCap: 'round',
       }).addTo(group);
-    } else if (origin && destination) {
-      L.polyline(
-        [
-          [origin.lat, origin.lng],
-          [destination.lat, destination.lng],
-        ],
-        {
-          color: '#2563EB',
-          weight: 4,
-          opacity: 0.85,
-          dashArray: '8 8',
-        }
-      ).addTo(group);
     }
 
     const hasApproachPolyline =
@@ -1115,12 +1099,17 @@ export function OpenStreetMapView({
     viewportPlan.mode === 'same_city_pickup' ||
     viewportPlan.mode === 'same_city_route';
 
+  const hasApproachRoadPolyline =
+    Array.isArray(approachRouteGeometry) && approachRouteGeometry.length >= 2;
+
   const statusBadgeText =
     viewportPlan.mode === 'driver_street_follow'
-      ? isPickupApproachPhaseLabel(rideStatus, prioritizePickupStop)
+      ? isPickupApproachPhaseLabel(rideStatus, prioritizePickupStop, hasApproachRoadPolyline)
       : viewportPlan.mode === 'same_city_pickup'
         ? prioritizePickupStop
-          ? '1ª parada · Indo até o cliente'
+          ? hasApproachRoadPolyline
+            ? '1ª parada · Indo até o cliente'
+            : 'Traçando vias até o cliente'
           : 'Motorista próximo ao embarque'
         : viewportPlan.mode === 'same_city_route'
           ? routeSource === 'road'

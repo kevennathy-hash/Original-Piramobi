@@ -33,7 +33,8 @@ export function useRoadRoute(
   const throttleMovingOrigin = options?.throttleMovingOrigin ?? false;
   const rideId = options?.rideId;
   const stopPhase = options?.stopPhase;
-  const gpsAccuracyMeters = options?.gpsAccuracyMeters;
+  const gpsAccuracyRef = useRef<number | undefined>(options?.gpsAccuracyMeters);
+  gpsAccuracyRef.current = options?.gpsAccuracyMeters;
 
   const lastFetchedRef = useRef<{
     origin: { lat: number; lng: number } | null;
@@ -42,6 +43,17 @@ export function useRoadRoute(
   }>({ origin: null, destination: null, fetchedAtMs: null });
   const activeRouteCoordsRef = useRef<[number, number][] | null>(null);
   const lastOffRouteRecalcAtRef = useRef<number | null>(null);
+  const inFlightRef = useRef<{
+    targetKey: string;
+    startedAtMs: number;
+    controller: AbortController;
+    urgent: boolean;
+  } | null>(null);
+  const pendingTimerRef = useRef<number | null>(null);
+  const retryTimerRef = useRef<number | null>(null);
+  const retryCountRef = useRef<number>(0);
+
+  const [retryTick, setRetryTick] = useState(0);
 
   const [state, setState] = useState<UseRoadRouteState>(() => ({
     route:
@@ -64,6 +76,34 @@ export function useRoadRoute(
   const oLng = origin?.lng;
   const dLat = destination?.lat;
   const dLng = destination?.lng;
+
+  const targetKey =
+    dLat !== undefined && dLng !== undefined
+      ? `${dLat.toFixed(5)},${dLng.toFixed(5)}|${rideId || ''}|${stopPhase || ''}`
+      : '';
+
+  // Cancel in-flight request only on unmount or when target destination/phase changes
+  useEffect(() => {
+    retryCountRef.current = 0;
+    activeRouteCoordsRef.current = null;
+    lastFetchedRef.current = { origin: null, destination: null, fetchedAtMs: null };
+    lastOffRouteRecalcAtRef.current = null;
+
+    return () => {
+      if (pendingTimerRef.current !== null) {
+        window.clearTimeout(pendingTimerRef.current);
+        pendingTimerRef.current = null;
+      }
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+      if (inFlightRef.current) {
+        inFlightRef.current.controller.abort();
+        inFlightRef.current = null;
+      }
+    };
+  }, [targetKey]);
 
   useEffect(() => {
     if (oLat === undefined || oLng === undefined || dLat === undefined || dLng === undefined) {
@@ -92,7 +132,7 @@ export function useRoadRoute(
             routeCoordinates: activeRouteCoordsRef.current,
             lastRecalcAtMs: lastOffRouteRecalcAtRef.current,
             nowMs,
-            gpsAccuracyMeters,
+            gpsAccuracyMeters: gpsAccuracyRef.current,
           })
         : null;
     const isOffRoute = Boolean(offRouteEval?.offRoute);
@@ -109,6 +149,17 @@ export function useRoadRoute(
         nowMs,
       })
     ) {
+      return;
+    }
+
+    const activeInFlight = inFlightRef.current;
+    if (
+      activeInFlight &&
+      activeInFlight.targetKey === targetKey &&
+      nowMs - activeInFlight.startedAtMs < 12000 &&
+      (!isOffRoute || activeInFlight.urgent)
+    ) {
+      // Do not cancel an active OSRM lookup just because watchPosition emitted a small GPS tick
       return;
     }
 
@@ -151,7 +202,27 @@ export function useRoadRoute(
       }
     }
 
+    if (pendingTimerRef.current !== null) {
+      window.clearTimeout(pendingTimerRef.current);
+      pendingTimerRef.current = null;
+    }
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+    if (activeInFlight) {
+      activeInFlight.controller.abort();
+      inFlightRef.current = null;
+    }
+
     const controller = new AbortController();
+    inFlightRef.current = {
+      targetKey,
+      startedAtMs: nowMs,
+      controller,
+      urgent: isOffRoute,
+    };
+
     setState((prev) => {
       const preserved = resolveOfflineResilientRoute({
         liveRoute: prev.route,
@@ -178,14 +249,21 @@ export function useRoadRoute(
       };
     });
 
-    const timer = window.setTimeout(async () => {
+    pendingTimerRef.current = window.setTimeout(async () => {
+      pendingTimerRef.current = null;
       const result = await fetchRoadRoute(originPt, destPt, {
         signal: controller.signal,
         bypassCache: isOffRoute,
       });
+
+      if (inFlightRef.current?.controller === controller) {
+        inFlightRef.current = null;
+      }
+
       if (!controller.signal.aborted) {
         const fetchedAtMs = Date.now();
         if (result.source === 'road' && result.coordinates.length >= 2) {
+          retryCountRef.current = 0;
           activeRouteCoordsRef.current = result.coordinates;
           if (rideId && stopPhase) {
             saveOfflineRideRoute({
@@ -240,14 +318,19 @@ export function useRoadRoute(
             usingOfflineSavedRoute: preserved.usingOfflineSavedRoute,
           };
         });
-      }
-    }, isOffRoute ? 100 : 250);
 
-    return () => {
-      window.clearTimeout(timer);
-      controller.abort();
-    };
-  }, [oLat, oLng, dLat, dLng, throttleMovingOrigin, rideId, stopPhase, gpsAccuracyMeters]);
+        // Transient failure while online without an active road polyline: retry automatically
+        const hasRoad = Boolean(activeRouteCoordsRef.current && activeRouteCoordsRef.current.length >= 2);
+        const online = typeof navigator === 'undefined' || navigator.onLine !== false;
+        if (!hasRoad && online && retryCountRef.current < 3) {
+          retryCountRef.current += 1;
+          retryTimerRef.current = window.setTimeout(() => {
+            setRetryTick((t) => t + 1);
+          }, 2500);
+        }
+      }
+    }, isOffRoute ? 100 : 180);
+  }, [oLat, oLng, dLat, dLng, throttleMovingOrigin, rideId, stopPhase, targetKey, retryTick]);
 
   return state;
 }

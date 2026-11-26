@@ -100,9 +100,14 @@ export function formatDurationBR(minutes: number | null): string {
   return mins > 0 ? `${hours}h ${mins}min` : `${hours}h`;
 }
 
+const OSRM_ROUTING_ENDPOINTS = [
+  'https://router.project-osrm.org/route/v1/driving',
+  'https://routing.openstreetmap.de/routed-car/route/v1/driving',
+] as const;
+
 /**
- * Fetches a real driving route along roads using the free public OSRM server (OpenStreetMap data).
- * Falls back cleanly to Haversine straight-line estimate if unreachable or timed out.
+ * Fetches a real driving route along roads using free public OSRM servers (OpenStreetMap data)
+ * with automatic multi-provider fallback so mobile drivers stay on real streets.
  */
 export async function fetchRoadRoute(
   origin: Pick<GeoPointData, 'lat' | 'lng'>,
@@ -125,10 +130,10 @@ export async function fetchRoadRoute(
     source: 'estimate',
   };
 
-  // Identical coordinates: skip network call
+  // Identical coordinates (< ~10m): skip network call
   if (
-    Math.abs(origin.lat - destination.lat) < 0.0001 &&
-    Math.abs(origin.lng - destination.lng) < 0.0001
+    Math.abs(origin.lat - destination.lat) < 0.00008 &&
+    Math.abs(origin.lng - destination.lng) < 0.00008
   ) {
     return fallback;
   }
@@ -139,45 +144,53 @@ export async function fetchRoadRoute(
     if (cached) return cached;
 
     const diskCached = persistentRouteCache.get(key);
-    if (diskCached && diskCached.source === 'road' && Array.isArray(diskCached.coordinates) && diskCached.coordinates.length >= 2) {
+    if (
+      diskCached &&
+      diskCached.source === 'road' &&
+      Array.isArray(diskCached.coordinates) &&
+      diskCached.coordinates.length >= 2
+    ) {
       routeCache.set(key, diskCached);
       return diskCached;
     }
   }
 
-  const controller = new AbortController();
-  const timeoutId = globalThis.setTimeout(() => controller.abort(), 6000);
-
-  const onExternalAbort = () => controller.abort();
-  if (externalSignal) {
-    if (externalSignal.aborted) {
-      globalThis.clearTimeout(timeoutId);
-      return fallback;
-    }
-    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
-  }
-
-  try {
-    const url = `https://router.project-osrm.org/route/v1/driving/${origin.lng},${origin.lat};${destination.lng},${destination.lat}?overview=full&geometries=geojson&alternatives=3&steps=true`;
-    const res = await fetch(url, { signal: controller.signal });
-    if (!res.ok) return fallback;
-    const json = await res.json();
-    const parsed = parseOsrmRouteResponse(json);
-    if (!parsed) return fallback;
-    routeCache.set(key, parsed);
-    persistentRouteCache.set(key, {
-      ...parsed,
-      coordinates: simplifyRouteCoordinates(parsed.coordinates, 320),
-    });
-    return parsed;
-  } catch {
+  if (externalSignal?.aborted) {
     return fallback;
-  } finally {
-    globalThis.clearTimeout(timeoutId);
-    if (externalSignal) {
-      externalSignal.removeEventListener('abort', onExternalAbort);
+  }
+
+  for (const baseEndpoint of OSRM_ROUTING_ENDPOINTS) {
+    if (externalSignal?.aborted) return fallback;
+
+    const controller = new AbortController();
+    const timeoutId = globalThis.setTimeout(() => controller.abort(), 7500);
+    const onExternalAbort = () => controller.abort();
+    externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+
+    try {
+      const url = `${baseEndpoint}/${origin.lng},${origin.lat};${destination.lng},${destination.lat}?overview=full&geometries=geojson&alternatives=3&steps=true`;
+      const res = await fetch(url, { signal: controller.signal });
+      if (!res.ok) continue;
+      const json = await res.json();
+      const parsed = parseOsrmRouteResponse(json);
+      if (!parsed) continue;
+
+      routeCache.set(key, parsed);
+      persistentRouteCache.set(key, {
+        ...parsed,
+        coordinates: simplifyRouteCoordinates(parsed.coordinates, 320),
+      });
+      return parsed;
+    } catch {
+      // Try next OSM routing provider unless caller aborted
+      if (externalSignal?.aborted) return fallback;
+    } finally {
+      globalThis.clearTimeout(timeoutId);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
     }
   }
+
+  return fallback;
 }
 
 /**
