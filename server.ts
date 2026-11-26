@@ -23,6 +23,7 @@ import {
   formatCompetenceMonth,
   getCommissionRecordId,
 } from './src/utils/driverFinance.ts';
+import { evaluateOneSignalPushAuthPolicy } from './src/utils/securityPrivacy.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -30,6 +31,13 @@ const __dirname = path.dirname(__filename);
 async function startServer() {
   const app = express();
   const PORT = Number(process.env.PORT || 3000);
+
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'geolocation=(self), microphone=(), camera=()');
+    next();
+  });
 
   app.use(express.json({ limit: '100kb' }));
 
@@ -119,6 +127,15 @@ async function startServer() {
    * to Android APKs built with Expo / EAS Build.
    */
   app.post('/api/push/send', async (req, res) => {
+    const authResult = await verifyFirebaseUserBearer(
+      req.headers.authorization,
+      process.env.FIREBASE_WEB_API_KEY
+    );
+    if (!authResult.ok) {
+      res.status(authResult.status).json({ ok: false, error: authResult.error });
+      return;
+    }
+
     try {
       const { tokens, title, body, data } = req.body as {
         tokens?: unknown;
@@ -184,6 +201,48 @@ async function startServer() {
    * Function `functions/api/onesignal/send.ts` for local development).
    */
   app.post('/api/onesignal/send', async (req, res) => {
+    const {
+      eventType,
+      title,
+      body,
+      externalUserIds,
+      targetRole,
+      targetAudience,
+      rideId,
+      idempotencyKey,
+    } = (req.body || {}) as {
+      eventType?: string;
+      title?: string;
+      body?: string;
+      externalUserIds?: unknown;
+      targetRole?: 'passenger' | 'driver' | 'admin';
+      targetAudience?: 'all' | 'passenger' | 'driver' | 'online_drivers' | 'admin';
+      rideId?: string;
+      idempotencyKey?: string;
+    };
+
+    const policy = evaluateOneSignalPushAuthPolicy({
+      eventType,
+      targetAudience,
+      targetRole,
+      externalUserIds: Array.isArray(externalUserIds)
+        ? externalUserIds.filter((id): id is string => typeof id === 'string')
+        : undefined,
+    });
+    const authResult = policy.requireAdminAuth
+      ? await verifyFirebaseAdminBearer(
+          req.headers.authorization,
+          process.env.FIREBASE_WEB_API_KEY
+        )
+      : await verifyFirebaseUserBearer(
+          req.headers.authorization,
+          process.env.FIREBASE_WEB_API_KEY
+        );
+    if (!authResult.ok) {
+      res.status(authResult.status).json({ ok: false, error: authResult.error });
+      return;
+    }
+
     const appId = (process.env.ONESIGNAL_APP_ID || '').trim();
     const restApiKey = (process.env.ONESIGNAL_REST_API_KEY || '').trim();
 
@@ -196,42 +255,11 @@ async function startServer() {
       return;
     }
 
-    const {
-      eventType,
-      title,
-      body,
-      externalUserIds,
-      targetRole,
-      targetAudience,
-      rideId,
-      idempotencyKey,
-    } = req.body as {
-      eventType?: string;
-      title?: string;
-      body?: string;
-      externalUserIds?: unknown;
-      targetRole?: 'passenger' | 'driver' | 'admin';
-      targetAudience?: 'all' | 'passenger' | 'driver' | 'online_drivers' | 'admin';
-      rideId?: string;
-      idempotencyKey?: string;
-    };
-
     if (typeof title !== 'string' || typeof body !== 'string' || !title.trim() || !body.trim()) {
       res.status(400).json({ ok: false, error: 'Informe title e body para enviar a notificação.' });
       return;
     }
-
     const privilegedEvents = new Set(['driver_approved', 'moderation_notice', 'broadcast']);
-    if (eventType && privilegedEvents.has(eventType) && req.headers.authorization) {
-      const authResult = await verifyFirebaseAdminBearer(
-        req.headers.authorization,
-        process.env.FIREBASE_WEB_API_KEY
-      );
-      if (!authResult.ok) {
-        res.status(authResult.status).json({ ok: false, error: authResult.error });
-        return;
-      }
-    }
 
     const targetClause = buildOneSignalTargetClause({
       externalUserIds: Array.isArray(externalUserIds)

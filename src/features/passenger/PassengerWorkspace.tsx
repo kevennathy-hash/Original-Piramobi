@@ -108,6 +108,7 @@ import {
   isImportantNotification,
   sortNotificationsForDisplay,
 } from '../../utils/notifications';
+import { maskPhoneBR, sanitizeSafeImageUrl } from '../../utils/securityPrivacy';
 
 export type PassengerTab = 'home' | 'history' | 'notifications' | 'profile';
 
@@ -391,11 +392,16 @@ export function PassengerWorkspace({
 
   const [dismissedAutoCancelId, setDismissedAutoCancelId] = useState<string | null>(null);
   const [waitNowMs, setWaitNowMs] = useState<number>(() => Date.now());
+  const [showDriverPhone, setShowDriverPhone] = useState(false);
 
   const activeRide = useMemo(
     () => rides.find((r) => isActiveRideStatus(r.status)) || null,
     [rides]
   );
+
+  useEffect(() => {
+    setShowDriverPhone(false);
+  }, [activeRide?.id]);
 
   const isSearchingDriver = Boolean(
     activeRide && (activeRide.status === 'requested' || activeRide.status === 'searching_driver')
@@ -1105,18 +1111,21 @@ export function PassengerWorkspace({
                   <div className="p-4 rounded-xl pm-subcard border space-y-3">
                     <div className="flex items-center justify-between gap-3">
                       <div className="flex items-center gap-3 min-w-0">
-                        {activeRide.driverPhotoURL ? (
-                          <img
-                            src={activeRide.driverPhotoURL}
-                            alt={activeRide.driverName || 'Foto do motorista'}
-                            referrerPolicy="no-referrer"
-                            className="w-11 h-11 rounded-full object-cover border border-[var(--pm-border)] shrink-0"
-                          />
-                        ) : (
-                          <div className="w-11 h-11 rounded-full bg-[#2563EB] text-white flex items-center justify-center font-display font-bold text-sm shrink-0">
-                            {(activeRide.driverName || 'M').slice(0, 2).toUpperCase()}
-                          </div>
-                        )}
+                        {(() => {
+                          const safePhotoUrl = sanitizeSafeImageUrl(activeRide.driverPhotoURL);
+                          return safePhotoUrl ? (
+                            <img
+                              src={safePhotoUrl}
+                              alt={activeRide.driverName || 'Foto do motorista'}
+                              referrerPolicy="no-referrer"
+                              className="w-11 h-11 rounded-full object-cover border border-[var(--pm-border)] shrink-0"
+                            />
+                          ) : (
+                            <div className="w-11 h-11 rounded-full bg-[#2563EB] text-white flex items-center justify-center font-display font-bold text-sm shrink-0">
+                              {(activeRide.driverName || 'M').slice(0, 2).toUpperCase()}
+                            </div>
+                          );
+                        })()}
                         <div className="min-w-0">
                           <div className="flex items-center gap-2">
                             <p className="text-sm font-bold truncate">{activeRide.driverName}</p>
@@ -1150,10 +1159,22 @@ export function PassengerWorkspace({
                     </div>
 
                     {activeRide.driverPhone && (
-                      <div className="flex items-center justify-between pt-2 border-t pm-divider text-xs pm-text-muted">
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t pm-divider text-xs pm-text-muted">
                         <span className="flex items-center gap-1.5">
-                          <Phone className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400" />
-                          {activeRide.driverPhone}
+                          <Phone className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400 shrink-0" />
+                          <span data-testid="passenger-driver-phone-value" className="font-mono">
+                            {showDriverPhone
+                              ? activeRide.driverPhone
+                              : maskPhoneBR(activeRide.driverPhone)}
+                          </span>
+                          <button
+                            type="button"
+                            data-testid="toggle-driver-phone-btn"
+                            onClick={() => setShowDriverPhone((prev) => !prev)}
+                            className="px-2 py-0.5 rounded-md border pm-card text-[11px] font-semibold text-[#2563EB] dark:text-blue-400 hover:opacity-90"
+                          >
+                            {showDriverPhone ? 'Ocultar' : 'Mostrar'}
+                          </button>
                         </span>
                         <span>
                           Pagamento: {activeRide.paymentMethod === 'pix' ? 'Pix ao motorista' : 'Dinheiro'}

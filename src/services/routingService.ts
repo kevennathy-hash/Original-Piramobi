@@ -4,24 +4,29 @@ import {
   simplifyRouteCoordinates,
 } from '../utils/persistentCache';
 import { calculateHaversineKm } from '../utils/rideEngine';
+import {
+  selectBestOsrmRouteCandidate,
+  type OsrmRouteCandidate,
+} from '../utils/routeNavigation';
 
 export interface RoadRouteResult {
   distanceKm: number;
   durationMinutes: number | null;
   coordinates: [number, number][]; // [lat, lng] pairs for Leaflet
   source: 'road' | 'estimate';
+  includesUnpavedSegment?: boolean;
+  startedOnUnpaved?: boolean;
+  avoidedUnpavedAlternative?: boolean;
 }
 
 interface OsrmApiResponse {
   code?: string;
-  routes?: Array<{
-    distance?: number;
-    duration?: number;
-    geometry?: {
-      type?: string;
-      coordinates?: [number, number][]; // GeoJSON [lng, lat]
-    };
-  }>;
+  routes?: OsrmRouteCandidate[];
+}
+
+export function clearRoutingInMemoryCaches(): void {
+  routeCache.clear();
+  geocodeCache.clear();
 }
 
 const routeCache = new Map<string, RoadRouteResult>();
@@ -49,7 +54,10 @@ export function parseOsrmRouteResponse(payload: unknown): RoadRouteResult | null
     return null;
   }
 
-  const best = data.routes[0];
+  const selected = selectBestOsrmRouteCandidate(data.routes);
+  if (!selected) return null;
+
+  const best = selected.candidate;
   const rawCoords = best.geometry?.coordinates;
   if (!Array.isArray(rawCoords) || rawCoords.length < 2) {
     return null;
@@ -75,6 +83,9 @@ export function parseOsrmRouteResponse(payload: unknown): RoadRouteResult | null
     durationMinutes: durationSeconds > 0 ? Math.max(1, Math.round(durationSeconds / 60)) : null,
     coordinates,
     source: 'road',
+    includesUnpavedSegment: selected.includesUnpavedSegment,
+    startedOnUnpaved: selected.startedOnUnpaved,
+    avoidedUnpavedAlternative: selected.avoidedUnpavedAlternative,
   };
 }
 
@@ -96,8 +107,17 @@ export function formatDurationBR(minutes: number | null): string {
 export async function fetchRoadRoute(
   origin: Pick<GeoPointData, 'lat' | 'lng'>,
   destination: Pick<GeoPointData, 'lat' | 'lng'>,
-  externalSignal?: AbortSignal
+  signalOrOptions?: AbortSignal | { signal?: AbortSignal; bypassCache?: boolean }
 ): Promise<RoadRouteResult> {
+  const externalSignal =
+    signalOrOptions && 'aborted' in signalOrOptions
+      ? signalOrOptions
+      : signalOrOptions?.signal;
+  const bypassCache =
+    signalOrOptions && !('aborted' in signalOrOptions)
+      ? Boolean(signalOrOptions.bypassCache)
+      : false;
+
   const fallback: RoadRouteResult = {
     distanceKm: calculateHaversineKm(origin, destination),
     durationMinutes: null,
@@ -114,13 +134,15 @@ export async function fetchRoadRoute(
   }
 
   const key = makeCacheKey(origin, destination);
-  const cached = routeCache.get(key);
-  if (cached) return cached;
+  if (!bypassCache) {
+    const cached = routeCache.get(key);
+    if (cached) return cached;
 
-  const diskCached = persistentRouteCache.get(key);
-  if (diskCached && diskCached.source === 'road' && Array.isArray(diskCached.coordinates) && diskCached.coordinates.length >= 2) {
-    routeCache.set(key, diskCached);
-    return diskCached;
+    const diskCached = persistentRouteCache.get(key);
+    if (diskCached && diskCached.source === 'road' && Array.isArray(diskCached.coordinates) && diskCached.coordinates.length >= 2) {
+      routeCache.set(key, diskCached);
+      return diskCached;
+    }
   }
 
   const controller = new AbortController();
@@ -136,7 +158,7 @@ export async function fetchRoadRoute(
   }
 
   try {
-    const url = `https://router.project-osrm.org/route/v1/driving/${origin.lng},${origin.lat};${destination.lng},${destination.lat}?overview=full&geometries=geojson`;
+    const url = `https://router.project-osrm.org/route/v1/driving/${origin.lng},${origin.lat};${destination.lng},${destination.lat}?overview=full&geometries=geojson&alternatives=3&steps=true`;
     const res = await fetch(url, { signal: controller.signal });
     if (!res.ok) return fallback;
     const json = await res.json();

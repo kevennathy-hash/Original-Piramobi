@@ -140,9 +140,21 @@ export async function dispatchExpoPush(params: {
   }
 
   try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (typeof window !== 'undefined') {
+      try {
+        const { auth } = await import('../firebase/config');
+        const idToken = await auth.currentUser?.getIdToken();
+        if (idToken) {
+          headers.Authorization = `Bearer ${idToken}`;
+        }
+      } catch {
+        // Ignore when offline or unauthenticated
+      }
+    }
     const res = await fetch('/api/push/send', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({
         tokens: validTokens,
         title: params.title,

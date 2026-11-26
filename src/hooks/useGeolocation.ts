@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { DEFAULT_CITY_CENTER } from '../constants';
+import { registerMedianBackgroundLocationListener } from '../services/medianBridge';
 
 export interface GeolocationState {
   lat: number;
@@ -202,6 +203,24 @@ export function useGeolocation(watch = false) {
       { enableHighAccuracy: true, maximumAge: 8000, timeout: 15000 }
     );
     return () => navigator.geolocation.clearWatch(watchId);
+  }, [watch]);
+
+  useEffect(() => {
+    if (!watch) return;
+    return registerMedianBackgroundLocationListener((coord) => {
+      setGeo((prev) => ({
+        lat: coord.lat,
+        lng: coord.lng,
+        accuracy: coord.accuracy ?? prev.accuracy,
+        speed: coord.speed ?? prev.speed,
+        heading: coord.heading ?? prev.heading,
+        timestampMs: coord.timestampMs,
+        failureCount: prev.failureCount,
+        source: 'gps',
+        loading: false,
+        error: null,
+      }));
+    });
   }, [watch]);
 
   return { ...geo, requestLocation };

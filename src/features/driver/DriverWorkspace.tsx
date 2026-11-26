@@ -43,7 +43,10 @@ import {
 } from '../../constants';
 import { useGeolocation } from '../../hooks/useGeolocation';
 import { useRoadRoute } from '../../hooks/useRoadRoute';
-import { getMedianBackgroundGpsStatusNotice } from '../../services/medianBridge';
+import {
+  getMedianBackgroundGpsStatusNotice,
+  syncMedianBackgroundLocation,
+} from '../../services/medianBridge';
 import type {
   AppNotification,
   DriverCommissionRecord,
@@ -68,7 +71,6 @@ import {
   formatRemainingNotificationTtlBR,
 } from '../../utils/rideHistoryRetention';
 import {
-  doesRideMatchDriverVehicle,
   formatBRL,
   formatDateTimeBR,
   isActiveRideStatus,
@@ -103,6 +105,12 @@ import {
   isImportantNotification,
   sortNotificationsForDisplay,
 } from '../../utils/notifications';
+import {
+  filterDriverOpenRides,
+  formatRideActionErrorBR,
+  isRideUnavailableOrTerminalError,
+} from '../../utils/rideResponseActions';
+import { formatDisplayFirstNameInitial } from '../../utils/securityPrivacy';
 
 export type DriverTab = 'operation' | 'earnings' | 'vehicle' | 'notifications' | 'profile';
 
@@ -272,8 +280,15 @@ export function DriverWorkspace({
   }, [requestedTabSignal]);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [busyRideId, setBusyRideId] = useState<string | null>(null);
+  const [decliningRideId, setDecliningRideId] = useState<string | null>(null);
+  const [optimisticDeclinedIds, setOptimisticDeclinedIds] = useState<string[]>([]);
   const [switchingVehicle, setSwitchingVehicle] = useState(false);
   const [fullScreenNavOpen, setFullScreenNavOpen] = useState(false);
+
+  useEffect(() => {
+    setOptimisticDeclinedIds([]);
+    setActionMsg(null);
+  }, [user.uid]);
 
   const activeRide = useMemo(
     () => driverRides.find((r) => isActiveRideStatus(r.status)) || null,
@@ -281,6 +296,17 @@ export function DriverWorkspace({
   );
 
   const geo = useGeolocation(Boolean(driver.online || activeRide));
+
+  useEffect(() => {
+    const shouldTrack = Boolean(driver.online || activeRide);
+    syncMedianBackgroundLocation({
+      enabled: shouldTrack,
+      inActiveRide: Boolean(activeRide),
+    });
+    return () => {
+      syncMedianBackgroundLocation({ enabled: false });
+    };
+  }, [driver.online, activeRide?.id]);
 
   // Separate registered vehicles cleanly into Car & Moto
   const {
@@ -419,10 +445,16 @@ export function DriverWorkspace({
     etaAvailable: driverApproachEtaAvailable,
     fetchedAtMs: driverApproachEtaFetchedAtMs,
     usingOfflineSavedRoute: usingOfflineApproachRoute,
+    recalculating: approachRecalculating,
   } = useRoadRoute(
     shouldFetchDriverApproach ? driverPoint : null,
     shouldFetchDriverApproach ? activeRide?.origin : null,
-    { throttleMovingOrigin: true, rideId: activeRide?.id, stopPhase: 'pickup' }
+    {
+      throttleMovingOrigin: true,
+      rideId: activeRide?.id,
+      stopPhase: 'pickup',
+      gpsAccuracyMeters: geo.accuracy,
+    }
   );
 
   const shouldFetchInProgressRoute = Boolean(
@@ -433,10 +465,16 @@ export function DriverWorkspace({
     etaAvailable: driverInProgressEtaAvailable,
     fetchedAtMs: driverInProgressEtaFetchedAtMs,
     usingOfflineSavedRoute: usingOfflineInProgressRoute,
+    recalculating: inProgressRecalculating,
   } = useRoadRoute(
     shouldFetchInProgressRoute ? driverPoint : null,
     shouldFetchInProgressRoute ? activeRide?.destination : null,
-    { throttleMovingOrigin: true, rideId: activeRide?.id, stopPhase: 'destination' }
+    {
+      throttleMovingOrigin: true,
+      rideId: activeRide?.id,
+      stopPhase: 'destination',
+      gpsAccuracyMeters: geo.accuracy,
+    }
   );
 
   // Adaptive GPS tracking + gatekeeper + automated 6-step lifecycle for active tracked rides
@@ -706,16 +744,27 @@ export function DriverWorkspace({
     onSyncApproachTracking,
   ]);
 
-  const eligibleOpenRides = useMemo(() => {
-    if (!driver.online || activeRide) return [];
-    return openRides.filter((r) => {
-      if (r.passengerId === user.uid) return false;
-      if (r.declinedBy?.includes(user.uid)) return false;
-      if (r.expiresAt && r.expiresAt < nowMs) return false;
-      if (!doesRideMatchDriverVehicle(r.vehicleType, driverVehicleType)) return false;
-      return true;
-    });
-  }, [driver.online, activeRide, openRides, user.uid, nowMs, driverVehicleType]);
+  const eligibleOpenRides = useMemo(
+    () =>
+      filterDriverOpenRides({
+        isDriverOnline: driver.online,
+        hasActiveRide: Boolean(activeRide),
+        openRides,
+        driverUid: user.uid,
+        driverVehicleType,
+        optimisticDeclinedIds,
+        nowMs,
+      }),
+    [
+      driver.online,
+      activeRide,
+      openRides,
+      user.uid,
+      driverVehicleType,
+      optimisticDeclinedIds,
+      nowMs,
+    ]
+  );
 
   const activeAlertRideIds = useMemo(
     () =>
@@ -781,7 +830,13 @@ export function DriverWorkspace({
     [notifications]
   );
 
-  const gpsNotice = useMemo(() => getMedianBackgroundGpsStatusNotice(), []);
+  const gpsNotice = useMemo(
+    () =>
+      getMedianBackgroundGpsStatusNotice({
+        backgroundTrackingActive: Boolean(driver.online || activeRide),
+      }),
+    [driver.online, activeRide?.id]
+  );
 
   const navTarget = useMemo(
     () =>
@@ -789,6 +844,17 @@ export function DriverWorkspace({
         ? resolveDriverNavigationTarget(activeRide, driverPoint, driverGpsActive)
         : null,
     [activeRide, driverPoint, driverGpsActive]
+  );
+
+  const activeRouteResult =
+    activeRide?.status === 'in_progress'
+      ? driverInProgressRoute || driverRoadRoute
+      : isPickupStop
+        ? driverApproachRoute || driverRoadRoute
+        : driverRoadRoute;
+  const isRouteRecalculating = Boolean(
+    (isPickupStop && approachRecalculating) ||
+      (activeRide?.status === 'in_progress' && inProgressRecalculating)
   );
 
   const activeMapRouteCoordinates =
@@ -838,6 +904,7 @@ export function DriverWorkspace({
   };
 
   const handleAccept = async (rideId: string) => {
+    if (busyRideId || decliningRideId) return;
     setActionMsg(null);
     if (!isVehicleComplete(activeVehicle)) {
       setActionMsg(
@@ -849,12 +916,43 @@ export function DriverWorkspace({
     setMutedRideIds((prev) => (prev.includes(rideId) ? prev : [...prev, rideId]));
     setBusyRideId(rideId);
     try {
-      const res = await onAcceptRide(rideId, { lat: geo.lat, lng: geo.lng });
-      if (!res.accepted && res.reason) {
-        setActionMsg(res.reason);
+      const res = await onAcceptRide(
+        rideId,
+        geo.source === 'gps' ? { lat: geo.lat, lng: geo.lng } : undefined
+      );
+      if (!res.accepted) {
+        setActionMsg(res.reason || 'Não foi possível aceitar esta corrida.');
       }
+    } catch (err) {
+      setActionMsg(formatRideActionErrorBR(err, 'accept'));
     } finally {
       setBusyRideId(null);
+    }
+  };
+
+  const handleDecline = async (rideId: string) => {
+    if (busyRideId || decliningRideId) return;
+    setActionMsg(null);
+    setMutedRideIds((prev) => (prev.includes(rideId) ? prev : [...prev, rideId]));
+    setOptimisticDeclinedIds((prev) => (prev.includes(rideId) ? prev : [...prev, rideId]));
+
+    if (!isOnline) {
+      onDeclineRide(rideId).catch(() => {});
+      return;
+    }
+
+    setDecliningRideId(rideId);
+    try {
+      await onDeclineRide(rideId);
+    } catch (err) {
+      if (isRideUnavailableOrTerminalError(err)) {
+        setActionMsg('Esta solicitação já foi aceita por outro motorista ou encerrada.');
+      } else {
+        setOptimisticDeclinedIds((prev) => prev.filter((id) => id !== rideId));
+        setActionMsg(formatRideActionErrorBR(err, 'decline'));
+      }
+    } finally {
+      setDecliningRideId(null);
     }
   };
 
@@ -1092,6 +1190,7 @@ export function DriverWorkspace({
               approachRouteGeometry={driverApproachRoute?.coordinates || null}
               routeSource={activeMapRouteSource}
               prioritizePickupStop={isPickupStop}
+              followDriverCenter
               onRequestGps={geo.requestLocation}
               onToggleFullScreen={() => setFullScreenNavOpen(true)}
               gpsSource={geo.source}
@@ -1100,11 +1199,33 @@ export function DriverWorkspace({
             {(driver.online || activeRide) && (
               <div className="p-3.5 rounded-2xl pm-card border text-xs pm-text-muted flex items-start gap-2.5">
                 <Radar className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0 mt-0.5" />
-                <div className="space-y-0.5">
+                <div className="space-y-1">
                   <p className="font-semibold text-[var(--pm-text)]">
                     GPS {geo.source === 'gps' ? `ativo (precisão ~${geo.accuracy ?? 0} m)` : 'em standby'}
                   </p>
                   <p>{gpsNotice.message}</p>
+                  {isRouteRecalculating && (
+                    <p
+                      data-testid="driver-route-recalculating-notice"
+                      className="font-semibold text-[#2563EB] dark:text-blue-400"
+                    >
+                      Recalculando rota automaticamente...
+                    </p>
+                  )}
+                  {!isRouteRecalculating && activeRouteResult?.startedOnUnpaved && (
+                    <p className="font-semibold text-amber-600 dark:text-amber-300">
+                      Trecho inicial em estrada de terra · seguindo até via asfaltada
+                    </p>
+                  )}
+                  {!isRouteRecalculating &&
+                    activeRouteResult &&
+                    !activeRouteResult.startedOnUnpaved &&
+                    !activeRouteResult.includesUnpavedSegment &&
+                    activeRouteResult.source === 'road' && (
+                      <p className="font-medium text-emerald-600 dark:text-emerald-400">
+                        Rota priorizando vias pavimentadas
+                      </p>
+                    )}
                 </div>
               </div>
             )}
@@ -1173,13 +1294,18 @@ export function DriverWorkspace({
                 <button
                   type="button"
                   disabled={Boolean(activeRide)}
-                  onClick={() => {
+                  onClick={async () => {
+                    setActionMsg(null);
                     unlockRideAlertAudio();
-                    onToggleOnline(
-                      !driver.online,
-                      { lat: geo.lat, lng: geo.lng },
-                      geo.source === 'gps'
-                    );
+                    try {
+                      await onToggleOnline(
+                        !driver.online,
+                        geo.source === 'gps' ? { lat: geo.lat, lng: geo.lng } : undefined,
+                        geo.source === 'gps'
+                      );
+                    } catch (err) {
+                      setActionMsg(formatRideActionErrorBR(err, 'online'));
+                    }
                   }}
                   className={`min-h-[48px] px-5 rounded-xl text-sm font-bold flex items-center gap-2 transition-colors disabled:opacity-50 whitespace-nowrap ${
                     driver.online
@@ -1488,6 +1614,16 @@ export function DriverWorkspace({
                   </button>
                 </div>
 
+                {actionMsg && (
+                  <div
+                    role="alert"
+                    data-testid="driver-ride-action-feedback"
+                    className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-700 dark:text-amber-300"
+                  >
+                    {actionMsg}
+                  </div>
+                )}
+
                 {/* Urgent Repeating Audio Alert Banner */}
                 {driver.online && eligibleOpenRides.length > 0 && (
                   <div
@@ -1561,7 +1697,9 @@ export function DriverWorkspace({
                           <div className="flex items-start justify-between gap-2">
                             <div>
                               <div className="flex flex-wrap items-center gap-2">
-                                <p className="text-sm font-bold">{ride.passengerName}</p>
+                                <p className="text-sm font-bold">
+                                  {formatDisplayFirstNameInitial(ride.passengerName)}
+                                </p>
                                 <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-[#2563EB]/15 text-[#2563EB] dark:text-blue-300">
                                   {ride.vehicleType === 'moto' ? 'Mototáxi' : 'Carro'}
                                 </span>
@@ -1609,14 +1747,15 @@ export function DriverWorkspace({
                           <div className="grid grid-cols-2 gap-2.5 pt-1">
                             <button
                               type="button"
-                              onClick={() => onDeclineRide(ride.id)}
-                              className="min-h-[44px] rounded-xl border pm-card text-xs font-semibold hover:opacity-90"
+                              disabled={busyRideId === ride.id || decliningRideId === ride.id}
+                              onClick={() => handleDecline(ride.id)}
+                              className="min-h-[44px] rounded-xl border pm-card text-xs font-semibold hover:opacity-90 disabled:opacity-60"
                             >
-                              Recusar
+                              {decliningRideId === ride.id ? 'Recusando...' : 'Recusar'}
                             </button>
                             <button
                               type="button"
-                              disabled={busyRideId === ride.id}
+                              disabled={busyRideId === ride.id || decliningRideId === ride.id}
                               onClick={() => handleAccept(ride.id)}
                               className="min-h-[44px] rounded-xl bg-[#2563EB] text-white text-xs font-bold hover:bg-[#1D4ED8] disabled:opacity-60"
                             >
@@ -2508,6 +2647,19 @@ export function DriverWorkspace({
                   2ª parada: {navTarget.secondaryStop.address}
                 </p>
               )}
+              {isRouteRecalculating && (
+                <p
+                  data-testid="driver-fullscreen-recalculating-badge"
+                  className="text-[11px] font-semibold text-[#2563EB] dark:text-blue-400 mt-0.5"
+                >
+                  Recalculando rota automaticamente...
+                </p>
+              )}
+              {!isRouteRecalculating && activeRouteResult?.startedOnUnpaved && (
+                <p className="text-[11px] font-semibold text-amber-600 dark:text-amber-300 mt-0.5">
+                  Trecho inicial em estrada de terra · seguindo até via asfaltada
+                </p>
+              )}
               {(!isOnline ||
                 usingOfflineApproachRoute ||
                 usingOfflineInProgressRoute ||
@@ -2552,6 +2704,7 @@ export function DriverWorkspace({
               approachRouteGeometry={driverApproachRoute?.coordinates || null}
               routeSource={activeMapRouteSource}
               prioritizePickupStop={isPickupStop}
+              followDriverCenter
               isFullScreen
               heightClass="h-full"
               onRequestGps={geo.requestLocation}

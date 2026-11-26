@@ -68,7 +68,14 @@ function pemToDerBytes(pem: string): Uint8Array {
 export async function verifyFirebaseUserBearer(
   authHeader: string | null | undefined,
   webApiKey?: string
-): Promise<{ ok: boolean; uid?: string; email?: string; error?: string; status: number }> {
+): Promise<{
+  ok: boolean;
+  uid?: string;
+  email?: string;
+  emailVerified?: boolean;
+  error?: string;
+  status: number;
+}> {
   const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
   if (!token) {
     return { ok: false, error: 'Token de autenticação ausente.', status: 401 };
@@ -98,7 +105,13 @@ export async function verifyFirebaseUserBearer(
     if (!user?.localId) {
       return { ok: false, error: 'Usuário não identificado no token.', status: 401 };
     }
-    return { ok: true, uid: user.localId, email: user.email, status: 200 };
+    return {
+      ok: true,
+      uid: user.localId,
+      email: user.email,
+      emailVerified: Boolean(user.emailVerified),
+      status: 200,
+    };
   } catch {
     return { ok: false, error: 'Falha ao validar credenciais do usuário.', status: 502 };
   }
@@ -112,7 +125,11 @@ export async function verifyFirebaseAdminBearer(
   if (!userCheck.ok) {
     return { ok: false, error: userCheck.error, status: userCheck.status };
   }
-  if (!userCheck.email || userCheck.email.toLowerCase() !== ADMIN_EMAIL.toLowerCase()) {
+  if (
+    !userCheck.email ||
+    !userCheck.emailVerified ||
+    userCheck.email.toLowerCase() !== ADMIN_EMAIL.toLowerCase()
+  ) {
     return { ok: false, error: 'Acesso restrito ao administrador autorizado.', status: 403 };
   }
   return { ok: true, email: userCheck.email, status: 200 };

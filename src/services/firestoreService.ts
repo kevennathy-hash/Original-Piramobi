@@ -73,9 +73,17 @@ import {
   sanitizePixKey,
 } from '../utils/rideEngine';
 import {
+  sanitizeSafeImageUrl,
+  shouldExposeDriverPixKeyOnRide,
+} from '../utils/securityPrivacy';
+import {
   NOTIFICATION_RETENTION_MS,
   RIDE_HISTORY_RETENTION_MS,
 } from '../utils/rideHistoryRetention';
+import {
+  formatRideActionErrorBR,
+  sanitizeDriverCoordinates,
+} from '../utils/rideResponseActions';
 
 function tsToIso(val: unknown): string {
   if (!val) return new Date().toISOString();
@@ -472,23 +480,33 @@ export async function setDriverOnlineStatus(
   location?: { lat: number; lng: number }
 ): Promise<void> {
   const path = `drivers/${uid}`;
+  const safeLocation = sanitizeDriverCoordinates(location);
   try {
     const payload: Record<string, unknown> = {
       online,
       available: online,
       updatedAt: serverTimestamp(),
     };
-    if (location) {
+    if (safeLocation) {
       payload.currentLocation = {
-        lat: location.lat,
-        lng: location.lng,
+        lat: safeLocation.lat,
+        lng: safeLocation.lng,
         updatedAt: new Date().toISOString(),
       };
     }
     await updateDoc(doc(db, 'drivers', uid), payload);
+    if (!online) {
+      await deleteDoc(doc(db, 'activeDrivers', uid)).catch(() => {});
+    }
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+    console.error(`Firestore online status error (${path}):`, error);
+    throw new Error(formatRideActionErrorBR(error, 'online'));
   }
+}
+
+export async function clearActiveDriverPresence(uid: string): Promise<void> {
+  if (!uid) return;
+  await deleteDoc(doc(db, 'activeDrivers', uid)).catch(() => {});
 }
 
 export async function syncActiveDriverPresence(params: {
@@ -597,6 +615,7 @@ export async function acceptRideAtomic(params: {
   driverLocation?: { lat: number; lng: number };
 }): Promise<{ accepted: boolean; reason?: string }> {
   const path = `rides/${params.rideId}`;
+  const safeDriverLocation = sanitizeDriverCoordinates(params.driverLocation);
   try {
     return await runTransaction(db, async (tx) => {
       const rideRef = doc(db, 'rides', params.rideId);
@@ -621,29 +640,42 @@ export async function acceptRideAtomic(params: {
         };
       }
       const vehicleType: VehicleCategory = params.vehicle.vehicleType === 'moto' ? 'moto' : 'car';
-      tx.update(rideRef, {
+      const fallbackOriginLocation = sanitizeDriverCoordinates(data.origin) || { lat: 0, lng: 0 };
+      const rawRating = typeof params.driverRating === 'number' && Number.isFinite(params.driverRating)
+        ? Math.min(5, Math.max(0, params.driverRating))
+        : 5.0;
+      const safePhoto = sanitizeSafeImageUrl(params.driverPhotoURL || '');
+      const includePixKey = shouldExposeDriverPixKeyOnRide(data.paymentMethod);
+      const acceptUpdate: Record<string, unknown> = {
         driverId: params.driverId,
-        driverName: params.driverName.slice(0, 100),
-        driverPhone: params.driverPhone.slice(0, 25),
-        driverPhotoURL: (params.driverPhotoURL || '').slice(0, 500),
-        driverPixKey: sanitizePixKey(params.driverPixKey || ''),
-        driverRating: typeof params.driverRating === 'number' ? params.driverRating : 5.0,
+        driverName: (params.driverName || 'Motorista').trim().slice(0, 100) || 'Motorista',
+        driverPhone: (params.driverPhone || '').trim().slice(0, 25),
+        driverPhotoURL: safePhoto,
+        driverRating: rawRating,
         vehicleInfo: {
           vehicleType,
-          brand: params.vehicle.brand,
-          model: params.vehicle.model,
-          color: params.vehicle.color,
-          plate: params.vehicle.plate,
-          year: params.vehicle.year,
+          brand: params.vehicle.brand.trim().slice(0, 60),
+          model: params.vehicle.model.trim().slice(0, 60),
+          color: params.vehicle.color.trim().slice(0, 40),
+          plate: params.vehicle.plate.trim().toUpperCase().slice(0, 10),
+          year: Number(params.vehicle.year),
         },
-        driverLocation: params.driverLocation || { lat: data.origin.lat, lng: data.origin.lng },
+        driverLocation: safeDriverLocation || fallbackOriginLocation,
         status: 'accepted',
         acceptedAt: serverTimestamp(),
-      });
+      };
+      if (includePixKey) {
+        acceptUpdate.driverPixKey = sanitizePixKey(params.driverPixKey || '');
+      }
+      tx.update(rideRef, acceptUpdate);
       return { accepted: true };
     });
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+    console.error(`Firestore accept error (${path}):`, error);
+    return {
+      accepted: false,
+      reason: formatRideActionErrorBR(error, 'accept'),
+    };
   }
 }
 
@@ -654,7 +686,8 @@ export async function declineRideRequest(rideId: string, driverId: string): Prom
       declinedBy: arrayUnion(driverId),
     });
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+    console.error(`Firestore decline error (${path}):`, error);
+    throw new Error(formatRideActionErrorBR(error, 'decline'));
   }
 }
 

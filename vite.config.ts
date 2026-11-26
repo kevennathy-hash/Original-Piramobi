@@ -17,6 +17,7 @@ export default defineConfig(() => {
           'pwa-192x192.png',
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
+          'piramobi-rotas-offline-ma.json',
         ],
         manifest: {
           id: '/',

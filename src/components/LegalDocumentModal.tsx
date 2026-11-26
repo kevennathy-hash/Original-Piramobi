@@ -89,71 +89,96 @@ export function LegalDocumentPage({
                 <h3 className="font-display font-bold">1. Dados que coletamos</h3>
                 <p className="pm-text-muted">
                   Para conectar passageiros e motoristas particulares em Pirapemas - MA e demais
-                  cidades do Maranhão, coletamos apenas os dados necessários ao funcionamento do
-                  aplicativo:
+                  cidades do Maranhão com o menor volume possível de informações, coletamos apenas o
+                  necessário ao funcionamento do aplicativo:
                 </p>
                 <ul className="list-disc list-inside space-y-1 pm-text-muted">
                   <li>
-                    <strong className="text-[var(--pm-text)]">Dados de cadastro:</strong> nome
-                    completo, endereço de e-mail, número de telefone e perfil escolhido (Passageiro
-                    ou Motorista).
+                    <strong className="text-[var(--pm-text)]">Dados de cadastro:</strong> nome,
+                    endereço de e-mail, número de telefone e perfil escolhido (Passageiro ou
+                    Motorista).
                   </li>
                   <li>
                     <strong className="text-[var(--pm-text)]">Dados do veículo (Motoristas):</strong>{' '}
                     marca, modelo, cor, placa e ano para identificação segura no embarque.
                   </li>
                   <li>
-                    <strong className="text-[var(--pm-text)]">Localização (GPS):</strong> utilizada
-                    durante o uso do app para definir ponto de embarque, calcular trajeto estimado e
-                    mostrar a aproximação do motorista durante a corrida.
+                    <strong className="text-[var(--pm-text)]">
+                      Localização em primeiro e segundo plano (GPS):
+                    </strong>{' '}
+                    nos passageiros, a localização é lida apenas quando solicitada na busca ou durante
+                    a corrida. Nos motoristas, quando o modo online ou uma corrida está ativo(a) —
+                    inclusive em segundo plano no aplicativo Android (Median.co) — o GPS calcula rotas
+                    (preferindo vias pavimentadas e recalculando em caso de desvio), estima tempo de
+                    chegada e envia avisos de aproximação. Ao ficar offline ou sair da conta, a
+                    coleta em segundo plano é imediatamente interrompida.
                   </li>
                   <li>
                     <strong className="text-[var(--pm-text)]">
-                      Histórico de corridas e avaliações:
+                      Histórico temporário e chat da corrida:
                     </strong>{' '}
-                    endereços de origem e destino, valores estimados, forma de pagamento selecionada
-                    e notas atribuídas.
+                    endereços de origem e destino, forma de pagamento, avaliações e mensagens do chat
+                    interno da viagem.
                   </li>
                 </ul>
               </section>
 
               <section className="space-y-1.5">
-                <h3 className="font-display font-bold">2. Como usamos seus dados</h3>
+                <h3 className="font-display font-bold">2. Minimização de privacidade em cada etapa</h3>
+                <ul className="list-disc list-inside space-y-1 pm-text-muted">
+                  <li>
+                    <strong className="text-[var(--pm-text)]">Antes do aceite:</strong> motoristas
+                    visualizam apenas o primeiro nome e a inicial do sobrenome do passageiro, sem
+                    exposição de telefone ou e-mail pessoal.
+                  </li>
+                  <li>
+                    <strong className="text-[var(--pm-text)]">Durante a corrida:</strong> o telefone
+                    do motorista é exibido de forma mascarada por padrão (com opção de revelar quando
+                    necessário) e o chat interno dispensa o compartilhamento de número fora do app.
+                  </li>
+                  <li>
+                    <strong className="text-[var(--pm-text)]">Chave Pix restrita:</strong> a chave
+                    Pix do motorista é vinculada à corrida exclusivamente quando o pagamento escolhido
+                    for Pix, nunca em viagens em dinheiro.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="space-y-1.5">
+                <h3 className="font-display font-bold">
+                  3. Retenção de 24h, cache offline e limpeza ao sair
+                </h3>
                 <p className="pm-text-muted">
-                  Seus dados são utilizados exclusivamente para intermediar solicitações de corrida,
-                  exibir a localização do embarque, enviar alertas em tempo real sobre o status da
-                  viagem e oferecer suporte aos usuários. Nunca vendemos seus dados pessoais a
-                  terceiros.
+                  Registros detalhados de corridas concluídas ou canceladas, mensagens temporárias de
+                  chat, rastreamento ao vivo e notificações são{' '}
+                  <strong className="text-[var(--pm-text)]">excluídos automaticamente após 24 horas</strong>.
+                  O aplicativo armazena em cache local apenas as rotas recentes necessárias para
+                  economia de dados e continuidade sem internet, apagando esses dados locais
+                  automaticamente ao encerrar a sessão (<strong className="text-[var(--pm-text)]">Sair</strong>).
+                  Permanecem guardados apenas os registros financeiros obrigatórios de comissões e
+                  eventuais denúncias para auditoria de segurança.
                 </p>
               </section>
 
               <section className="space-y-1.5">
-                <h3 className="font-display font-bold">3. Compartilhamento durante a corrida</h3>
+                <h3 className="font-display font-bold">4. Pagamentos e segurança</h3>
                 <p className="pm-text-muted">
-                  Quando uma corrida é aceita, o passageiro visualiza o nome, telefone, avaliação e
-                  dados do veículo do motorista; o motorista visualiza o nome do passageiro e os
-                  endereços de embarque e destino.
-                </p>
-              </section>
-
-              <section className="space-y-1.5">
-                <h3 className="font-display font-bold">4. Pagamentos e dados financeiros</h3>
-                <p className="pm-text-muted">
-                  Na fase atual do PiraMobi, os pagamentos são acertados diretamente entre
-                  passageiro e motorista em{' '}
-                  <strong className="text-[var(--pm-text)]">Dinheiro ou Pix</strong>. O aplicativo
-                  não coleta nem armazena números de cartão de crédito ou senhas bancárias.
+                  Os pagamentos das corridas são acertados diretamente entre passageiro e motorista
+                  em <strong className="text-[var(--pm-text)]">Dinheiro ou Pix</strong>. O PiraMobi
+                  não coleta senhas bancárias nem dados de cartão de crédito, e nunca vende dados a
+                  terceiros. As comunicações utilizam conexão criptografada (HTTPS/TLS) e controle de
+                  acesso autenticado por função.
                 </p>
               </section>
 
               <section className="space-y-1.5">
                 <h3 className="font-display font-bold">
-                  5. Seus direitos (LGPD) e exclusão de conta
+                  5. Seus direitos (LGPD) e contato
                 </h3>
                 <p className="pm-text-muted">
                   Em conformidade com a Lei Geral de Proteção de Dados (Lei nº 13.709/2018), você
-                  pode solicitar atualização, cópia ou exclusão definitiva da sua conta e dos seus
-                  dados a qualquer momento pelo e-mail{' '}
+                  pode solicitar atualização, cópia, revogação de consentimento ou exclusão
+                  definitiva da sua conta pelo e-mail{' '}
                   <span className="font-semibold text-[var(--pm-text)]">suporte@piramobi.app</span>.
                 </p>
               </section>
@@ -164,17 +189,19 @@ export function LegalDocumentPage({
                 <h3 className="font-display font-bold">1. Objeto do aplicativo</h3>
                 <p className="pm-text-muted">
                   O <strong className="text-[var(--pm-text)]">PiraMobi</strong> é uma plataforma
-                  tecnológica de intermediação de corridas particulares com motoristas locais de
-                  Pirapemas - MA para deslocamentos urbanos e intermunicipais no Estado do Maranhão.
+                  tecnológica de intermediação de corridas particulares (Carro e Mototáxi) com
+                  motoristas locais em Pirapemas - MA e deslocamentos intermunicipais no Estado do
+                  Maranhão.
                 </p>
               </section>
 
               <section className="space-y-1.5">
-                <h3 className="font-display font-bold">2. Cadastro e veracidade das informações</h3>
+                <h3 className="font-display font-bold">2. Cadastro, aprovação e segurança</h3>
                 <p className="pm-text-muted">
                   Ao criar uma conta como Passageiro ou Motorista, você declara fornecer informações
-                  verdadeiras, atualizadas e manter a confidencialidade do seu acesso. Contas que
-                  descumprirem regras de convivência, segurança ou veracidade podem ser suspensas.
+                  verdadeiras e manter seu acesso protegido. Motoristas passam por análise cadastral
+                  antes de receber solicitações. O uso indevido de dados de participantes ou
+                  tentativas de fraude resultam em suspensão ou banimento após auditoria.
                 </p>
               </section>
 
@@ -182,30 +209,36 @@ export function LegalDocumentPage({
                 <h3 className="font-display font-bold">3. Regras para Motoristas (Versão Beta)</h3>
                 <p className="pm-text-muted">{BETA_COMPLIANCE_NOTICE}</p>
                 <p className="pm-text-muted">
-                  O motorista é inteiramente responsável pelas condições de segurança do veículo,
-                  pelo cumprimento das leis de trânsito brasileiras e pelo atendimento cordial ao
-                  passageiro.
+                  O motorista é responsável pelas condições de segurança do veículo, cumprimento das
+                  leis de trânsito e ativação legítima do GPS apenas durante o turno de atendimento.
+                  No app Android (Median.co), a localização em segundo plano permanece ativa somente
+                  enquanto o motorista estiver online ou em corrida.
                 </p>
               </section>
 
               <section className="space-y-1.5">
                 <h3 className="font-display font-bold">
-                  4. Valores, rotas e pagamento direto
+                  4. Rotas, vias pavimentadas e recálculo automático
                 </h3>
                 <p className="pm-text-muted">
-                  O valor exibido antes da confirmação é uma estimativa baseada na distância do
-                  trajeto. O pagamento da viagem é efetuado diretamente ao motorista em{' '}
-                  <strong className="text-[var(--pm-text)]">Pix ou Dinheiro</strong> no encerramento
-                  da corrida.
+                  Ao aceitar uma corrida, a navegação prioriza como 1ª parada o endereço de embarque
+                  do passageiro e, em seguida, o destino final. O sistema busca evitar estradas de
+                  terra sempre que houver alternativa pavimentada viável, mantendo a continuidade da
+                  rota quando o veículo já estiver em via não pavimentada, além de recalcular o
+                  trajeto automaticamente em caso de desvio ou entrada errada e preservar a rota em
+                  cache local diante de queda de sinal.
                 </p>
               </section>
 
               <section className="space-y-1.5">
-                <h3 className="font-display font-bold">5. Cancelamentos e conduta</h3>
+                <h3 className="font-display font-bold">
+                  5. Valores, pagamento direto e cancelamentos
+                </h3>
                 <p className="pm-text-muted">
-                  Passageiros e motoristas podem cancelar corridas informando o motivo antes do
-                  início do trajeto. Cancelamentos abusivos, fraudes ou desrespeito podem resultar
-                  no bloqueio da conta.
+                  O valor exibido antes da confirmação é estimado com base na distância e duração
+                  prevista. O pagamento da viagem é feito diretamente ao motorista em{' '}
+                  <strong className="text-[var(--pm-text)]">Pix ou Dinheiro</strong> no encerramento.
+                  Cancelamentos devem ser feitos antes do início do trajeto informando o motivo.
                 </p>
               </section>
 
@@ -213,7 +246,7 @@ export function LegalDocumentPage({
                 <h3 className="font-display font-bold">6. Aceite e contato</h3>
                 <p className="pm-text-muted">
                   O uso do PiraMobi implica a aceitação integral destes Termos de Uso e da Política
-                  de Privacidade. Dúvidas ou solicitações podem ser enviadas para{' '}
+                  de Privacidade. Dúvidas, denúncias ou solicitações LGPD podem ser enviadas para{' '}
                   <span className="font-semibold text-[var(--pm-text)]">suporte@piramobi.app</span>.
                 </p>
               </section>

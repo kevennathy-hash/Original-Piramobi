@@ -8,11 +8,13 @@ import {
   type RideRouteStopPhase,
 } from '../utils/offlineRouteStore';
 import { calculateHaversineKm } from '../utils/rideEngine';
+import { evaluateOffRouteRecalculation } from '../utils/routeNavigation';
 import { shouldRefreshRoadRouteEstimate } from '../utils/smartRideTracking';
 
 interface UseRoadRouteState {
   route: RoadRouteResult | null;
   loading: boolean;
+  recalculating: boolean;
   etaAvailable: boolean;
   fetchedAtMs: number | null;
   usingOfflineSavedRoute: boolean;
@@ -25,17 +27,21 @@ export function useRoadRoute(
     throttleMovingOrigin?: boolean;
     rideId?: string;
     stopPhase?: RideRouteStopPhase;
+    gpsAccuracyMeters?: number;
   }
 ): UseRoadRouteState {
   const throttleMovingOrigin = options?.throttleMovingOrigin ?? false;
   const rideId = options?.rideId;
   const stopPhase = options?.stopPhase;
+  const gpsAccuracyMeters = options?.gpsAccuracyMeters;
 
   const lastFetchedRef = useRef<{
     origin: { lat: number; lng: number } | null;
     destination: { lat: number; lng: number } | null;
     fetchedAtMs: number | null;
   }>({ origin: null, destination: null, fetchedAtMs: null });
+  const activeRouteCoordsRef = useRef<[number, number][] | null>(null);
+  const lastOffRouteRecalcAtRef = useRef<number | null>(null);
 
   const [state, setState] = useState<UseRoadRouteState>(() => ({
     route:
@@ -48,6 +54,7 @@ export function useRoadRoute(
           }
         : null,
     loading: false,
+    recalculating: false,
     etaAvailable: false,
     fetchedAtMs: null,
     usingOfflineSavedRoute: false,
@@ -61,9 +68,12 @@ export function useRoadRoute(
   useEffect(() => {
     if (oLat === undefined || oLng === undefined || dLat === undefined || dLng === undefined) {
       lastFetchedRef.current = { origin: null, destination: null, fetchedAtMs: null };
+      activeRouteCoordsRef.current = null;
+      lastOffRouteRecalcAtRef.current = null;
       setState({
         route: null,
         loading: false,
+        recalculating: false,
         etaAvailable: false,
         fetchedAtMs: null,
         usingOfflineSavedRoute: false,
@@ -75,8 +85,21 @@ export function useRoadRoute(
     const destPt = { lat: dLat, lng: dLng };
     const nowMs = Date.now();
 
+    const offRouteEval =
+      throttleMovingOrigin && activeRouteCoordsRef.current
+        ? evaluateOffRouteRecalculation({
+            driverPoint: originPt,
+            routeCoordinates: activeRouteCoordsRef.current,
+            lastRecalcAtMs: lastOffRouteRecalcAtRef.current,
+            nowMs,
+            gpsAccuracyMeters,
+          })
+        : null;
+    const isOffRoute = Boolean(offRouteEval?.offRoute);
+
     if (
       throttleMovingOrigin &&
+      !isOffRoute &&
       !shouldRefreshRoadRouteEstimate({
         origin: originPt,
         destination: destPt,
@@ -87,6 +110,10 @@ export function useRoadRoute(
       })
     ) {
       return;
+    }
+
+    if (isOffRoute) {
+      lastOffRouteRecalcAtRef.current = nowMs;
     }
 
     const savedOffline =
@@ -101,6 +128,10 @@ export function useRoadRoute(
         destination: destPt,
       });
       if (offlineResolved.route) {
+        activeRouteCoordsRef.current =
+          offlineResolved.route.coordinates.length >= 2
+            ? offlineResolved.route.coordinates
+            : activeRouteCoordsRef.current;
         setState((prev) => ({
           route:
             offlineResolved.route ||
@@ -111,6 +142,7 @@ export function useRoadRoute(
               source: 'estimate',
             },
           loading: false,
+          recalculating: false,
           etaAvailable: false,
           fetchedAtMs: prev.fetchedAtMs,
           usingOfflineSavedRoute: offlineResolved.usingOfflineSavedRoute,
@@ -136,6 +168,7 @@ export function useRoadRoute(
             source: 'estimate',
           },
         loading: true,
+        recalculating: isOffRoute,
         etaAvailable:
           preserved.route?.source === 'road' &&
           preserved.route.durationMinutes !== null &&
@@ -146,10 +179,14 @@ export function useRoadRoute(
     });
 
     const timer = window.setTimeout(async () => {
-      const result = await fetchRoadRoute(originPt, destPt, controller.signal);
+      const result = await fetchRoadRoute(originPt, destPt, {
+        signal: controller.signal,
+        bypassCache: isOffRoute,
+      });
       if (!controller.signal.aborted) {
         const fetchedAtMs = Date.now();
         if (result.source === 'road' && result.coordinates.length >= 2) {
+          activeRouteCoordsRef.current = result.coordinates;
           if (rideId && stopPhase) {
             saveOfflineRideRoute({
               rideId,
@@ -166,6 +203,7 @@ export function useRoadRoute(
           setState({
             route: result,
             loading: false,
+            recalculating: false,
             etaAvailable: result.durationMinutes !== null,
             fetchedAtMs,
             usingOfflineSavedRoute: false,
@@ -196,19 +234,20 @@ export function useRoadRoute(
           return {
             route: preserved.route || result,
             loading: false,
+            recalculating: false,
             etaAvailable: false,
             fetchedAtMs: prev.fetchedAtMs,
             usingOfflineSavedRoute: preserved.usingOfflineSavedRoute,
           };
         });
       }
-    }, 250);
+    }, isOffRoute ? 100 : 250);
 
     return () => {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [oLat, oLng, dLat, dLng, throttleMovingOrigin, rideId, stopPhase]);
+  }, [oLat, oLng, dLat, dLng, throttleMovingOrigin, rideId, stopPhase, gpsAccuracyMeters]);
 
   return state;
 }

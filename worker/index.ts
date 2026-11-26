@@ -9,8 +9,10 @@
 import {
   buildFirebaseMonitoringReport,
   verifyFirebaseAdminBearer,
+  verifyFirebaseUserBearer,
   type ServerMonitoringEnv,
 } from '../src/services/cloudMonitoringServer';
+import { evaluateOneSignalPushAuthPolicy } from '../src/utils/securityPrivacy';
 
 interface WorkerEnv extends ServerMonitoringEnv {
   ASSETS: {
@@ -41,44 +43,6 @@ function jsonResponse(body: Record<string, unknown>, status = 200): Response {
   });
 }
 
-async function handleOneSignalSend(request: Request, env: WorkerEnv): Promise<Response> {
-  const appId = (env.ONESIGNAL_APP_ID || '').trim();
-  const restApiKey = (env.ONESIGNAL_REST_API_KEY || '').trim();
-
-  if (!appId || !restApiKey || appId === 'SEU_ONESIGNAL_APP_ID') {
-    return jsonResponse(
-      {
-        ok: false,
-        error:
-          'OneSignal não configurado no Cloudflare. Defina ONESIGNAL_APP_ID e ONESIGNAL_REST_API_KEY em Settings -> Variables and Secrets.',
-      },
-      503
-    );
-  }
-
-  let payload: OneSignalRequestBody;
-  try {
-    payload = (await request.json()) as OneSignalRequestBody;
-  } catch {
-    return jsonResponse({ ok: false, error: 'JSON inválido na requisição.' }, 400);
-  }
-
-  const title = typeof payload.title === 'string' ? payload.title.trim().slice(0, 120) : '';
-  const body = typeof payload.body === 'string' ? payload.body.trim().slice(0, 400) : '';
-  if (!title || !body) {
-    return jsonResponse({ ok: false, error: 'Informe title e body para enviar a notificação.' }, 400);
-  }
-
-  const externalIds = Array.isArray(payload.externalUserIds)
-    ? Array.from(
-        new Set(
-          payload.externalUserIds
-            .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
-            .map((id) => id.trim())
-        )
-      ).slice(0, 50)
-    : [];
-
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function toOneSignalUuid(input: string): string {
@@ -101,16 +65,64 @@ function toOneSignalUuid(input: string): string {
   return `${raw.slice(0, 8)}-${raw.slice(8, 12)}-4${raw.slice(13, 16)}-${variantNibble}${raw.slice(17, 20)}-${raw.slice(20, 32)}`;
 }
 
-  const privilegedEvents = new Set(['driver_approved', 'moderation_notice', 'broadcast']);
-  if (payload.eventType && privilegedEvents.has(payload.eventType)) {
-    const authResult = await verifyFirebaseAdminBearer(
-      request.headers.get('Authorization'),
-      env.FIREBASE_WEB_API_KEY
-    );
-    if (!authResult.ok) {
-      return jsonResponse({ ok: false, error: authResult.error }, authResult.status);
-    }
+async function handleOneSignalSend(request: Request, env: WorkerEnv): Promise<Response> {
+  let payload: OneSignalRequestBody = {};
+  try {
+    payload = (await request.json()) as OneSignalRequestBody;
+  } catch {
+    return jsonResponse({ ok: false, error: 'JSON inválido na requisição.' }, 400);
   }
+
+  const externalIds = Array.isArray(payload.externalUserIds)
+    ? Array.from(
+        new Set(
+          payload.externalUserIds
+            .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+            .map((id) => id.trim())
+        )
+      ).slice(0, 50)
+    : [];
+
+  const policy = evaluateOneSignalPushAuthPolicy({
+    eventType: payload.eventType,
+    targetAudience: payload.targetAudience,
+    targetRole: payload.targetRole,
+    externalUserIds: externalIds,
+  });
+  const authResult = policy.requireAdminAuth
+    ? await verifyFirebaseAdminBearer(
+        request.headers.get('Authorization'),
+        env.FIREBASE_WEB_API_KEY
+      )
+    : await verifyFirebaseUserBearer(
+        request.headers.get('Authorization'),
+        env.FIREBASE_WEB_API_KEY
+      );
+  if (!authResult.ok) {
+    return jsonResponse({ ok: false, error: authResult.error }, authResult.status);
+  }
+
+  const appId = (env.ONESIGNAL_APP_ID || '').trim();
+  const restApiKey = (env.ONESIGNAL_REST_API_KEY || '').trim();
+
+  if (!appId || !restApiKey || appId === 'SEU_ONESIGNAL_APP_ID') {
+    return jsonResponse(
+      {
+        ok: false,
+        error:
+          'OneSignal não configurado no Cloudflare. Defina ONESIGNAL_APP_ID e ONESIGNAL_REST_API_KEY em Settings -> Variables and Secrets.',
+      },
+      503
+    );
+  }
+
+  const title = typeof payload.title === 'string' ? payload.title.trim().slice(0, 120) : '';
+  const body = typeof payload.body === 'string' ? payload.body.trim().slice(0, 400) : '';
+  if (!title || !body) {
+    return jsonResponse({ ok: false, error: 'Informe title e body para enviar a notificação.' }, 400);
+  }
+
+  const privilegedEvents = new Set(['driver_approved', 'moderation_notice', 'broadcast']);
 
   const appUrl = new URL(request.url).origin;
 

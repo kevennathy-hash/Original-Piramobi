@@ -6,12 +6,16 @@
  * Dashboard -> Pages -> piramobi-beta -> Settings -> Environment Variables (Encrypted).
  */
 
-import { verifyFirebaseAdminBearer } from '../../../src/services/cloudMonitoringServer';
+import {
+  verifyFirebaseAdminBearer,
+  verifyFirebaseUserBearer,
+} from '../../../src/services/cloudMonitoringServer';
 import {
   buildOneSignalNotificationPayload,
   buildOneSignalTargetClause,
   resolveCanonicalAppUrl,
 } from '../../../src/services/oneSignalTargeting';
+import { evaluateOneSignalPushAuthPolicy } from '../../../src/utils/securityPrivacy';
 
 interface Env {
   ONESIGNAL_APP_ID?: string;
@@ -45,6 +49,32 @@ export const onRequestPost = async (context: {
   request: Request;
   env: Env;
 }): Promise<Response> => {
+  let payload: OneSignalRequestBody = {};
+  try {
+    payload = (await context.request.json()) as OneSignalRequestBody;
+  } catch {
+    return jsonResponse({ ok: false, error: 'JSON inválido na requisição.' }, 400);
+  }
+
+  const policy = evaluateOneSignalPushAuthPolicy({
+    eventType: payload.eventType,
+    targetAudience: payload.targetAudience,
+    targetRole: payload.targetRole,
+    externalUserIds: payload.externalUserIds,
+  });
+  const authResult = policy.requireAdminAuth
+    ? await verifyFirebaseAdminBearer(
+        context.request.headers.get('Authorization'),
+        context.env.FIREBASE_WEB_API_KEY
+      )
+    : await verifyFirebaseUserBearer(
+        context.request.headers.get('Authorization'),
+        context.env.FIREBASE_WEB_API_KEY
+      );
+  if (!authResult.ok) {
+    return jsonResponse({ ok: false, error: authResult.error }, authResult.status);
+  }
+
   const appId = (context.env.ONESIGNAL_APP_ID || '').trim();
   const restApiKey = (context.env.ONESIGNAL_REST_API_KEY || '').trim();
 
@@ -57,13 +87,6 @@ export const onRequestPost = async (context: {
       },
       503
     );
-  }
-
-  let payload: OneSignalRequestBody;
-  try {
-    payload = (await context.request.json()) as OneSignalRequestBody;
-  } catch {
-    return jsonResponse({ ok: false, error: 'JSON inválido na requisição.' }, 400);
   }
 
   const title = typeof payload.title === 'string' ? payload.title.trim().slice(0, 120) : '';
@@ -95,15 +118,6 @@ export const onRequestPost = async (context: {
   };
 
   const privilegedEvents = new Set(['driver_approved', 'moderation_notice', 'broadcast']);
-  if (payload.eventType && privilegedEvents.has(payload.eventType)) {
-    const authResult = await verifyFirebaseAdminBearer(
-      context.request.headers.get('Authorization'),
-      context.env.FIREBASE_WEB_API_KEY
-    );
-    if (!authResult.ok) {
-      return jsonResponse({ ok: false, error: authResult.error }, authResult.status);
-    }
-  }
 
   const targetClause = buildOneSignalTargetClause({
     externalUserIds: payload.externalUserIds,

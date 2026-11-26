@@ -10,6 +10,7 @@ if (typeof window !== 'undefined' && maplibreWorkerUrl) {
 }
 import {
   computeMapViewportPlan,
+  isPickupApproachPhase,
   type MapFocusPreference,
   type MapViewportPlan,
 } from '../utils/mapFraming';
@@ -41,9 +42,25 @@ interface OpenStreetMapViewProps {
   onRequestGps?: () => void;
   gpsSource?: 'gps' | 'default';
   prioritizePickupStop?: boolean;
+  followDriverCenter?: boolean;
   isFullScreen?: boolean;
   onToggleFullScreen?: () => void;
   heightClass?: string;
+}
+
+function isPickupApproachPhaseLabel(
+  rideStatus: RideStatus | null | undefined,
+  prioritizePickupStop: boolean
+): string {
+  if (isPickupApproachPhase(rideStatus)) {
+    return prioritizePickupStop
+      ? 'Centralizado · 1ª parada cliente'
+      : 'Centralizado · Indo ao embarque';
+  }
+  if (rideStatus === 'in_progress') {
+    return 'Centralizado · Navegação nas vias';
+  }
+  return 'Centralizado · Zoom nas vias';
 }
 
 function escapeHtml(raw: string): string {
@@ -246,6 +263,7 @@ export function OpenStreetMapView({
   onRequestGps,
   gpsSource = 'default',
   prioritizePickupStop = false,
+  followDriverCenter = false,
   isFullScreen = false,
   onToggleFullScreen,
   heightClass = 'h-[320px] lg:h-[520px]',
@@ -260,15 +278,40 @@ export function OpenStreetMapView({
   const leafletGroupRef = useRef<L.LayerGroup | null>(null);
   const previousDriverLocationRef = useRef<{ lat: number; lng: number } | null>(null);
   const appliedStyleKeyRef = useRef<string>('');
+  const lastCameraSigRef = useRef<string>('');
+  const autoRecenterTimerRef = useRef<number | null>(null);
 
   const [focusPreference, setFocusPreference] = useState<MapFocusPreference>('auto');
-  const [currentZoom, setCurrentZoom] = useState<number>(15);
+  const [isTemporarilyDetached, setIsTemporarilyDetached] = useState<boolean>(false);
+  const [recenterTick, setRecenterTick] = useState<number>(0);
+  const [currentZoom, setCurrentZoom] = useState<number>(() =>
+    followDriverCenter ? (isFullScreen ? 17.5 : 17) : 15
+  );
   const [mapStyle, setMapStyle] = useState<MapVisualStyle>('uber');
   const [is3DEnabled, setIs3DEnabled] = useState<boolean>(true);
   const [themeMode, setThemeMode] = useState<MapThemeMode>(readDocumentTheme);
   const [useLeafletFallback, setUseLeafletFallback] = useState<boolean>(
     () => !isWebGLAvailable()
   );
+
+  const triggerManualRecenter = useCallback(() => {
+    if (autoRecenterTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(autoRecenterTimerRef.current);
+      autoRecenterTimerRef.current = null;
+    }
+    setFocusPreference('auto');
+    setIsTemporarilyDetached(false);
+    setRecenterTick((t) => t + 1);
+    onRequestGps?.();
+  }, [onRequestGps]);
+
+  useEffect(() => {
+    return () => {
+      if (autoRecenterTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(autoRecenterTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (typeof document === 'undefined') return;
@@ -285,7 +328,14 @@ export function OpenStreetMapView({
 
   useEffect(() => {
     setFocusPreference('auto');
-  }, [rideStatus]);
+    setIsTemporarilyDetached(false);
+  }, [rideStatus, followDriverCenter, isFullScreen]);
+
+  // Whenever real driver location updates while followDriverCenter is enabled, re-lock centering
+  useEffect(() => {
+    if (!followDriverCenter) return;
+    setIsTemporarilyDetached(false);
+  }, [followDriverCenter, driverLocation?.lat, driverLocation?.lng, center.lat, center.lng]);
 
   const viewportPlan: MapViewportPlan = useMemo(
     () =>
@@ -299,6 +349,8 @@ export function OpenStreetMapView({
         approachRouteGeometry,
         focusPreference,
         prioritizePickupStop,
+        followDriverCenter,
+        isFullScreen,
       }),
     [
       center.lat,
@@ -314,6 +366,8 @@ export function OpenStreetMapView({
       approachRouteGeometry,
       focusPreference,
       prioritizePickupStop,
+      followDriverCenter,
+      isFullScreen,
     ]
   );
 
@@ -510,14 +564,20 @@ export function OpenStreetMapView({
       const initialStyleKey = `${mapStyle}:${themeMode}`;
       appliedStyleKeyRef.current = initialStyleKey;
 
+      const initialCenter: [number, number] =
+        viewportPlan.center && viewportPlan.center.length === 2
+          ? [viewportPlan.center[1], viewportPlan.center[0]]
+          : [center.lng, center.lat];
+      const initialZoom = viewportPlan.zoom ?? (followDriverCenter ? 17 : 15);
+
       const map = new maplibregl.Map({
         container: containerRef.current,
         style: selectOpenFreeMapStyleOrSpec({
           style: mapStyle,
           theme: themeMode,
         }) as maplibregl.MapOptions['style'],
-        center: [center.lng, center.lat],
-        zoom: 15,
+        center: initialCenter,
+        zoom: initialZoom,
         pitch: resolveMapCameraPitch({ is3DEnabled, zoomMode: viewportPlan.mode }),
         bearing: 0,
         attributionControl: false,
@@ -531,7 +591,22 @@ export function OpenStreetMapView({
       map.addControl(new maplibregl.NavigationControl({ showCompass: true }), 'bottom-right');
 
       map.on('zoomend', () => {
-        setCurrentZoom(Math.round(map.getZoom()));
+        setCurrentZoom(Number(map.getZoom().toFixed(1)));
+      });
+
+      map.on('dragstart', () => {
+        if (!followDriverCenter) return;
+        setIsTemporarilyDetached(true);
+        if (autoRecenterTimerRef.current !== null && typeof window !== 'undefined') {
+          window.clearTimeout(autoRecenterTimerRef.current);
+        }
+        if (typeof window !== 'undefined') {
+          autoRecenterTimerRef.current = window.setTimeout(() => {
+            setIsTemporarilyDetached(false);
+            setFocusPreference('auto');
+            setRecenterTick((t) => t + 1);
+          }, 3500);
+        }
       });
 
       map.on('error', (evt: maplibregl.Event & { error?: Error }) => {
@@ -704,32 +779,39 @@ export function OpenStreetMapView({
       zoomMode: viewportPlan.mode,
     });
 
-    if (viewportPlan.action === 'setView' && viewportPlan.center) {
-      map.easeTo({
-        center: [viewportPlan.center[1], viewportPlan.center[0]],
-        zoom: viewportPlan.zoom ?? 15.5,
-        pitch: targetPitch,
-        duration: 480,
-      });
-    } else if (
-      viewportPlan.action === 'fitBounds' &&
-      viewportPlan.boundsPoints &&
-      viewportPlan.boundsPoints.length >= 2
-    ) {
-      map.fitBounds(buildBoundsFromLatLngPoints(viewportPlan.boundsPoints), {
-        padding: {
-          top: 96,
-          bottom: 88,
-          left: 56,
-          right: 64,
-        },
-        maxZoom: viewportPlan.maxZoom,
-        pitch: targetPitch,
-        duration: 520,
-      });
-    }
+    const cameraSig =
+      viewportPlan.action === 'setView' && viewportPlan.center
+        ? `setView|${viewportPlan.mode}|${viewportPlan.center[0].toFixed(5)}|${viewportPlan.center[1].toFixed(5)}|${viewportPlan.zoom ?? 15.5}|${targetPitch}|${recenterTick}`
+        : `fitBounds|${viewportPlan.mode}|${(viewportPlan.boundsPoints || []).map(([la, ln]) => `${la.toFixed(4)},${ln.toFixed(4)}`).join(';')}|${viewportPlan.maxZoom}|${targetPitch}|${recenterTick}`;
 
-    setCurrentZoom(Math.round(map.getZoom()));
+    if (!isTemporarilyDetached && lastCameraSigRef.current !== cameraSig) {
+      lastCameraSigRef.current = cameraSig;
+      if (viewportPlan.action === 'setView' && viewportPlan.center) {
+        map.easeTo({
+          center: [viewportPlan.center[1], viewportPlan.center[0]],
+          zoom: viewportPlan.zoom ?? 15.5,
+          pitch: targetPitch,
+          duration: 420,
+        });
+      } else if (
+        viewportPlan.action === 'fitBounds' &&
+        viewportPlan.boundsPoints &&
+        viewportPlan.boundsPoints.length >= 2
+      ) {
+        map.fitBounds(buildBoundsFromLatLngPoints(viewportPlan.boundsPoints), {
+          padding: {
+            top: 96,
+            bottom: 88,
+            left: 56,
+            right: 64,
+          },
+          maxZoom: viewportPlan.maxZoom,
+          pitch: targetPitch,
+          duration: 520,
+        });
+      }
+      setCurrentZoom(Number((viewportPlan.zoom ?? map.getZoom()).toFixed(1)));
+    }
   }, [
     useLeafletFallback,
     center.lat,
@@ -745,6 +827,8 @@ export function OpenStreetMapView({
     viewportPlan,
     showUserGpsDot,
     is3DEnabled,
+    isTemporarilyDetached,
+    recenterTick,
     syncVectorRoutesAndMarkers,
   ]);
 
@@ -755,14 +839,32 @@ export function OpenStreetMapView({
     if (!useLeafletFallback || !containerRef.current || leafletMapRef.current) return;
 
     const map = L.map(containerRef.current, {
-      center: [center.lat, center.lng],
-      zoom: 15,
+      center: [
+        viewportPlan.center?.[0] ?? center.lat,
+        viewportPlan.center?.[1] ?? center.lng,
+      ],
+      zoom: viewportPlan.zoom ?? (followDriverCenter ? 17 : 15),
       zoomControl: true,
       attributionControl: true,
     });
 
     map.on('zoomend', () => {
-      setCurrentZoom(map.getZoom());
+      setCurrentZoom(Number(map.getZoom().toFixed(1)));
+    });
+
+    map.on('dragstart', () => {
+      if (!followDriverCenter) return;
+      setIsTemporarilyDetached(true);
+      if (autoRecenterTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(autoRecenterTimerRef.current);
+      }
+      if (typeof window !== 'undefined') {
+        autoRecenterTimerRef.current = window.setTimeout(() => {
+          setIsTemporarilyDetached(false);
+          setFocusPreference('auto');
+          setRecenterTick((t) => t + 1);
+        }, 3500);
+      }
     });
 
     const group = L.layerGroup().addTo(map);
@@ -809,20 +911,23 @@ export function OpenStreetMapView({
     const config = selectMapTileConfig({ style: mapStyle, theme: themeMode });
     const base = L.tileLayer(config.baseUrl, {
       attribution: config.attribution,
-      maxZoom: config.maxZoom,
+      maxNativeZoom: config.maxZoom,
+      maxZoom: 19,
     }).addTo(map);
     base.bringToBack();
     leafletBaseLayerRef.current = base;
 
     if (config.roadsOverlayUrl) {
       leafletRoadsLayerRef.current = L.tileLayer(config.roadsOverlayUrl, {
-        maxZoom: config.maxZoom,
+        maxNativeZoom: config.maxZoom,
+        maxZoom: 19,
         pane: 'overlayPane',
       }).addTo(map);
     }
     if (config.labelsOverlayUrl) {
       leafletLabelsLayerRef.current = L.tileLayer(config.labelsOverlayUrl, {
-        maxZoom: config.maxZoom,
+        maxNativeZoom: config.maxZoom,
+        maxZoom: 19,
         pane: 'overlayPane',
       }).addTo(map);
     }
@@ -963,21 +1068,28 @@ export function OpenStreetMapView({
       }).addTo(group);
     }
 
-    if (viewportPlan.action === 'setView' && viewportPlan.center) {
-      map.setView(viewportPlan.center, viewportPlan.zoom ?? 16, { animate: true });
-    } else if (
-      viewportPlan.action === 'fitBounds' &&
-      viewportPlan.boundsPoints &&
-      viewportPlan.boundsPoints.length >= 2
-    ) {
-      map.fitBounds(viewportPlan.boundsPoints, {
-        padding: viewportPlan.padding,
-        maxZoom: viewportPlan.maxZoom,
-        animate: true,
-      });
-    }
+    const cameraSig =
+      viewportPlan.action === 'setView' && viewportPlan.center
+        ? `setView|${viewportPlan.mode}|${viewportPlan.center[0].toFixed(5)}|${viewportPlan.center[1].toFixed(5)}|${viewportPlan.zoom ?? 16}|${recenterTick}`
+        : `fitBounds|${viewportPlan.mode}|${(viewportPlan.boundsPoints || []).map(([la, ln]) => `${la.toFixed(4)},${ln.toFixed(4)}`).join(';')}|${viewportPlan.maxZoom}|${recenterTick}`;
 
-    setCurrentZoom(map.getZoom());
+    if (!isTemporarilyDetached && lastCameraSigRef.current !== cameraSig) {
+      lastCameraSigRef.current = cameraSig;
+      if (viewportPlan.action === 'setView' && viewportPlan.center) {
+        map.setView(viewportPlan.center, viewportPlan.zoom ?? 16, { animate: true });
+      } else if (
+        viewportPlan.action === 'fitBounds' &&
+        viewportPlan.boundsPoints &&
+        viewportPlan.boundsPoints.length >= 2
+      ) {
+        map.fitBounds(viewportPlan.boundsPoints, {
+          padding: viewportPlan.padding,
+          maxZoom: viewportPlan.maxZoom,
+          animate: true,
+        });
+      }
+      setCurrentZoom(Number((viewportPlan.zoom ?? map.getZoom()).toFixed(1)));
+    }
   }, [
     useLeafletFallback,
     center.lat,
@@ -994,23 +1106,29 @@ export function OpenStreetMapView({
     showUserGpsDot,
     themeMode,
     mapStyle,
+    isTemporarilyDetached,
+    recenterTick,
   ]);
 
   const isCityFocused =
-    viewportPlan.mode === 'same_city_pickup' || viewportPlan.mode === 'same_city_route';
+    viewportPlan.mode === 'driver_street_follow' ||
+    viewportPlan.mode === 'same_city_pickup' ||
+    viewportPlan.mode === 'same_city_route';
 
   const statusBadgeText =
-    viewportPlan.mode === 'same_city_pickup'
-      ? prioritizePickupStop
-        ? '1ª parada · Indo até o cliente'
-        : 'Motorista próximo ao embarque'
-      : viewportPlan.mode === 'same_city_route'
-        ? routeSource === 'road'
-          ? 'Rota urbana traçada'
-          : 'Mapa urbano · Pirapemas - MA'
-        : routeSource === 'road'
-          ? 'Rota regional traçada'
-          : 'Pirapemas - MA';
+    viewportPlan.mode === 'driver_street_follow'
+      ? isPickupApproachPhaseLabel(rideStatus, prioritizePickupStop)
+      : viewportPlan.mode === 'same_city_pickup'
+        ? prioritizePickupStop
+          ? '1ª parada · Indo até o cliente'
+          : 'Motorista próximo ao embarque'
+        : viewportPlan.mode === 'same_city_route'
+          ? routeSource === 'road'
+            ? 'Rota urbana traçada'
+            : 'Mapa urbano · Pirapemas - MA'
+          : routeSource === 'road'
+            ? 'Rota regional traçada'
+            : 'Pirapemas - MA';
 
   const onlineStreetCount = onlineDrivers.filter((d) => d.online && d.gpsActive).length;
 
@@ -1067,9 +1185,11 @@ export function OpenStreetMapView({
         {viewportPlan.canToggleCityZoom && (
           <button
             type="button"
-            onClick={() =>
-              setFocusPreference(isCityFocused ? 'full_route' : 'same_city')
-            }
+            data-testid="map-zoom-mode-toggle"
+            onClick={() => {
+              setIsTemporarilyDetached(false);
+              setFocusPreference(isCityFocused ? 'full_route' : 'same_city');
+            }}
             className="min-h-[40px] px-3 rounded-xl bg-white/95 dark:bg-[#0F172A]/92 backdrop-blur-md border border-slate-900/12 dark:border-slate-700 text-xs font-semibold text-slate-900 dark:text-white flex items-center gap-1.5 shadow-md hover:bg-slate-100 dark:hover:bg-[#162133] transition-colors whitespace-nowrap"
           >
             {isCityFocused ? (
@@ -1080,22 +1200,43 @@ export function OpenStreetMapView({
             ) : (
               <>
                 <ZoomIn className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                <span>Zoom na cidade</span>
+                <span>{followDriverCenter ? 'Zoom nas vias' : 'Zoom na cidade'}</span>
               </>
             )}
           </button>
         )}
 
-        {onRequestGps && (
+        {followDriverCenter ? (
           <button
             type="button"
-            onClick={onRequestGps}
-            aria-label="Centralizar na minha localização GPS"
-            className="min-h-[40px] px-3 rounded-xl bg-white/95 dark:bg-[#0F172A]/92 backdrop-blur-md border border-slate-900/12 dark:border-slate-700 text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5 shadow-md hover:bg-slate-100 dark:hover:bg-[#162133] transition-colors whitespace-nowrap"
+            data-testid="map-recenter-driver-btn"
+            onClick={triggerManualRecenter}
+            aria-label="Centralizar mapa na minha posição"
+            className={`min-h-[40px] px-3 rounded-xl backdrop-blur-md border text-xs font-semibold flex items-center gap-1.5 shadow-md transition-colors whitespace-nowrap ${
+              isTemporarilyDetached || focusPreference === 'full_route'
+                ? 'bg-[#2563EB] border-[#2563EB] text-white'
+                : 'bg-white/95 dark:bg-[#0F172A]/92 border-emerald-500/45 text-emerald-700 dark:text-emerald-300 hover:bg-slate-100 dark:hover:bg-[#162133]'
+            }`}
           >
-            <Crosshair className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0" />
-            <span>{gpsSource === 'gps' ? 'GPS ativo' : 'Usar GPS'}</span>
+            <Crosshair className="w-4 h-4 shrink-0" />
+            <span>
+              {isTemporarilyDetached || focusPreference === 'full_route'
+                ? 'Centralizar'
+                : 'Centralizado'}
+            </span>
           </button>
+        ) : (
+          onRequestGps && (
+            <button
+              type="button"
+              onClick={onRequestGps}
+              aria-label="Centralizar na minha localização GPS"
+              className="min-h-[40px] px-3 rounded-xl bg-white/95 dark:bg-[#0F172A]/92 backdrop-blur-md border border-slate-900/12 dark:border-slate-700 text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5 shadow-md hover:bg-slate-100 dark:hover:bg-[#162133] transition-colors whitespace-nowrap"
+            >
+              <Crosshair className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0" />
+              <span>{gpsSource === 'gps' ? 'GPS ativo' : 'Usar GPS'}</span>
+            </button>
+          )
         )}
 
         {onToggleFullScreen && (

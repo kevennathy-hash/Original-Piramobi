@@ -27,6 +27,7 @@ import {
   advanceRideStatus,
   applyUserModerationPenalty,
   cancelRideRequest,
+  clearActiveDriverPresence,
   confirmCommissionPaymentAdmin,
   createBatchAdminNotifications,
   createNotificationRecord,
@@ -116,11 +117,15 @@ import type {
   Vehicle,
   VehicleCategory,
 } from './types';
+import { sanitizeDriverCoordinates } from './utils/rideResponseActions';
 import { showBrowserPushNotification } from './services/expoPush';
+import { clearRoutingInMemoryCaches } from './services/routingService';
 import {
   configureMedianStatusBar,
   isMedianApp,
   setMedianKeepScreenOn,
+  stopMedianBackgroundLocation,
+  syncMedianBackgroundLocation,
 } from './services/medianBridge';
 import {
   clearOneSignalUser,
@@ -191,6 +196,10 @@ import {
   formatVehicleSummary,
   getActiveDriverVehicle,
 } from './utils/vehicleSwitch';
+import {
+  clearSensitiveLocalCaches,
+  shouldExposeDriverPixKeyOnRide,
+} from './utils/securityPrivacy';
 
 export default function App() {
   const [initialSandboxBootstrap] = useState(() =>
@@ -943,6 +952,12 @@ export default function App() {
   const handleLogout = async () => {
     clearOneSignalUser();
     setMedianKeepScreenOn(false);
+    stopMedianBackgroundLocation();
+    if (envMode === 'firebase' && currentUser?.uid && currentUser.role === 'driver') {
+      await clearActiveDriverPresence(currentUser.uid).catch(() => {});
+    }
+    clearSensitiveLocalCaches();
+    clearRoutingInMemoryCaches();
     setAdminViewMode('admin');
     setSandboxAdminSession(false);
     if (envMode === 'firebase') {
@@ -1109,49 +1124,61 @@ export default function App() {
     const driverPixKey = sanitizePixKey(currentDriver.pixKey || '');
     const vehicleType: VehicleCategory =
       currentVehicle.vehicleType === 'moto' ? 'moto' : 'car';
+    const safeLocation = sanitizeDriverCoordinates(location);
 
     if (envMode === 'sandbox') {
-      let accepted = false;
-      let reason = '';
-      setSandbox((prev) => {
-        const target = prev.rides.find((r) => r.id === rideId);
-        if (
-          !target ||
-          (target.status !== 'searching_driver' && target.status !== 'requested') ||
-          target.driverId
-        ) {
-          reason =
-            'Esta corrida já foi aceita por outro motorista ou não está mais disponível.';
-          return prev;
-        }
-        if (!doesRideMatchDriverVehicle(target.vehicleType, currentVehicle.vehicleType)) {
-          reason = 'Esta corrida pertence a outra modalidade de veículo.';
-          return prev;
-        }
-        if (target.expiresAt && Date.now() >= target.expiresAt) {
-          const nowIso = new Date().toISOString();
-          reason =
-            'Solicitação cancelada automaticamente por falta de motorista dentro do tempo limite.';
-          return {
-            ...prev,
-            rides: prev.rides.map((r) =>
-              r.id === rideId
-                ? {
-                    ...r,
-                    status: 'cancelled' as RideStatus,
-                    cancelledBy: 'system' as const,
-                    cancelReason: formatNoDriverTimeoutReason(
-                      prev.settings.requestExpirationSeconds
-                    ),
-                    cancelledAt: nowIso,
-                    historyExpiresAt: computeRideHistoryExpiresAtIso(),
-                  }
-                : r
-            ),
-          };
-        }
-        accepted = true;
+      const target = sandbox.rides.find((r) => r.id === rideId);
+      if (
+        !target ||
+        (target.status !== 'searching_driver' && target.status !== 'requested') ||
+        target.driverId
+      ) {
+        return {
+          accepted: false,
+          reason: 'Esta corrida já foi aceita por outro motorista ou não está mais disponível.',
+        };
+      }
+      if (!doesRideMatchDriverVehicle(target.vehicleType, currentVehicle.vehicleType)) {
+        return {
+          accepted: false,
+          reason: 'Esta corrida pertence a outra modalidade de veículo.',
+        };
+      }
+      if (target.expiresAt && Date.now() >= target.expiresAt) {
         const nowIso = new Date().toISOString();
+        setSandbox((prev) => ({
+          ...prev,
+          rides: prev.rides.map((r) =>
+            r.id === rideId && (r.status === 'searching_driver' || r.status === 'requested') && !r.driverId
+              ? {
+                  ...r,
+                  status: 'cancelled' as RideStatus,
+                  cancelledBy: 'system' as const,
+                  cancelReason: formatNoDriverTimeoutReason(
+                    prev.settings.requestExpirationSeconds
+                  ),
+                  cancelledAt: nowIso,
+                  historyExpiresAt: computeRideHistoryExpiresAtIso(),
+                }
+              : r
+          ),
+        }));
+        return {
+          accepted: false,
+          reason: 'Solicitação cancelada automaticamente por falta de motorista dentro do tempo limite.',
+        };
+      }
+
+      const nowIso = new Date().toISOString();
+      setSandbox((prev) => {
+        const currentTarget = prev.rides.find((r) => r.id === rideId);
+        if (
+          !currentTarget ||
+          (currentTarget.status !== 'searching_driver' && currentTarget.status !== 'requested') ||
+          currentTarget.driverId
+        ) {
+          return prev;
+        }
         const updatedRides = prev.rides.map((r) =>
           r.id === rideId
             ? {
@@ -1159,7 +1186,9 @@ export default function App() {
                 driverId: currentUser.uid,
                 driverName: currentUser.name,
                 driverPhone: currentUser.phone,
-                driverPixKey,
+                driverPixKey: shouldExposeDriverPixKeyOnRide(r.paymentMethod)
+                  ? driverPixKey
+                  : undefined,
                 driverRating: currentDriver.rating,
                 vehicleInfo: {
                   vehicleType,
@@ -1169,7 +1198,7 @@ export default function App() {
                   plate: currentVehicle.plate,
                   year: currentVehicle.year,
                 },
-                driverLocation: location || { lat: r.origin.lat, lng: r.origin.lng },
+                driverLocation: safeLocation || { lat: r.origin.lat, lng: r.origin.lng },
                 status: 'accepted' as RideStatus,
                 acceptedAt: nowIso,
               }
@@ -1177,7 +1206,7 @@ export default function App() {
         );
         const passengerNotif: AppNotification = {
           id: generateSafeId('notif'),
-          userId: target.passengerId,
+          userId: currentTarget.passengerId,
           title: 'Motorista aceitou a corrida',
           body: `${currentUser.name} (${currentVehicle.brand} ${currentVehicle.model} · ${currentVehicle.plate}) aceitou sua corrida.`,
           type: 'ride_accepted',
@@ -1192,8 +1221,12 @@ export default function App() {
           notifications: [passengerNotif, ...prev.notifications],
         };
       });
-      return { accepted, reason: reason || undefined };
+      return { accepted: true };
     }
+
+    const fbTarget =
+      fbOpenRides.find((r) => r.id === rideId) ||
+      fbAdminRides.find((r) => r.id === rideId);
 
     const res = await acceptRideAtomic({
       rideId,
@@ -1201,21 +1234,26 @@ export default function App() {
       driverName: currentUser.name,
       driverPhone: currentUser.phone,
       driverPhotoURL: currentUser.photoURL,
-      driverPixKey,
+      driverPixKey:
+        fbTarget && !shouldExposeDriverPixKeyOnRide(fbTarget.paymentMethod)
+          ? ''
+          : driverPixKey,
       driverRating: currentDriver.rating,
       vehicle: currentVehicle,
-      driverLocation: location,
+      driverLocation: safeLocation,
     });
     if (res.accepted) {
-      const target = fbOpenRides.find((r) => r.id === rideId);
+      const target =
+        fbOpenRides.find((r) => r.id === rideId) ||
+        fbAdminRides.find((r) => r.id === rideId);
       if (target) {
-        await createNotificationRecord({
+        createNotificationRecord({
           userId: target.passengerId,
           title: 'Motorista aceitou a corrida',
           body: `${currentUser.name} aceitou sua solicitação.`,
           type: 'ride_accepted',
           rideId,
-        });
+        }).catch(() => {});
         dispatchOneSignalPush({
           eventType: 'ride_accepted',
           title: 'Motorista aceitou a corrida',
@@ -1235,7 +1273,12 @@ export default function App() {
         ...prev,
         rides: prev.rides.map((r) =>
           r.id === rideId
-            ? { ...r, declinedBy: [...(r.declinedBy || []), currentUser.uid] }
+            ? {
+                ...r,
+                declinedBy: r.declinedBy?.includes(currentUser.uid)
+                  ? r.declinedBy
+                  : [...(r.declinedBy || []), currentUser.uid],
+              }
             : r
         ),
       }));
@@ -2074,8 +2117,14 @@ export default function App() {
   ) => {
     if (!currentUser) return;
     if (online && !canDriverOperate(currentDriver, currentUser)) {
-      return;
+      throw new Error(
+        'Seu cadastro de motorista ainda não foi aprovado ou está temporariamente restrito.'
+      );
     }
+
+    const safeLocation = sanitizeDriverCoordinates(location);
+
+    syncMedianBackgroundLocation({ enabled: online, inActiveRide: false });
 
     if (envMode === 'sandbox') {
       setSandbox((prev) => ({
@@ -2086,9 +2135,11 @@ export default function App() {
                 ...d,
                 online,
                 available: online,
-                currentLocation: location
-                  ? { ...location, updatedAt: new Date().toISOString() }
-                  : d.currentLocation,
+                currentLocation: online
+                  ? safeLocation
+                    ? { ...safeLocation, updatedAt: new Date().toISOString() }
+                    : d.currentLocation
+                  : undefined,
                 updatedAt: new Date().toISOString(),
               }
             : d
@@ -2098,21 +2149,23 @@ export default function App() {
     }
     setMedianKeepScreenOn(online);
     updateDriverOnlinePushTag(online).catch(() => {});
-    await setDriverOnlineStatus(currentUser.uid, online, location);
-    if (location) {
+    await setDriverOnlineStatus(currentUser.uid, online, online ? safeLocation : undefined);
+    if (!online) {
+      await clearActiveDriverPresence(currentUser.uid).catch(() => {});
+    } else if (safeLocation) {
       const vehicleLabel = currentVehicle
         ? `${currentVehicle.brand} ${currentVehicle.model} · ${currentVehicle.color}`
         : 'Motorista PiraMobi';
-      await syncActiveDriverPresence({
+      syncActiveDriverPresence({
         uid: currentUser.uid,
         online,
         available: online,
         gpsActive: online && gpsActive,
-        lat: location.lat,
-        lng: location.lng,
+        lat: safeLocation.lat,
+        lng: safeLocation.lng,
         vehicleType: currentVehicle?.vehicleType || 'car',
         vehicleLabel,
-      });
+      }).catch(() => {});
     }
   };
 

@@ -8,7 +8,11 @@ export const SAME_CITY_RADIUS_KM = 15;
 
 export type MapFocusPreference = 'auto' | 'same_city' | 'full_route';
 
+export const DRIVER_STREET_INLINE_ZOOM = 17;
+export const DRIVER_STREET_FULLSCREEN_ZOOM = 17.5;
+
 export type ResolvedMapZoomMode =
+  | 'driver_street_follow'
   | 'same_city_pickup'
   | 'same_city_route'
   | 'full_route'
@@ -97,6 +101,8 @@ export function computeMapViewportPlan(params: {
   approachRouteGeometry?: [number, number][] | null;
   focusPreference?: MapFocusPreference;
   prioritizePickupStop?: boolean;
+  followDriverCenter?: boolean;
+  isFullScreen?: boolean;
 }): MapViewportPlan {
   const {
     center,
@@ -108,6 +114,8 @@ export function computeMapViewportPlan(params: {
     approachRouteGeometry,
     focusPreference = 'auto',
     prioritizePickupStop = false,
+    followDriverCenter = false,
+    isFullScreen = false,
   } = params;
 
   const isDriverInSameCity = isWithinSameCity(driverLocation, origin);
@@ -115,10 +123,29 @@ export function computeMapViewportPlan(params: {
   const isIntercityTrip = Boolean(origin && destination && !isLocalCityRoute);
   const isApproach = isPickupApproachPhase(rideStatus);
 
+  // Driver navigation mode: keep map continuously centered on driver at street-level zoom so streets/vias are clearly visible
+  if (followDriverCenter && focusPreference !== 'full_route') {
+    const driverAnchor = driverLocation || center;
+    return {
+      mode: 'driver_street_follow',
+      isDriverInSameCity,
+      isLocalCityRoute,
+      canToggleCityZoom: Boolean(origin && destination),
+      action: 'setView',
+      center: [driverAnchor.lat, driverAnchor.lng],
+      zoom: isFullScreen ? DRIVER_STREET_FULLSCREEN_ZOOM : DRIVER_STREET_INLINE_ZOOM,
+      maxZoom: 18,
+      padding: [40, 40],
+    };
+  }
+
   // User can toggle between same-city zoom and full route whenever pickup focus differs from full trip
   const canToggleCityZoom =
-    Boolean(origin && destination) &&
-    (isIntercityTrip ? isDriverInSameCity || (prioritizePickupStop && isApproach) : prioritizePickupStop && isApproach);
+    (followDriverCenter && Boolean(origin && destination)) ||
+    (Boolean(origin && destination) &&
+      (isIntercityTrip
+        ? isDriverInSameCity || (prioritizePickupStop && isApproach)
+        : prioritizePickupStop && isApproach));
 
   // Driver pickup-first mode: before passenger boards, point FIRST to customer pickup address
   if (prioritizePickupStop && isApproach && origin && focusPreference !== 'full_route') {

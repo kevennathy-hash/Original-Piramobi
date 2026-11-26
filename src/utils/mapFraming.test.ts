@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   computeMapViewportPlan,
+  DRIVER_STREET_FULLSCREEN_ZOOM,
+  DRIVER_STREET_INLINE_ZOOM,
   isWithinSameCity,
 } from './mapFraming';
 
@@ -139,4 +141,51 @@ test('prioritizePickupStop always focuses first on customer pickup address befor
     ),
     false
   );
+});
+
+test('followDriverCenter keeps driver centered at street zoom inline and fullscreen while preserving full_route toggle', () => {
+  const inlineDriverPlan = computeMapViewportPlan({
+    center: PIRAPEMAS_CENTRO,
+    origin: PIRAPEMAS_CENTRO,
+    destination: SAO_LUIS,
+    driverLocation: PIRAPEMAS_RODOVIARIA,
+    rideStatus: 'in_progress',
+    focusPreference: 'auto',
+    followDriverCenter: true,
+    isFullScreen: false,
+  });
+
+  assert.equal(inlineDriverPlan.mode, 'driver_street_follow');
+  assert.equal(inlineDriverPlan.action, 'setView');
+  assert.deepEqual(inlineDriverPlan.center, [PIRAPEMAS_RODOVIARIA.lat, PIRAPEMAS_RODOVIARIA.lng]);
+  assert.equal(inlineDriverPlan.zoom, DRIVER_STREET_INLINE_ZOOM);
+  assert.equal(inlineDriverPlan.canToggleCityZoom, true);
+
+  const fullScreenDriverPlan = computeMapViewportPlan({
+    center: PIRAPEMAS_CENTRO,
+    origin: PIRAPEMAS_CENTRO,
+    destination: SAO_LUIS,
+    driverLocation: null,
+    rideStatus: null,
+    focusPreference: 'auto',
+    followDriverCenter: true,
+    isFullScreen: true,
+  });
+
+  assert.equal(fullScreenDriverPlan.mode, 'driver_street_follow');
+  assert.deepEqual(fullScreenDriverPlan.center, [PIRAPEMAS_CENTRO.lat, PIRAPEMAS_CENTRO.lng]);
+  assert.equal(fullScreenDriverPlan.zoom, DRIVER_STREET_FULLSCREEN_ZOOM);
+
+  const previewFullRoute = computeMapViewportPlan({
+    center: PIRAPEMAS_CENTRO,
+    origin: PIRAPEMAS_CENTRO,
+    destination: SAO_LUIS,
+    driverLocation: PIRAPEMAS_RODOVIARIA,
+    rideStatus: 'in_progress',
+    focusPreference: 'full_route',
+    followDriverCenter: true,
+  });
+
+  assert.equal(previewFullRoute.mode, 'full_route');
+  assert.equal(previewFullRoute.canToggleCityZoom, true);
 });
