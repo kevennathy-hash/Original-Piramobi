@@ -108,6 +108,7 @@ import {
   isImportantNotification,
   sortNotificationsForDisplay,
 } from '../../utils/notifications';
+import { formatRideActionErrorBR } from '../../utils/rideResponseActions';
 import { maskPhoneBR, sanitizeSafeImageUrl } from '../../utils/securityPrivacy';
 
 export type PassengerTab = 'home' | 'history' | 'notifications' | 'profile';
@@ -374,6 +375,8 @@ export function PassengerWorkspace({
   // Cancel modal state
   const [cancelModalOpen, setCancelModalOpen] = useState(false);
   const [cancelReason, setCancelReason] = useState(PASSENGER_CANCEL_REASONS[0]);
+  const [cancellingRide, setCancellingRide] = useState(false);
+  const [cancelError, setCancelError] = useState<string | null>(null);
 
   // Rating modal state
   const [ratingRide, setRatingRide] = useState<Ride | null>(null);
@@ -712,9 +715,17 @@ export function PassengerWorkspace({
   };
 
   const handleConfirmCancel = async () => {
-    if (!activeRide) return;
-    await onCancelRide(activeRide.id, cancelReason);
-    setCancelModalOpen(false);
+    if (!activeRide || cancellingRide) return;
+    setCancelError(null);
+    setCancellingRide(true);
+    try {
+      await onCancelRide(activeRide.id, cancelReason);
+      setCancelModalOpen(false);
+    } catch (err) {
+      setCancelError(formatRideActionErrorBR(err, 'cancel'));
+    } finally {
+      setCancellingRide(false);
+    }
   };
 
   const handleConfirmRating = async (e: React.FormEvent) => {
@@ -1311,7 +1322,11 @@ export function PassengerWorkspace({
                   {activeRide.status !== 'in_progress' && (
                     <button
                       type="button"
-                      onClick={() => setCancelModalOpen(true)}
+                      data-testid="passenger-cancel-ride-btn"
+                      onClick={() => {
+                        setCancelError(null);
+                        setCancelModalOpen(true);
+                      }}
                       className="w-full min-h-[44px] rounded-xl border border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-300 text-sm font-semibold hover:bg-red-500/15 transition-colors flex items-center justify-center gap-2"
                     >
                       <XCircle className="w-4 h-4" />
@@ -2103,6 +2118,15 @@ export function PassengerWorkspace({
             <h3 className="font-display text-lg font-bold">
               Deseja cancelar a corrida?
             </h3>
+            {cancelError && (
+              <div
+                role="alert"
+                data-testid="passenger-cancel-error"
+                className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-600 dark:text-red-300"
+              >
+                {cancelError}
+              </div>
+            )}
             <div className="space-y-2">
               {PASSENGER_CANCEL_REASONS.map((reason) => (
                 <label
@@ -2114,6 +2138,7 @@ export function PassengerWorkspace({
                     name="passenger-cancel-reason"
                     checked={cancelReason === reason}
                     onChange={() => setCancelReason(reason)}
+                    disabled={cancellingRide}
                   />
                   <span>{reason}</span>
                 </label>
@@ -2122,17 +2147,23 @@ export function PassengerWorkspace({
             <div className="grid grid-cols-2 gap-3 pt-2">
               <button
                 type="button"
-                onClick={() => setCancelModalOpen(false)}
-                className="min-h-[44px] rounded-xl border pm-subcard text-sm font-semibold"
+                disabled={cancellingRide}
+                onClick={() => {
+                  setCancelError(null);
+                  setCancelModalOpen(false);
+                }}
+                className="min-h-[44px] rounded-xl border pm-subcard text-sm font-semibold disabled:opacity-50"
               >
                 Voltar
               </button>
               <button
                 type="button"
+                data-testid="passenger-confirm-cancel-btn"
+                disabled={cancellingRide}
                 onClick={handleConfirmCancel}
-                className="min-h-[44px] rounded-xl bg-red-600 text-white text-sm font-semibold hover:bg-red-700"
+                className="min-h-[44px] rounded-xl bg-red-600 text-white text-sm font-semibold hover:bg-red-700 disabled:opacity-60"
               >
-                Confirmar cancelamento
+                {cancellingRide ? 'Cancelando...' : 'Confirmar cancelamento'}
               </button>
             </div>
           </div>

@@ -90,7 +90,7 @@ export function buildRideAcceptPayload(params: {
     status: 'accepted',
   };
 
-  if (safePhoto) {
+  if (safePhoto && safePhoto.length <= 500) {
     payload.driverPhotoURL = safePhoto;
   }
   if (cleanPixKey) {
@@ -201,7 +201,7 @@ export function isOfflineOrNetworkError(error: unknown): boolean {
  */
 export function formatRideActionErrorBR(
   error: unknown,
-  action: 'accept' | 'decline' | 'online' = 'accept'
+  action: 'accept' | 'decline' | 'online' | 'cancel' = 'accept'
 ): string {
   const raw = extractRawErrorText(error).toLowerCase();
 
@@ -211,6 +211,9 @@ export function formatRideActionErrorBR(
     }
     if (action === 'decline') {
       return 'Sem conexão no momento. A recusa será sincronizada quando o sinal voltar.';
+    }
+    if (action === 'cancel') {
+      return 'Sem conexão estável para cancelar a corrida agora. Verifique sua internet e tente novamente.';
     }
     return 'Sem conexão com a internet para atualizar seu status online.';
   }
@@ -222,11 +225,16 @@ export function formatRideActionErrorBR(
     if (action === 'decline') {
       return 'Não foi possível recusar esta solicitação porque ela já foi encerrada ou seu perfil de motorista não tem permissão.';
     }
+    if (action === 'cancel') {
+      return 'Não foi possível cancelar esta corrida no servidor. Atualize a tela e tente novamente.';
+    }
     return 'Não foi possível ficar online. Verifique se seu cadastro de motorista está aprovado e com e-mail verificado.';
   }
 
   if (isRideUnavailableOrTerminalError(error)) {
-    return 'Esta corrida não está mais disponível.';
+    return action === 'cancel'
+      ? 'Esta corrida já foi encerrada ou não está mais ativa para cancelamento.'
+      : 'Esta corrida não está mais disponível.';
   }
 
   if (raw.includes('aborted') || raw.includes('failed-precondition')) {
@@ -242,6 +250,9 @@ export function formatRideActionErrorBR(
   }
   if (action === 'decline') {
     return 'Não foi possível recusar a corrida agora. Tente novamente.';
+  }
+  if (action === 'cancel') {
+    return 'Não foi possível cancelar a corrida agora. Tente novamente em instantes.';
   }
   return 'Não foi possível atualizar seu status de motorista.';
 }

@@ -324,6 +324,8 @@ export function DriverWorkspace({
   // Cancel modal
   const [cancelModalOpen, setCancelModalOpen] = useState(false);
   const [cancelReason, setCancelReason] = useState(DRIVER_CANCEL_REASONS[0]);
+  const [cancellingRide, setCancellingRide] = useState(false);
+  const [cancelError, setCancelError] = useState<string | null>(null);
 
   // Passenger rating modal (after ride completion)
   const [ratingRide, setRatingRide] = useState<Ride | null>(null);
@@ -1022,9 +1024,17 @@ export function DriverWorkspace({
   };
 
   const handleConfirmCancel = async () => {
-    if (!activeRide) return;
-    await onCancelRide(activeRide.id, cancelReason);
-    setCancelModalOpen(false);
+    if (!activeRide || cancellingRide) return;
+    setCancelError(null);
+    setCancellingRide(true);
+    try {
+      await onCancelRide(activeRide.id, cancelReason);
+      setCancelModalOpen(false);
+    } catch (err) {
+      setCancelError(formatRideActionErrorBR(err, 'cancel'));
+    } finally {
+      setCancellingRide(false);
+    }
   };
 
   const handleSaveCategoryVehicle = async (
@@ -1580,7 +1590,11 @@ export function DriverWorkspace({
                 <div className="grid grid-cols-2 gap-2.5">
                   <button
                     type="button"
-                    onClick={() => setCancelModalOpen(true)}
+                    data-testid="driver-cancel-ride-btn"
+                    onClick={() => {
+                      setCancelError(null);
+                      setCancelModalOpen(true);
+                    }}
                     className="min-h-[44px] rounded-xl border border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-300 text-xs font-semibold hover:bg-red-500/15 transition-colors flex items-center justify-center gap-1.5"
                   >
                     <XCircle className="w-4 h-4" />
@@ -2445,6 +2459,15 @@ export function DriverWorkspace({
         >
           <div className="pm-card border rounded-2xl max-w-md w-full p-6 space-y-4">
             <h3 className="font-display text-lg font-bold">Justificativa de cancelamento</h3>
+            {cancelError && (
+              <div
+                role="alert"
+                data-testid="driver-cancel-error"
+                className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-600 dark:text-red-300"
+              >
+                {cancelError}
+              </div>
+            )}
             <div className="space-y-2">
               {DRIVER_CANCEL_REASONS.map((reason) => (
                 <label
@@ -2456,6 +2479,7 @@ export function DriverWorkspace({
                     name="driver-cancel-reason"
                     checked={cancelReason === reason}
                     onChange={() => setCancelReason(reason)}
+                    disabled={cancellingRide}
                   />
                   <span>{reason}</span>
                 </label>
@@ -2464,17 +2488,23 @@ export function DriverWorkspace({
             <div className="grid grid-cols-2 gap-3 pt-2">
               <button
                 type="button"
-                onClick={() => setCancelModalOpen(false)}
-                className="min-h-[44px] rounded-xl border pm-subcard text-sm font-semibold"
+                disabled={cancellingRide}
+                onClick={() => {
+                  setCancelError(null);
+                  setCancelModalOpen(false);
+                }}
+                className="min-h-[44px] rounded-xl border pm-subcard text-sm font-semibold disabled:opacity-50"
               >
                 Voltar
               </button>
               <button
                 type="button"
+                data-testid="driver-confirm-cancel-btn"
+                disabled={cancellingRide}
                 onClick={handleConfirmCancel}
-                className="min-h-[44px] rounded-xl bg-red-600 text-white text-sm font-semibold hover:bg-red-700"
+                className="min-h-[44px] rounded-xl bg-red-600 text-white text-sm font-semibold hover:bg-red-700 disabled:opacity-60"
               >
-                Confirmar cancelamento
+                {cancellingRide ? 'Cancelando...' : 'Confirmar cancelamento'}
               </button>
             </div>
           </div>

@@ -201,6 +201,10 @@ test('formatRideActionErrorBR parses JSON-wrapped Firestore errors, offline stat
     'Esta corrida já foi encerrada ou aceita por outro motorista e não está mais disponível.'
   );
   assert.equal(isRideUnavailableOrTerminalError(closedRaceErr), true);
+
+  assert.match(formatRideActionErrorBR(permErr, 'cancel'), /cancelar/i);
+  assert.match(formatRideActionErrorBR(offlineJsonErr, 'cancel'), /conexão/i);
+  assert.match(formatRideActionErrorBR(notFoundErr, 'cancel'), /encerrada|cancelamento/i);
 });
 
 test('filterDriverOpenRides hides declined, optimistic-declined, expired, and mismatched rides', () => {
@@ -240,18 +244,23 @@ test('filterDriverOpenRides hides declined, optimistic-declined, expired, and mi
   assert.equal(offlineVisible.length, 0);
 });
 
-test('firestore.rules keeps helper lookup counts within Firestore limits and checks ride affectedKeys before lookups', () => {
+test('firestore.rules keeps helper lookup counts within limits, avoids null ternaries, and guards optional driverId and token claims', () => {
   const rulesText = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
+
+  assert.match(rulesText, /'email_verified' in request\.auth\.token/);
+  assert.match(rulesText, /'email' in request\.auth\.token/);
 
   const restrictedMatch = rulesText.match(/function isCallerRestricted\(\) \{[\s\S]*?\n    \}/);
   assert.ok(restrictedMatch, 'isCallerRestricted helper must exist');
   assert.equal((restrictedMatch[0].match(/\bexists\(/g) || []).length, 1);
   assert.equal((restrictedMatch[0].match(/\bget\(/g) || []).length, 1);
+  assert.equal(restrictedMatch[0].includes(': null'), false);
 
   const approvedMatch = rulesText.match(/function isDriverApproved\(driverId\) \{[\s\S]*?\n    \}/);
   assert.ok(approvedMatch, 'isDriverApproved helper must exist');
   assert.equal((approvedMatch[0].match(/\bexists\(/g) || []).length, 1);
   assert.equal((approvedMatch[0].match(/\bget\(/g) || []).length, 1);
+  assert.equal(approvedMatch[0].includes(': null'), false);
 
   const acceptBranchMatch = rulesText.match(
     /\/\/ Exclusive Driver Acceptance[\s\S]*?\/\/ Driver Declines Open Ride/
@@ -259,8 +268,30 @@ test('firestore.rules keeps helper lookup counts within Firestore limits and che
   assert.ok(acceptBranchMatch, 'Accept branch must exist in firestore.rules');
   const acceptText = acceptBranchMatch[0];
   assert.ok(
+    acceptText.indexOf("'driverId' in incoming()") < acceptText.indexOf('incoming().driverId =='),
+    'Accept branch must guard incoming().driverId before comparing to uid'
+  );
+  assert.ok(
     acceptText.indexOf('affectedKeys().hasOnly') < acceptText.indexOf('isDriverApproved('),
     'Accept branch must short-circuit affectedKeys before isDriverApproved'
+  );
+
+  const cancelBranchMatch = rulesText.match(
+    /\/\/ Passenger or Assigned Driver Cancels[\s\S]*?\/\/ Ride Expiration/
+  );
+  assert.ok(cancelBranchMatch, 'Cancel branch must exist in firestore.rules');
+  assert.ok(
+    cancelBranchMatch[0].includes("'driverId' in existing() && existing().driverId == request.auth.uid"),
+    'Cancel branch must guard existing().driverId'
+  );
+
+  const advanceBranchMatch = rulesText.match(
+    /\/\/ Assigned Driver Advances Ride Status[\s\S]*?\/\/ Assigned Driver Updates Location/
+  );
+  assert.ok(advanceBranchMatch, 'Advance branch must exist in firestore.rules');
+  assert.ok(
+    advanceBranchMatch[0].includes("'driverId' in existing()"),
+    'Advance branch must guard existing().driverId so unaccepted passenger cancel never crashes'
   );
 
   const declineBranchMatch = rulesText.match(

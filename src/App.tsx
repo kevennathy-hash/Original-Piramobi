@@ -552,14 +552,24 @@ export default function App() {
   // Active ride eligible for temporary chat in Firebase mode
   const fbActiveChatRide = useMemo(() => {
     if (!fbProfile) return null;
-    const pool = fbProfile.role === 'driver' ? fbDriverRides : fbPassengerRides;
+    const pool =
+      fbProfile.role === 'admin'
+        ? fbAdminRides
+        : fbProfile.role === 'driver'
+          ? fbDriverRides
+          : fbPassengerRides;
     return pool.find((r) => isRideChatAvailable(r)) || null;
-  }, [fbProfile, fbDriverRides, fbPassengerRides]);
+  }, [fbProfile, fbAdminRides, fbDriverRides, fbPassengerRides]);
 
   // Active ride requiring single-doc live GPS listener in Firebase mode
   const fbActiveTrackedRide = useMemo(() => {
     if (!fbProfile) return null;
-    const pool = fbProfile.role === 'driver' ? fbDriverRides : fbPassengerRides;
+    const pool =
+      fbProfile.role === 'admin'
+        ? fbAdminRides
+        : fbProfile.role === 'driver'
+          ? fbDriverRides
+          : fbPassengerRides;
     return (
       pool.find(
         (r) =>
@@ -571,7 +581,7 @@ export default function App() {
           r.status === 'in_progress'
       ) || null
     );
-  }, [fbProfile, fbDriverRides, fbPassengerRides]);
+  }, [fbProfile, fbAdminRides, fbDriverRides, fbPassengerRides]);
 
   // Attach single-doc rideTracking listener ONLY while an active tracked ride is running
   useEffect(() => {
@@ -1892,7 +1902,7 @@ export default function App() {
       });
       return;
     }
-    const cancelledRide = [...fbPassengerRides, ...fbDriverRides].find(
+    const cancelledRide = [...fbPassengerRides, ...fbDriverRides, ...fbAdminRides].find(
       (r) => r.id === rideId
     );
     const trackingMetrics = cancelledRide

@@ -977,7 +977,8 @@ export async function cancelRideRequest(params: {
     await updateDoc(doc(db, 'rides', params.rideId), payload);
     await deactivateRideLiveTracking({ rideId: params.rideId, status: 'cancelled' });
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+    console.error(`Firestore cancel error (${path}):`, error);
+    throw new Error(formatRideActionErrorBR(error, 'cancel'));
   }
 }
 
