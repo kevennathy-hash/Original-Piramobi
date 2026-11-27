@@ -73,15 +73,14 @@ import {
   sanitizePixKey,
 } from '../utils/rideEngine';
 import {
-  sanitizeSafeImageUrl,
-  shouldExposeDriverPixKeyOnRide,
-} from '../utils/securityPrivacy';
-import {
   NOTIFICATION_RETENTION_MS,
   RIDE_HISTORY_RETENTION_MS,
 } from '../utils/rideHistoryRetention';
 import {
+  buildRideAcceptPayload,
+  classifyAcceptPermissionDenied,
   formatRideActionErrorBR,
+  isPermissionDeniedError,
   sanitizeDriverCoordinates,
 } from '../utils/rideResponseActions';
 
@@ -560,7 +559,7 @@ export async function createRideRequest(params: {
     const payload: Record<string, unknown> = {
       id: rideId,
       passengerId: params.passengerId,
-      passengerName: params.passengerName.slice(0, 100),
+      passengerName: (params.passengerName || '').trim().slice(0, 100) || 'Passageiro',
       driverId: '',
       vehicleType,
       origin: {
@@ -615,9 +614,18 @@ export async function acceptRideAtomic(params: {
   driverLocation?: { lat: number; lng: number };
 }): Promise<{ accepted: boolean; reason?: string }> {
   const path = `rides/${params.rideId}`;
-  const safeDriverLocation = sanitizeDriverCoordinates(params.driverLocation);
+  const currentUid = auth.currentUser?.uid || '';
+  if (!currentUid || currentUid !== params.driverId) {
+    return {
+      accepted: false,
+      reason: 'Sua sessão de autenticação expirou. Faça login novamente para aceitar corridas.',
+    };
+  }
+
+  let txStage: 'tx_get' | 'tx_update' = 'tx_get';
   try {
     return await runTransaction(db, async (tx) => {
+      txStage = 'tx_get';
       const rideRef = doc(db, 'rides', params.rideId);
       const snap = await tx.get(rideRef);
       if (!snap.exists()) {
@@ -639,46 +647,59 @@ export async function acceptRideAtomic(params: {
           reason: 'Solicitação cancelada automaticamente por falta de motorista dentro do tempo limite.',
         };
       }
-      const vehicleType: VehicleCategory = params.vehicle.vehicleType === 'moto' ? 'moto' : 'car';
-      const fallbackOriginLocation = sanitizeDriverCoordinates(data.origin) || { lat: 0, lng: 0 };
-      const rawRating = typeof params.driverRating === 'number' && Number.isFinite(params.driverRating)
-        ? Math.min(5, Math.max(0, params.driverRating))
-        : 5.0;
-      const safePhoto = sanitizeSafeImageUrl(params.driverPhotoURL || '');
-      const includePixKey = shouldExposeDriverPixKeyOnRide(data.paymentMethod);
-      const cleanPixKey = includePixKey ? sanitizePixKey(params.driverPixKey || '') : '';
-      const rawYear = Number(params.vehicle.year);
-      const safeYear = Number.isFinite(rawYear) && rawYear >= 1995 && rawYear <= 2030
-        ? Math.round(rawYear)
-        : new Date().getFullYear();
-      const acceptUpdate: Record<string, unknown> = {
+
+      const scalarPayload = buildRideAcceptPayload({
         driverId: params.driverId,
-        driverName: (params.driverName || 'Motorista').trim().slice(0, 100) || 'Motorista',
-        driverPhone: (params.driverPhone || '').trim().slice(0, 25),
-        driverRating: rawRating,
-        vehicleInfo: {
-          vehicleType,
-          brand: (params.vehicle.brand || 'Veículo').trim().slice(0, 60) || 'Veículo',
-          model: (params.vehicle.model || 'Modelo').trim().slice(0, 60) || 'Modelo',
-          color: (params.vehicle.color || 'Padrão').trim().slice(0, 40) || 'Padrão',
-          plate: (params.vehicle.plate || 'SEMPLACA').trim().toUpperCase().slice(0, 10) || 'SEMPLACA',
-          year: safeYear,
-        },
-        driverLocation: safeDriverLocation || fallbackOriginLocation,
-        status: 'accepted',
+        driverName: params.driverName,
+        driverPhone: params.driverPhone,
+        driverPhotoURL: params.driverPhotoURL,
+        driverPixKey: params.driverPixKey,
+        driverRating: params.driverRating,
+        paymentMethod: data.paymentMethod,
+        vehicle: params.vehicle,
+        driverLocation: params.driverLocation,
+        fallbackOrigin: data.origin,
+      });
+
+      txStage = 'tx_update';
+      tx.update(rideRef, {
+        ...scalarPayload,
         acceptedAt: serverTimestamp(),
-      };
-      if (safePhoto) {
-        acceptUpdate.driverPhotoURL = safePhoto;
-      }
-      if (cleanPixKey) {
-        acceptUpdate.driverPixKey = cleanPixKey;
-      }
-      tx.update(rideRef, acceptUpdate);
+      });
       return { accepted: true };
     });
   } catch (error) {
-    console.error(`Firestore accept error (${path}):`, error);
+    console.error(`Firestore accept error (${path}, stage=${txStage}):`, error);
+    if (isPermissionDeniedError(error)) {
+      try {
+        const [driverSnap, userSnap] = await Promise.all([
+          getDoc(doc(db, 'drivers', params.driverId)).catch(() => null),
+          getDoc(doc(db, 'users', params.driverId)).catch(() => null),
+        ]);
+        const driverData = driverSnap?.exists() ? driverSnap.data() : null;
+        const userData = userSnap?.exists() ? userSnap.data() : null;
+        const userRestricted = Boolean(
+          userData &&
+            (userData.active === false ||
+              userData.moderationStatus === 'banned' ||
+              userData.moderationStatus === 'suspended' ||
+              userData.moderationStatus === 'temporarily_blocked')
+        );
+        return {
+          accepted: false,
+          reason: classifyAcceptPermissionDenied({
+            stage: txStage,
+            uidMatchesAuth: auth.currentUser?.uid === params.driverId,
+            driverDocExists: Boolean(driverSnap?.exists()),
+            driverApprovalStatus:
+              typeof driverData?.approvalStatus === 'string' ? driverData.approvalStatus : null,
+            userRestricted,
+          }),
+        };
+      } catch {
+        // Fallback below if diagnostic read fails
+      }
+    }
     return {
       accepted: false,
       reason: formatRideActionErrorBR(error, 'accept'),
@@ -694,6 +715,14 @@ export async function declineRideRequest(rideId: string, driverId: string): Prom
     });
   } catch (error) {
     console.error(`Firestore decline error (${path}):`, error);
+    if (isPermissionDeniedError(error)) {
+      const driverSnap = await getDoc(doc(db, 'drivers', driverId)).catch(() => null);
+      if (driverSnap?.exists() && driverSnap.data()?.approvalStatus === 'approved') {
+        throw new Error(
+          'Esta corrida já foi encerrada ou aceita por outro motorista e não está mais disponível.'
+        );
+      }
+    }
     throw new Error(formatRideActionErrorBR(error, 'decline'));
   }
 }

@@ -1,9 +1,29 @@
-import type { Ride, VehicleCategory } from '../types';
-import { doesRideMatchDriverVehicle } from './rideEngine';
+import type { PaymentMethod, Ride, Vehicle, VehicleCategory } from '../types';
+import { doesRideMatchDriverVehicle, sanitizePixKey } from './rideEngine';
+import { sanitizeSafeImageUrl, shouldExposeDriverPixKeyOnRide } from './securityPrivacy';
 
 export interface LatLngCoordinates {
   lat: number;
   lng: number;
+}
+
+export interface RideAcceptScalarPayload {
+  driverId: string;
+  driverName: string;
+  driverPhone: string;
+  driverRating: number;
+  vehicleInfo: {
+    vehicleType: VehicleCategory;
+    brand: string;
+    model: string;
+    color: string;
+    plate: string;
+    year: number;
+  };
+  driverLocation: LatLngCoordinates;
+  status: 'accepted';
+  driverPhotoURL?: string;
+  driverPixKey?: string;
 }
 
 /**
@@ -19,6 +39,65 @@ export function sanitizeDriverCoordinates(
   if (!Number.isFinite(lat) || !Number.isFinite(lng)) return undefined;
   if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return undefined;
   return { lat, lng };
+}
+
+/**
+ * Builds the sanitized Firestore update fields (excluding acceptedAt serverTimestamp)
+ * for exclusive ride acceptance, strictly matching firestore.rules affectedKeys allowlist.
+ */
+export function buildRideAcceptPayload(params: {
+  driverId: string;
+  driverName: string;
+  driverPhone: string;
+  driverPhotoURL?: string;
+  driverPixKey?: string;
+  driverRating?: number;
+  paymentMethod?: PaymentMethod | null;
+  vehicle: Vehicle;
+  driverLocation?: { lat?: unknown; lng?: unknown } | null;
+  fallbackOrigin?: { lat?: unknown; lng?: unknown } | null;
+}): RideAcceptScalarPayload {
+  const vehicleType: VehicleCategory = params.vehicle.vehicleType === 'moto' ? 'moto' : 'car';
+  const safeDriverLocation = sanitizeDriverCoordinates(params.driverLocation);
+  const safeOrigin = sanitizeDriverCoordinates(params.fallbackOrigin) || { lat: 0, lng: 0 };
+  const rawRating =
+    typeof params.driverRating === 'number' && Number.isFinite(params.driverRating)
+      ? Math.min(5, Math.max(0, params.driverRating))
+      : 5.0;
+  const safePhoto = sanitizeSafeImageUrl(params.driverPhotoURL || '');
+  const includePixKey = shouldExposeDriverPixKeyOnRide(params.paymentMethod);
+  const cleanPixKey = includePixKey ? sanitizePixKey(params.driverPixKey || '') : '';
+  const rawYear = Number(params.vehicle.year);
+  const safeYear =
+    Number.isFinite(rawYear) && rawYear >= 1995 && rawYear <= 2030
+      ? Math.round(rawYear)
+      : new Date().getFullYear();
+
+  const payload: RideAcceptScalarPayload = {
+    driverId: params.driverId.trim(),
+    driverName: (params.driverName || 'Motorista').trim().slice(0, 100) || 'Motorista',
+    driverPhone: (params.driverPhone || '').trim().slice(0, 25),
+    driverRating: rawRating,
+    vehicleInfo: {
+      vehicleType,
+      brand: (params.vehicle.brand || 'Veículo').trim().slice(0, 60) || 'Veículo',
+      model: (params.vehicle.model || 'Modelo').trim().slice(0, 60) || 'Modelo',
+      color: (params.vehicle.color || 'Padrão').trim().slice(0, 40) || 'Padrão',
+      plate: (params.vehicle.plate || 'SEMPLACA').trim().toUpperCase().slice(0, 10) || 'SEMPLACA',
+      year: safeYear,
+    },
+    driverLocation: safeDriverLocation || safeOrigin,
+    status: 'accepted',
+  };
+
+  if (safePhoto) {
+    payload.driverPhotoURL = safePhoto;
+  }
+  if (cleanPixKey) {
+    payload.driverPixKey = cleanPixKey;
+  }
+
+  return payload;
 }
 
 function extractRawErrorText(error: unknown): string {
@@ -47,6 +126,43 @@ function extractRawErrorText(error: unknown): string {
 }
 
 /**
+ * Returns true when an error is a Firestore security rules / permission-denied failure.
+ */
+export function isPermissionDeniedError(error: unknown): boolean {
+  const raw = extractRawErrorText(error).toLowerCase();
+  return (
+    raw.includes('permission-denied') ||
+    raw.includes('permission_denied') ||
+    raw.includes('insufficient permissions')
+  );
+}
+
+/**
+ * Distinguishes exact reasons when Firestore raises permission-denied during ride acceptance.
+ */
+export function classifyAcceptPermissionDenied(params: {
+  stage: 'tx_get' | 'tx_update';
+  uidMatchesAuth: boolean;
+  driverDocExists: boolean;
+  driverApprovalStatus?: string | null;
+  userRestricted?: boolean;
+}): string {
+  if (!params.uidMatchesAuth) {
+    return 'Sua sessão de autenticação expirou. Faça login novamente para aceitar corridas.';
+  }
+  if (params.userRestricted) {
+    return 'Sua conta está temporariamente restrita ou desativada no momento.';
+  }
+  if (!params.driverDocExists || params.driverApprovalStatus !== 'approved') {
+    return 'Seu cadastro de motorista ainda não está aprovado no servidor. Verifique a aba Perfil/Admin.';
+  }
+  if (params.stage === 'tx_get') {
+    return 'Outro motorista já aceitou esta corrida ou ela acabou de ser encerrada.';
+  }
+  return 'Não foi possível concluir o aceite desta corrida no servidor. Atualize as solicitações e tente novamente.';
+}
+
+/**
  * Returns true when an error indicates the ride already left the open queue
  * (e.g. accepted by another driver, cancelled, or deleted) so the UI should keep it hidden.
  */
@@ -57,7 +173,10 @@ export function isRideUnavailableOrTerminalError(error: unknown): boolean {
     raw.includes('not found') ||
     raw.includes('no document to update') ||
     raw.includes('já foi aceita') ||
-    raw.includes('não está mais disponível')
+    raw.includes('já foi encerrada') ||
+    raw.includes('encerrada ou não está mais disponível') ||
+    raw.includes('não está mais disponível') ||
+    raw.includes('corrida não encontrada')
   );
 }
 
@@ -96,11 +215,7 @@ export function formatRideActionErrorBR(
     return 'Sem conexão com a internet para atualizar seu status online.';
   }
 
-  if (
-    raw.includes('permission-denied') ||
-    raw.includes('permission_denied') ||
-    raw.includes('insufficient permissions')
-  ) {
+  if (isPermissionDeniedError(error)) {
     if (action === 'accept') {
       return 'Não foi possível aceitar esta corrida. Ela pode já ter sido encerrada ou seu cadastro de motorista ainda não está aprovado/verificado.';
     }
