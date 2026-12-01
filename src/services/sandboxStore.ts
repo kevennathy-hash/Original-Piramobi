@@ -15,6 +15,10 @@ import type {
   Ride,
   RideChatMessage,
   RideLiveTracking,
+  ScheduledTrip,
+  ScheduledTripBooking,
+  ScheduledTripChat,
+  ScheduledTripMessage,
   TariffSettings,
   UserProfile,
   UserRatingSummary,
@@ -31,6 +35,7 @@ import {
   partitionRidesByRetention,
 } from '../utils/rideHistoryRetention';
 import { migrateLegacyDefaultTariffSettings } from '../utils/rideEngine';
+import { toLocalDateInputValue } from '../utils/scheduledTrips';
 
 export interface SandboxState {
   users: UserProfile[];
@@ -39,6 +44,10 @@ export interface SandboxState {
   rides: Ride[];
   liveTrackings: Record<string, RideLiveTracking>;
   rideMessages: RideChatMessage[];
+  scheduledTrips: ScheduledTrip[];
+  scheduledTripBookings: ScheduledTripBooking[];
+  scheduledTripChats: ScheduledTripChat[];
+  scheduledTripMessages: ScheduledTripMessage[];
   notifications: AppNotification[];
   pushTokens: PushTokenRecord[];
   ratings: RatingRecord[];
@@ -214,6 +223,87 @@ function createSeedCommissions(now: Date): DriverCommissionRecord[] {
   ];
 }
 
+function createSeedScheduledTrips(now: Date): {
+  scheduledTrips: ScheduledTrip[];
+  scheduledTripBookings: ScheduledTripBooking[];
+  scheduledTripChats: ScheduledTripChat[];
+  scheduledTripMessages: ScheduledTripMessage[];
+} {
+  const nowMs = now.getTime();
+  const tomorrow = new Date(nowMs + 24 * 60 * 60 * 1000);
+  tomorrow.setHours(6, 30, 0, 0);
+  const inTwoDays = new Date(nowMs + 2 * 24 * 60 * 60 * 1000);
+  inTwoDays.setHours(14, 0, 0, 0);
+
+  const scheduledTrips: ScheduledTrip[] = [
+    {
+      id: 'sch_seed_001',
+      driverId: 'sandbox_driver_3',
+      driverName: 'Francisco Almeida',
+      driverRating: 5.0,
+      vehicleType: 'car',
+      vehicleInfo: {
+        vehicleType: 'car',
+        brand: 'Fiat',
+        model: 'Argo',
+        color: 'Branco',
+        plate: 'PIR9A12',
+        year: 2022,
+      },
+      originCity: 'Pirapemas - MA',
+      destinationCity: 'São Luís - MA',
+      departureDate: toLocalDateInputValue(tomorrow.getTime()),
+      departureTime: '06:30',
+      departureTimestamp: tomorrow.getTime(),
+      departureLocation: 'Praça da Matriz (ao lado da Rodoviária), Pirapemas - MA',
+      pricePerSeat: 75,
+      totalSeats: 4,
+      availableSeats: 3,
+      description: 'Viagem direta pela BR-135 com ar-condicionado e parada rápida em Itapecuru.',
+      additionalInfo: 'Bagagem de mão + 1 mala média por passageiro.',
+      status: 'partially_reserved',
+      createdAt: new Date(nowMs - 3 * 60 * 60 * 1000).toISOString(),
+      updatedAt: new Date(nowMs - 2 * 60 * 60 * 1000).toISOString(),
+    },
+    {
+      id: 'sch_seed_002',
+      driverId: 'sandbox_driver_1',
+      driverName: 'Carlos Eduardo Lima',
+      driverRating: 4.9,
+      vehicleType: 'car',
+      vehicleInfo: {
+        vehicleType: 'car',
+        brand: 'Chevrolet',
+        model: 'Onix Plus',
+        color: 'Preto',
+        plate: 'PIR2B45',
+        year: 2023,
+      },
+      originCity: 'Pirapemas - MA',
+      destinationCity: 'Itapecuru Mirim - MA',
+      departureDate: toLocalDateInputValue(inTwoDays.getTime()),
+      departureTime: '14:00',
+      departureTimestamp: inTwoDays.getTime(),
+      departureLocation: 'Posto São José (Centro), Pirapemas - MA',
+      pricePerSeat: 35,
+      totalSeats: 4,
+      availableSeats: 4,
+      description: 'Saída pontual no período da tarde com busca no endereço em Pirapemas.',
+      additionalInfo: 'Pagamento em Pix ou dinheiro ao motorista.',
+      status: 'available',
+      createdAt: new Date(nowMs - 90 * 60 * 1000).toISOString(),
+      updatedAt: new Date(nowMs - 90 * 60 * 1000).toISOString(),
+    },
+  ];
+
+  return {
+    scheduledTrips,
+    scheduledTripBookings: [],
+    scheduledTripChats: [],
+    scheduledTripMessages: [],
+  };
+}
+
 export function createInitialSandboxState(): SandboxState {
   const now = new Date();
   const oneHourAgoMs = now.getTime() - 60 * 60 * 1000;
@@ -228,6 +318,7 @@ export function createInitialSandboxState(): SandboxState {
     records: seedCommissions,
     now,
   });
+  const seedScheduled = createSeedScheduledTrips(now);
 
   return {
     users: [
@@ -461,6 +552,10 @@ export function createInitialSandboxState(): SandboxState {
     ],
     liveTrackings: {},
     rideMessages: [],
+    scheduledTrips: seedScheduled.scheduledTrips,
+    scheduledTripBookings: seedScheduled.scheduledTripBookings,
+    scheduledTripChats: seedScheduled.scheduledTripChats,
+    scheduledTripMessages: seedScheduled.scheduledTripMessages,
     notifications: [
       {
         id: 'notif_seed_1',
@@ -592,7 +687,39 @@ export function purgeExpiredSandboxData(
     }
   }
 
-  if (expiredRides.length === 0 && expiredNotifications.length === 0 && !trackingsChanged) {
+  const expiredTripIds = new Set<string>();
+  const keptScheduledTrips = (state.scheduledTrips || []).filter((t) => {
+    if (!t.historyExpiresAt) return true;
+    const expMs = new Date(t.historyExpiresAt).getTime();
+    if (!Number.isNaN(expMs) && expMs <= nowMs) {
+      expiredTripIds.add(t.id);
+      return false;
+    }
+    return true;
+  });
+
+  const expiredChatIds = new Set<string>();
+  const keptScheduledChats = (state.scheduledTripChats || []).filter((c) => {
+    if (expiredTripIds.has(c.tripId)) {
+      expiredChatIds.add(c.id);
+      return false;
+    }
+    if (!c.expiresAt) return true;
+    const expMs = new Date(c.expiresAt).getTime();
+    if (!Number.isNaN(expMs) && expMs <= nowMs) {
+      expiredChatIds.add(c.id);
+      return false;
+    }
+    return true;
+  });
+
+  if (
+    expiredRides.length === 0 &&
+    expiredNotifications.length === 0 &&
+    !trackingsChanged &&
+    expiredTripIds.size === 0 &&
+    expiredChatIds.size === 0
+  ) {
     return state;
   }
 
@@ -601,6 +728,14 @@ export function purgeExpiredSandboxData(
     rides: keptRides,
     liveTrackings: nextTrackings,
     rideMessages: state.rideMessages.filter((m) => !expiredIds.has(m.rideId)),
+    scheduledTrips: keptScheduledTrips,
+    scheduledTripBookings: (state.scheduledTripBookings || []).filter(
+      (b) => !expiredTripIds.has(b.tripId)
+    ),
+    scheduledTripChats: keptScheduledChats,
+    scheduledTripMessages: (state.scheduledTripMessages || []).filter(
+      (m) => !expiredTripIds.has(m.tripId) && !expiredChatIds.has(m.chatId)
+    ),
     notifications: keptNotifications,
   };
 }
@@ -615,6 +750,7 @@ export function loadSandboxState(): SandboxState {
     }
     const now = new Date();
     const seedCommissions = createSeedCommissions(now);
+    const seedScheduled = createSeedScheduledTrips(now);
     const driverCommissions =
       Array.isArray(parsed.driverCommissions) && parsed.driverCommissions.length > 0
         ? parsed.driverCommissions
@@ -641,6 +777,19 @@ export function loadSandboxState(): SandboxState {
           ? parsed.liveTrackings
           : {},
       rideMessages: Array.isArray(parsed.rideMessages) ? parsed.rideMessages : [],
+      scheduledTrips:
+        Array.isArray(parsed.scheduledTrips) && parsed.scheduledTrips.length > 0
+          ? parsed.scheduledTrips
+          : seedScheduled.scheduledTrips,
+      scheduledTripBookings: Array.isArray(parsed.scheduledTripBookings)
+        ? parsed.scheduledTripBookings
+        : [],
+      scheduledTripChats: Array.isArray(parsed.scheduledTripChats)
+        ? parsed.scheduledTripChats
+        : [],
+      scheduledTripMessages: Array.isArray(parsed.scheduledTripMessages)
+        ? parsed.scheduledTripMessages
+        : [],
       userRatings: Array.isArray(parsed.userRatings) ? parsed.userRatings : [],
       reports: Array.isArray(parsed.reports) ? parsed.reports : [],
       adminAuditLogs: Array.isArray(parsed.adminAuditLogs) ? parsed.adminAuditLogs : [],

@@ -2,6 +2,7 @@ import type { RoadRouteResult } from '../services/routingService';
 import type { GeoPointData } from '../types';
 import { calculateHaversineKm } from './rideEngine';
 import { createPersistentCache, simplifyRouteCoordinates } from './persistentCache';
+import { isDegenerateStraightLineGeometry } from './routeNavigation';
 
 export type RideRouteStopPhase = 'pickup' | 'destination';
 
@@ -31,7 +32,12 @@ export function saveOfflineRideRoute(params: {
   nowMs?: number;
 }): void {
   const { rideId, phase, route, nowMs = Date.now() } = params;
-  if (!rideId || route.source !== 'road' || !Array.isArray(route.coordinates) || route.coordinates.length < 2) {
+  if (
+    !rideId ||
+    route.source !== 'road' ||
+    !Array.isArray(route.coordinates) ||
+    isDegenerateStraightLineGeometry(route.coordinates)
+  ) {
     return;
   }
   offlineRideRouteStorage.set(
@@ -55,7 +61,11 @@ export function loadOfflineRideRoute(
 ): StoredOfflineRideRoute | null {
   if (!rideId) return null;
   const hit = offlineRideRouteStorage.get(buildKey(rideId, phase), nowMs);
-  if (!hit || !Array.isArray(hit.coordinates) || hit.coordinates.length < 2) {
+  if (
+    !hit ||
+    !Array.isArray(hit.coordinates) ||
+    isDegenerateStraightLineGeometry(hit.coordinates)
+  ) {
     return null;
   }
   return hit;
@@ -114,11 +124,18 @@ export function resolveOfflineResilientRoute(params: {
 } {
   const { liveRoute, fallbackStoredRoute, origin, destination } = params;
 
-  if (liveRoute && liveRoute.source === 'road' && liveRoute.coordinates.length >= 2) {
+  if (
+    liveRoute &&
+    liveRoute.source === 'road' &&
+    !isDegenerateStraightLineGeometry(liveRoute.coordinates)
+  ) {
     return { route: liveRoute, usingOfflineSavedRoute: false };
   }
 
-  if (fallbackStoredRoute && fallbackStoredRoute.coordinates.length >= 2) {
+  if (
+    fallbackStoredRoute &&
+    !isDegenerateStraightLineGeometry(fallbackStoredRoute.coordinates)
+  ) {
     const remainingCoords = sliceRemainingRouteFromDriver(
       fallbackStoredRoute.coordinates,
       origin

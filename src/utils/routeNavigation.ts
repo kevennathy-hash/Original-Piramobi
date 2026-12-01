@@ -345,3 +345,48 @@ export function evaluateOffRouteRecalculation(params: {
 
   return { offRoute: true, distanceToRouteMeters: dist, reason: 'off_route_threshold' };
 }
+
+export function calculatePolylineEndpointsMeters(
+  coordinates: [number, number][] | null | undefined
+): number {
+  if (!Array.isArray(coordinates) || coordinates.length < 2) return 0;
+  const [lat1, lng1] = coordinates[0];
+  const [lat2, lng2] = coordinates[coordinates.length - 1];
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const sinLat = Math.sin(dLat / 2);
+  const sinLng = Math.sin(dLng / 2);
+  const h =
+    sinLat * sinLat +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * sinLng * sinLng;
+  return 6_371_000 * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
+}
+
+/**
+ * Returns true when a polyline collapses into a single straight-line chord across >= minSpanMeters
+ * (e.g., 2 endpoints without intermediate street turns), preventing straight-line rendering on the map.
+ */
+export function isDegenerateStraightLineGeometry(
+  coordinates: [number, number][] | null | undefined,
+  minSpanMeters = 200
+): boolean {
+  if (!Array.isArray(coordinates) || coordinates.length < 2) return true;
+  const spanMeters = calculatePolylineEndpointsMeters(coordinates);
+  if (spanMeters < minSpanMeters) {
+    return false;
+  }
+
+  const distinct = new Set<string>();
+  for (const pt of coordinates) {
+    if (!Array.isArray(pt) || pt.length < 2) continue;
+    const lat = Number(pt[0]);
+    const lng = Number(pt[1]);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+    distinct.add(`${lat.toFixed(5)},${lng.toFixed(5)}`);
+    if (distinct.size >= 3) {
+      return false;
+    }
+  }
+  return true;
+}

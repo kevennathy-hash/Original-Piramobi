@@ -15,6 +15,11 @@ const IMPORTANT_NOTIFICATION_TYPES = new Set<AppNotification['type']>([
   'moderation_notice',
   'admin_broadcast',
   'commission_confirmed',
+  'scheduled_trip_booked',
+  'scheduled_trip_booking_cancelled',
+  'scheduled_trip_cancelled',
+  'scheduled_trip_started',
+  'scheduled_trip_chat',
 ]);
 
 export function isImportantNotification(notification: Pick<AppNotification, 'type'>): boolean {

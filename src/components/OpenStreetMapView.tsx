@@ -26,6 +26,7 @@ import {
   type MapThemeMode,
   type MapVisualStyle,
 } from '../utils/mapVisuals';
+import { isDegenerateStraightLineGeometry } from '../utils/routeNavigation';
 
 interface OpenStreetMapViewProps {
   center: { lat: number; lng: number };
@@ -331,15 +332,53 @@ export function OpenStreetMapView({
   }, []);
 
   useEffect(() => {
-    setFocusPreference('auto');
-    setIsTemporarilyDetached(false);
+    setFocusPreference((prev) => (prev === 'auto' ? prev : 'auto'));
+    setIsTemporarilyDetached((prev) => (prev ? false : prev));
   }, [rideStatus, followDriverCenter, isFullScreen]);
 
   // Whenever real driver location updates while followDriverCenter is enabled, re-lock centering
   useEffect(() => {
     if (!followDriverCenter) return;
-    setIsTemporarilyDetached(false);
+    setIsTemporarilyDetached((prev) => (prev ? false : prev));
   }, [followDriverCenter, driverLocation?.lat, driverLocation?.lng, center.lat, center.lng]);
+
+  const onlineDriversSig = useMemo(
+    () =>
+      onlineDrivers
+        .filter((d) => d.online && d.gpsActive)
+        .map(
+          (d) =>
+            `${d.uid}:${d.lat.toFixed(5)},${d.lng.toFixed(5)}:${d.vehicleType || ''}:${d.vehicleLabel || ''}`
+        )
+        .join('|'),
+    [onlineDrivers]
+  );
+
+  const originLat = origin?.lat;
+  const originLng = origin?.lng;
+  const originAddress = origin?.address;
+  const destLat = destination?.lat;
+  const destLng = destination?.lng;
+  const destAddress = destination?.address;
+  const driverLocLat = driverLocation?.lat;
+  const driverLocLng = driverLocation?.lng;
+
+  const safeRouteGeometry = useMemo(
+    () =>
+      Array.isArray(routeGeometry) && !isDegenerateStraightLineGeometry(routeGeometry)
+        ? routeGeometry
+        : null,
+    [routeGeometry]
+  );
+
+  const safeApproachRouteGeometry = useMemo(
+    () =>
+      Array.isArray(approachRouteGeometry) &&
+      !isDegenerateStraightLineGeometry(approachRouteGeometry)
+        ? approachRouteGeometry
+        : null,
+    [approachRouteGeometry]
+  );
 
   const viewportPlan: MapViewportPlan = useMemo(
     () =>
@@ -349,8 +388,8 @@ export function OpenStreetMapView({
         destination,
         driverLocation,
         rideStatus,
-        routeGeometry,
-        approachRouteGeometry,
+        routeGeometry: safeRouteGeometry,
+        approachRouteGeometry: safeApproachRouteGeometry,
         focusPreference,
         prioritizePickupStop,
         followDriverCenter,
@@ -366,8 +405,8 @@ export function OpenStreetMapView({
       driverLocation?.lat,
       driverLocation?.lng,
       rideStatus,
-      routeGeometry,
-      approachRouteGeometry,
+      safeRouteGeometry,
+      safeApproachRouteGeometry,
       focusPreference,
       prioritizePickupStop,
       followDriverCenter,
@@ -397,13 +436,13 @@ export function OpenStreetMapView({
       }
 
       const tripCoords: [number, number][] =
-        Array.isArray(routeGeometry) && routeGeometry.length >= 2
-          ? toLngLatCoordinates(routeGeometry)
+        safeRouteGeometry && safeRouteGeometry.length >= 2
+          ? toLngLatCoordinates(safeRouteGeometry)
           : [];
 
       const approachCoords: [number, number][] =
-        Array.isArray(approachRouteGeometry) && approachRouteGeometry.length >= 2
-          ? toLngLatCoordinates(approachRouteGeometry)
+        safeApproachRouteGeometry && safeApproachRouteGeometry.length >= 2
+          ? toLngLatCoordinates(safeApproachRouteGeometry)
           : [];
 
       const tripGeoJson: GeoJSON.FeatureCollection = {
@@ -543,7 +582,7 @@ export function OpenStreetMapView({
         map.setPaintProperty('piramobi-approach-casing', 'line-color', routeCasingColor);
       }
     },
-    [routeGeometry, approachRouteGeometry, rideStatus, viewportPlan.mode, themeMode, mapStyle]
+    [safeRouteGeometry, safeApproachRouteGeometry, rideStatus, viewportPlan.mode, themeMode, mapStyle]
   );
 
   const syncVectorRoutesRef = useRef(syncVectorRoutesAndMarkers);
@@ -586,7 +625,8 @@ export function OpenStreetMapView({
       map.addControl(new maplibregl.NavigationControl({ showCompass: true }), 'bottom-right');
 
       map.on('zoomend', () => {
-        setCurrentZoom(Number(map.getZoom().toFixed(1)));
+        const nextZoom = Number(map.getZoom().toFixed(1));
+        setCurrentZoom((prev) => (prev === nextZoom ? prev : nextZoom));
       });
 
       map.on('dragstart', () => {
@@ -678,9 +718,10 @@ export function OpenStreetMapView({
 
     const isApproachView =
       isPickupApproachPhase(rideStatus) || viewportPlan.mode === 'same_city_pickup';
-    const hasRoadPolyline = Array.isArray(routeGeometry) && routeGeometry.length >= 2;
-    const hasApproachPolyline =
-      Array.isArray(approachRouteGeometry) && approachRouteGeometry.length >= 2;
+    const hasRoadPolyline = Boolean(safeRouteGeometry && safeRouteGeometry.length >= 2);
+    const hasApproachPolyline = Boolean(
+      safeApproachRouteGeometry && safeApproachRouteGeometry.length >= 2
+    );
 
     if (origin) {
       const el = createHtmlElement(buildOriginPinHtml(origin.address));
@@ -734,10 +775,10 @@ export function OpenStreetMapView({
       const isAssignedMoto = assignedVehicleType === 'moto';
       const activePath =
         hasApproachPolyline && isApproachView
-          ? approachRouteGeometry
+          ? safeApproachRouteGeometry
           : hasRoadPolyline
-            ? routeGeometry
-            : approachRouteGeometry;
+            ? safeRouteGeometry
+            : safeApproachRouteGeometry;
       const heading = resolveVehicleHeading({
         current: driverLocation,
         previous: previousDriverLocationRef.current,
@@ -806,20 +847,27 @@ export function OpenStreetMapView({
           duration: 520,
         });
       }
-      setCurrentZoom(Number((viewportPlan.zoom ?? map.getZoom()).toFixed(1)));
+      const nextZoom = Number((viewportPlan.zoom ?? map.getZoom()).toFixed(1));
+      setCurrentZoom((prev) => (prev === nextZoom ? prev : nextZoom));
     }
   }, [
     useLeafletFallback,
     center.lat,
     center.lng,
-    origin,
-    destination,
-    driverLocation,
+    originLat,
+    originLng,
+    originAddress,
+    destLat,
+    destLng,
+    destAddress,
+    driverLocLat,
+    driverLocLng,
     assignedDriverId,
     assignedVehicleType,
-    onlineDrivers,
-    routeGeometry,
-    approachRouteGeometry,
+    onlineDriversSig,
+    rideStatus,
+    safeRouteGeometry,
+    safeApproachRouteGeometry,
     viewportPlan,
     showUserGpsDot,
     is3DEnabled,
@@ -845,7 +893,8 @@ export function OpenStreetMapView({
     });
 
     map.on('zoomend', () => {
-      setCurrentZoom(Number(map.getZoom().toFixed(1)));
+      const nextZoom = Number(map.getZoom().toFixed(1));
+      setCurrentZoom((prev) => (prev === nextZoom ? prev : nextZoom));
     });
 
     map.on('dragstart', () => {
@@ -941,16 +990,16 @@ export function OpenStreetMapView({
     const isApproachView =
       isPickupApproachPhase(rideStatus) || viewportPlan.mode === 'same_city_pickup';
 
-    const hasRoadPolyline = Array.isArray(routeGeometry) && routeGeometry.length >= 2;
-    if (hasRoadPolyline) {
-      L.polyline(routeGeometry, {
+    const hasRoadPolyline = Boolean(safeRouteGeometry && safeRouteGeometry.length >= 2);
+    if (hasRoadPolyline && safeRouteGeometry) {
+      L.polyline(safeRouteGeometry, {
         color: routeCasingColor,
         weight: 8.5,
         opacity: isApproachView ? 0.45 : 0.9,
         lineJoin: 'round',
         lineCap: 'round',
       }).addTo(group);
-      L.polyline(routeGeometry, {
+      L.polyline(safeRouteGeometry, {
         color: isDarkTiles || mapStyle === 'satellite' ? '#3B82F6' : '#1D4ED8',
         weight: 5,
         opacity: isApproachView ? 0.55 : 0.98,
@@ -959,17 +1008,18 @@ export function OpenStreetMapView({
       }).addTo(group);
     }
 
-    const hasApproachPolyline =
-      Array.isArray(approachRouteGeometry) && approachRouteGeometry.length >= 2;
-    if (hasApproachPolyline) {
-      L.polyline(approachRouteGeometry, {
+    const hasApproachPolyline = Boolean(
+      safeApproachRouteGeometry && safeApproachRouteGeometry.length >= 2
+    );
+    if (hasApproachPolyline && safeApproachRouteGeometry) {
+      L.polyline(safeApproachRouteGeometry, {
         color: routeCasingColor,
         weight: 8,
         opacity: 0.92,
         lineJoin: 'round',
         lineCap: 'round',
       }).addTo(group);
-      L.polyline(approachRouteGeometry, {
+      L.polyline(safeApproachRouteGeometry, {
         color: '#059669',
         weight: 4.5,
         opacity: 0.98,
@@ -1026,7 +1076,7 @@ export function OpenStreetMapView({
         current: driverLocation,
         previous: previousDriverLocationRef.current,
         target: isApproachView ? origin : destination || origin,
-        routePoints: hasApproachPolyline ? approachRouteGeometry : routeGeometry,
+        routePoints: hasApproachPolyline ? safeApproachRouteGeometry : safeRouteGeometry,
       });
       previousDriverLocationRef.current = driverLocation;
       L.marker([driverLocation.lat, driverLocation.lng], {
@@ -1072,20 +1122,27 @@ export function OpenStreetMapView({
           animate: true,
         });
       }
-      setCurrentZoom(Number((viewportPlan.zoom ?? map.getZoom()).toFixed(1)));
+      const nextZoom = Number((viewportPlan.zoom ?? map.getZoom()).toFixed(1));
+      setCurrentZoom((prev) => (prev === nextZoom ? prev : nextZoom));
     }
   }, [
     useLeafletFallback,
     center.lat,
     center.lng,
-    origin,
-    destination,
-    driverLocation,
+    originLat,
+    originLng,
+    originAddress,
+    destLat,
+    destLng,
+    destAddress,
+    driverLocLat,
+    driverLocLng,
     assignedDriverId,
     assignedVehicleType,
-    onlineDrivers,
-    routeGeometry,
-    approachRouteGeometry,
+    onlineDriversSig,
+    rideStatus,
+    safeRouteGeometry,
+    safeApproachRouteGeometry,
     viewportPlan,
     showUserGpsDot,
     themeMode,
@@ -1099,8 +1156,9 @@ export function OpenStreetMapView({
     viewportPlan.mode === 'same_city_pickup' ||
     viewportPlan.mode === 'same_city_route';
 
-  const hasApproachRoadPolyline =
-    Array.isArray(approachRouteGeometry) && approachRouteGeometry.length >= 2;
+  const hasApproachRoadPolyline = Boolean(
+    safeApproachRouteGeometry && safeApproachRouteGeometry.length >= 2
+  );
 
   const statusBadgeText =
     viewportPlan.mode === 'driver_street_follow'

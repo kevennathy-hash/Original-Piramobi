@@ -166,8 +166,8 @@ export function LegalDocumentPage({
                   Os pagamentos das corridas são acertados diretamente entre passageiro e motorista
                   em <strong className="text-[var(--pm-text)]">Dinheiro ou Pix</strong>. O PiraMobi
                   não coleta senhas bancárias nem dados de cartão de crédito, e nunca vende dados a
-                  terceiros. As comunicações utilizam conexão criptografada (HTTPS/TLS) e controle de
-                  acesso autenticado por função.
+                  terceiros. As comunicações utilizam conexão criptografada (HTTPS/TLS), controle de
+                  acesso autenticado por função e isolamento rigoroso por participante da corrida.
                 </p>
               </section>
 

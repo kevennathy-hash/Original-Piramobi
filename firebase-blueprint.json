@@ -160,6 +160,9 @@
         "body": { "type": "string", "minLength": 1, "maxLength": 400 },
         "type": { "type": "string", "maxLength": 60 },
         "rideId": { "type": "string", "maxLength": 128 },
+        "scheduledTripId": { "type": "string", "maxLength": 128 },
+        "scheduledBookingId": { "type": "string", "maxLength": 128 },
+        "scheduledChatId": { "type": "string", "maxLength": 128 },
         "read": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "expiresAt": { "type": "string", "format": "date-time" }
@@ -206,6 +209,7 @@
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "averageRating": { "type": "number" },
         "totalRatings": { "type": "number" },
+        "lastRatingId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "averageRating", "totalRatings", "updatedAt"]
@@ -420,6 +424,144 @@
         "grossTotal", "commissionRateSnapshot", "commissionTotal", "paidCommissionTotal",
         "awaitingConfirmationTotal", "pendingCommissionTotal", "netTotal", "updatedAt"
       ]
+    },
+    "ScheduledTrip": {
+      "title": "ScheduledTrip",
+      "description": "Viagem agendada intermunicipal publicada por motorista aprovado (máximo 4 simultâneas, até 7 dias).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "driverId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "driverName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "driverPhotoURL": { "type": "string", "maxLength": 500 },
+        "driverRating": { "type": "number" },
+        "vehicleType": { "type": "string", "enum": ["car", "moto"] },
+        "vehicleInfo": { "type": "object" },
+        "originCity": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "destinationCity": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "departureDate": { "type": "string", "pattern": "^20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$" },
+        "departureTime": { "type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$" },
+        "departureTimestamp": { "type": "number" },
+        "departureAt": { "type": "string", "format": "date-time" },
+        "departureLocation": { "type": "string", "minLength": 3, "maxLength": 240 },
+        "pricePerSeat": { "type": "number" },
+        "totalSeats": { "type": "number" },
+        "availableSeats": { "type": "number" },
+        "description": { "type": "string", "maxLength": 500 },
+        "additionalInfo": { "type": "string", "maxLength": 500 },
+        "status": {
+          "type": "string",
+          "enum": ["available", "partially_reserved", "full", "in_progress", "completed", "cancelled", "expired"]
+        },
+        "cancelReason": { "type": "string", "maxLength": 240 },
+        "cancelledAt": { "type": "string", "format": "date-time" },
+        "startedAt": { "type": "string", "format": "date-time" },
+        "completedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "historyExpiresAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id", "driverId", "driverName", "vehicleType", "originCity", "destinationCity",
+        "departureDate", "departureTime", "departureTimestamp", "departureAt",
+        "departureLocation", "pricePerSeat", "totalSeats", "availableSeats", "status",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "ScheduledTripBooking": {
+      "title": "ScheduledTripBooking",
+      "description": "Reserva privada de vaga em viagem agendada (visível apenas para o passageiro titular, motorista da viagem e administrador).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tripId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "driverId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "passengerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "passengerName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "passengerPhotoURL": { "type": "string", "maxLength": 500 },
+        "passengerPhone": { "type": "string", "maxLength": 25 },
+        "pickupAddress": { "type": "string", "minLength": 5, "maxLength": 240 },
+        "pickupReference": { "type": "string", "maxLength": 180 },
+        "pickupNotes": { "type": "string", "maxLength": 300 },
+        "seatsReserved": { "type": "number" },
+        "pricePerSeat": { "type": "number" },
+        "tripOriginCity": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "tripDestinationCity": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "tripDepartureDate": { "type": "string", "maxLength": 20 },
+        "tripDepartureTime": { "type": "string", "maxLength": 10 },
+        "tripDepartureTimestamp": { "type": "number" },
+        "tripDepartureLocation": { "type": "string", "minLength": 3, "maxLength": 240 },
+        "driverName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "driverPhotoURL": { "type": "string", "maxLength": 500 },
+        "driverRating": { "type": "number" },
+        "vehicleInfo": { "type": "object" },
+        "status": { "type": "string", "enum": ["confirmed", "cancelled", "completed"] },
+        "cancelReason": { "type": "string", "maxLength": 240 },
+        "cancelledBy": { "type": "string", "enum": ["passenger", "driver", "admin", "system"] },
+        "cancelledAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id", "tripId", "driverId", "passengerId", "passengerName", "pickupAddress",
+        "seatsReserved", "pricePerSeat", "tripOriginCity", "tripDestinationCity",
+        "tripDepartureDate", "tripDepartureTime", "tripDepartureTimestamp",
+        "tripDepartureLocation", "driverName", "status", "createdAt", "updatedAt"
+      ]
+    },
+    "ScheduledTripChat": {
+      "title": "ScheduledTripChat",
+      "description": "Sala individual privada e temporária entre motorista e um passageiro reservado.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tripId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "bookingId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "driverId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "driverName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "passengerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "passengerName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "tripOriginCity": { "type": "string", "maxLength": 120 },
+        "tripDestinationCity": { "type": "string", "maxLength": 120 },
+        "tripDepartureDate": { "type": "string", "maxLength": 20 },
+        "tripDepartureTime": { "type": "string", "maxLength": 10 },
+        "status": { "type": "string", "enum": ["active", "closed"] },
+        "lastMessageText": { "type": "string", "maxLength": 400 },
+        "lastMessageAt": { "type": "string", "format": "date-time" },
+        "lastMessageSenderId": { "type": "string", "maxLength": 128 },
+        "unreadByDriver": { "type": "number" },
+        "unreadByPassenger": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id", "tripId", "bookingId", "driverId", "driverName", "passengerId", "passengerName",
+        "tripOriginCity", "tripDestinationCity", "tripDepartureDate", "tripDepartureTime",
+        "status", "unreadByDriver", "unreadByPassenger", "createdAt", "updatedAt"
+      ]
+    },
+    "ScheduledTripMessage": {
+      "title": "ScheduledTripMessage",
+      "description": "Mensagem de chat temporário vinculada a uma reserva em viagem agendada.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "chatId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tripId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "bookingId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "driverId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "passengerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "senderRole": { "type": "string", "enum": ["passenger", "driver"] },
+        "text": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id", "chatId", "tripId", "bookingId", "driverId", "passengerId",
+        "senderId", "senderName", "senderRole", "text", "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -486,6 +628,22 @@
     "/driverMonthlyStatements/{statementId}": {
       "schema": { "$ref": "#/entities/DriverMonthlyStatement" },
       "description": "Fechamentos mensais consolidados por motorista e competência (YYYY-MM)."
+    },
+    "/scheduledTrips/{tripId}": {
+      "schema": { "$ref": "#/entities/ScheduledTrip" },
+      "description": "Viagens agendadas intermunicipais publicadas pelos motoristas (sem dados de passageiros)."
+    },
+    "/scheduledTripBookings/{bookingId}": {
+      "schema": { "$ref": "#/entities/ScheduledTripBooking" },
+      "description": "Reservas individuais privadas de passageiros em viagens agendadas."
+    },
+    "/scheduledTripChats/{chatId}": {
+      "schema": { "$ref": "#/entities/ScheduledTripChat" },
+      "description": "Salas individuais privadas de chat temporário entre motorista e passageiro reservado."
+    },
+    "/scheduledTripMessages/{messageId}": {
+      "schema": { "$ref": "#/entities/ScheduledTripMessage" },
+      "description": "Mensagens temporárias de chat das viagens agendadas."
     }
   }
 }

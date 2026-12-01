@@ -110,14 +110,23 @@ export function useRoadRoute(
       lastFetchedRef.current = { origin: null, destination: null, fetchedAtMs: null };
       activeRouteCoordsRef.current = null;
       lastOffRouteRecalcAtRef.current = null;
-      setState({
-        route: null,
-        loading: false,
-        recalculating: false,
-        etaAvailable: false,
-        fetchedAtMs: null,
-        usingOfflineSavedRoute: false,
-      });
+      setState((prev) =>
+        prev.route === null &&
+        !prev.loading &&
+        !prev.recalculating &&
+        !prev.etaAvailable &&
+        prev.fetchedAtMs === null &&
+        !prev.usingOfflineSavedRoute
+          ? prev
+          : {
+              route: null,
+              loading: false,
+              recalculating: false,
+              etaAvailable: false,
+              fetchedAtMs: null,
+              usingOfflineSavedRoute: false,
+            }
+      );
       return;
     }
 

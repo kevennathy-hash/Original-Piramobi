@@ -1,92 +1,47 @@
 # Security Summary
 
-**Reviewed Files**: 14
-**Issues Resolved**: 6
+A full-stack security, privacy, and reliability audit of **PiraMobi Beta** (React SPA, Express backend API, Cloudflare Worker edge runtime, and Firebase Firestore Security Rules) identified and resolved the following risks:
 
-### Issues Resolved
-| Area | File | Line | What Was Happening | Impact | Status | How It Was Fixed |
-|---|---|---|---|---|---|---|
-| Unauthenticated Push Relay | `server.ts` | 129 | `POST /api/push/send` forwarded Expo push tokens without verifying caller identity. | High | Fixed | Enforced `verifyFirebaseUserBearer` on every request so only signed-in users can relay push notifications. |
-| Conditional Auth Bypass on OneSignal Push | `server.ts` / `worker/index.ts` / `functions/api/onesignal/send.ts` | 203 / 105 / 48 | Unauthenticated callers or forged `Authorization` omissions could dispatch broadcast or approval pushes when `Authorization` was omitted. | High | Fixed | Removed conditional bypasses and routed all requests through `evaluateOneSignalPushAuthPolicy`, enforcing `verifyFirebaseUserBearer` on ride pushes and `verifyFirebaseAdminBearer` on admin broadcasts, approvals, and moderation notices before reading config state. |
-| Admin Verification Claim Check | `src/services/cloudMonitoringServer.ts` | 107 | Admin token verification checked the email address without asserting `emailVerified === true`. | Medium | Fixed | Updated `verifyFirebaseAdminBearer` to require `userCheck.emailVerified === true` alongside exact admin email match, matching Firestore rules. |
-| Unvalidated External Image Scheme | `src/features/passenger/PassengerWorkspace.tsx` / `src/services/firestoreService.ts` | 1105 / 326 | `driverPhotoURL` was stored and rendered directly into `<img src>` without validating the URL protocol. | Medium | Fixed | Added `sanitizeSafeImageUrl` to allow only `https:` or `http:` image URLs, rejecting unsafe schemes such as `javascript:` or `data:` with an initials fallback. |
-| Unnecessary Payment Key & Presence Exposure | `src/App.tsx` / `src/services/firestoreService.ts` | 1170 / 331 | Driver Pix key could remain attached on cash rides, and `activeDrivers/{uid}` was only flagged offline instead of deleted on sign-out/offline shift end. | Medium | Fixed | Gated `driverPixKey` strictly to `paymentMethod === 'pix'` via `shouldExposeDriverPixKeyOnRide` and deleted `activeDrivers/{uid}` via `clearActiveDriverPresence` / `setDriverOnlineStatus(uid, false)`. |
-| PII Visibility & Stale Local Caches | `src/features/driver/DriverWorkspace.tsx` / `src/features/passenger/PassengerWorkspace.tsx` / `src/App.tsx` | 1624 / 1152 / 940 | Full passenger names appeared on unaccepted ride cards, full driver phone numbers rendered unmasked by default, and local caches persisted after logout. | Low | Fixed | Masked unaccepted passenger names (`formatDisplayFirstNameInitial`), masked driver phone numbers behind a `Mostrar`/`Ocultar` toggle (`maskPhoneBR`), and cleared sensitive caches (`clearSensitiveLocalCaches`, `clearRoutingInMemoryCaches`) on logout. |
+1. **Cross-User Notification Injection (`firestore.rules` — High)**
+   - **Risk:** `allow create` on `/notifications/{notificationId}` allowed any authenticated user to insert notification documents targeting arbitrary `userId` values, enabling spam or social-engineering spoofing.
+   - **Fix:** Tightened `allow create` in `/firestore.rules` with `isRideCounterpartyForNotification(rideId, userId)` so non-admin callers may only create notifications for themselves or for the verified passenger/driver counterparty of an existing ride they participate in.
 
-### Safeguards Verified
-| Area | File | How It's Protected |
-|---|---|---|
-| Firestore Access Control | `firestore.rules` | Enforces participant-only access on `rides`, `rideChat`, and `rideTracking`, field allowlists (`hasOnly`), and verified-email admin checks (`email_verified == true`). |
-| Server Security Headers | `server.ts` | Applies `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, and `Permissions-Policy: geolocation=(self), microphone=(), camera=()` across responses. |
-| CSV Formula Sanitization | `src/utils/driverFinance.ts` | Escapes spreadsheet control prefixes (`=`, `+`, `-`, `@`, tab, carriage return) in exported driver financial ledger CSV files. |
-| Server-Only Secrets | `server.ts` / `worker/index.ts` | Keeps `ONESIGNAL_REST_API_KEY` and `GCP_SERVICE_ACCOUNT_JSON` strictly in server runtime environment variables and never exposes them to client bundles. |
+2. **Aggregated Rating Summary Score Tampering (`firestore.rules`, `firebase-blueprint.json`, `firestoreService.ts` — High)**
+   - **Risk:** `/userRatings/{userId}` permitted any approved driver or self-target to arbitrarily overwrite `averageRating` and `totalRatings` without binding the mutation to an actual completed ride rating.
+   - **Fix:** Added `lastRatingId` to `UserRatingSummary` in `firebase-blueprint.json`, `submitBidirectionalRating` in `src/services/firestoreService.ts`, and `isValidUserRatingSummary` in `/firestore.rules`. Non-admin writes to `/userRatings/{userId}` now require `isValidCallerRatingTarget(lastRatingId, userId)` (verifying an immutable rating record authored by the caller against the target participant) and enforce monotonic `totalRatings` (`== 1` on create, `== existing.totalRatings + 1` on update with non-reused `lastRatingId`).
+
+3. **Ride Acceptance & Cancellation Rules Drift and Race Conditions (`firestore.rules`, `firestoreService.ts`, `App.tsx` — High)**
+   - **Risk:** Unsynced live Firestore rules lacked updated allowlisted fields (`historyExpiresAt`, `trackingMetrics`, `driverLocationUpdatedAt`), `cancelRideRequest` used a blind `updateDoc` that triggered `permission-denied` when racing with the 2-minute timeout auto-cancel or counterparty cancel, `acceptRideAtomic` lacked in-transaction vehicle category verification, and unapproved drivers attached `subscribeOpenRides` causing fatal `handleFirestoreError` listener crashes.
+   - **Fix:** Converted `cancelRideRequest` to an atomic `runTransaction` with idempotent early exit when already `cancelled`, enforced `doesRideMatchDriverVehicle` inside `acceptRideAtomic`, bound `cancelledBy` in `firestore.rules` to the caller's role in the ride (`passenger`/`system` vs. `driver`), gated `subscribeOpenRides` in `App.tsx` behind driver approval & unrestricted moderation status, made `onSnapshot` error callbacks resilient on `permission-denied`, and deployed the updated ruleset live via `DeployRules`.
+
+4. **Cloudflare Worker Security & API Parity (`worker/index.ts`, `server.ts` — Medium)**
+   - **Risk:** `worker/index.ts` still emitted a top-level `url` field on OneSignal notifications (risking external browser redirection instead of in-app launch inside the Median.co Android wrapper), omitted `/api/finance/calculate` and `/api/push/send`, and lacked API security headers (`X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`). Additionally, `/api/push/send` did not enforce an explicit upper bound on `tokens` count or sanitize `data` key/value shapes.
+   - **Fix:** Updated `/worker/index.ts` to share `buildOneSignalTargetClause`, `buildOneSignalNotificationPayload` (`web_url` only), `resolveCanonicalAppUrl`, `/api/finance/calculate`, `/api/push/send`, and standard response security headers. Updated `/server.ts` and `/worker/index.ts` `/api/push/send` to reject `tokens.length > 50` and bound/sanitize primitive `data` payloads.
+
+5. **Street Routing, Straight-Line Rejection & Privacy Policy Alignment (`routeNavigation.ts`, `routingService.ts`, `offlineRouteStore.ts`, `OpenStreetMapView.tsx`, `rideChat.ts`, `LegalDocumentModal.tsx` — Medium)**
+   - **Fix:** Added `isDegenerateStraightLineGeometry` across OSRM parsing, persistent route caches, offline route storage, and MapLibre/Leaflet rendering so straight-line chords across town are never drawn as street routes, backed by a `&radiuses=250;250` OSRM street-snapping fallback while continuing dirt-road avoidance (`selectBestOsrmRouteCandidate`) and smooth continuation when already on unpaved segments. Added `'driver_en_route'` and `'driver_nearby'` to `CHAT_ACTIVE_RIDE_STATUSES` and clarified participant-scoped isolation in `LegalDocumentModal.tsx`.
+
+6. **Dependency Audit (`bun audit`)**
+   - `@grpc/grpc-js@1.9.16` (transitive under `firebase > @firebase/firestore`): high (`GHSA-m9gg-hp2v-232j`) and low (`GHSA-f596-whhp-79r4`) advisories apply only to Node.js gRPC server implementations and are not reachable in this client browser Firebase SDK bundle (`server.ts` does not run `@grpc/grpc-js` servers).
+   - `glob@11.1.0` and `minimatch` (dev/build tooling under `vite-plugin-pwa`, `eslint`, and `@firebase/eslint-plugin-security-rules`): moderate dev/CLI-only advisories (`GHSA-3g3m-2fjr-6pw4`, `GHSA-g3hv-75wg-m249`), not bundled into production client/worker artifacts.
 
 ---
 
 ## PoC Verification
 
-### Unauthenticated & Non-Admin Push Dispatch Blocked
-#### Summary
-| Field | Value |
-|---|---|
-| Issue Type | Missing / Bypassable Authentication & Role Check |
-| Impact | High |
-| Affected File | `server.ts:203`, `worker/index.ts:105`, `functions/api/onesignal/send.ts:48` |
-| Test Scenario | `POST /api/onesignal/send` with `{ "eventType": "broadcast", "targetAudience": "all", "title": "Teste", "body": "Mensagem" }` and no `Authorization` header (plus non-admin call evaluated via `evaluateOneSignalPushAuthPolicy`). |
+### 1. Cross-User Notification Spoofing Rejected by Deployed Rules
+- **Vector:** Authenticated user `uid_attacker` attempts `setDoc(doc(db, 'notifications', notifId), { userId: 'uid_victim', rideId: 'ride_unrelated', read: false, createdAt: serverTimestamp(), ... })`.
+- **Verification:** `isRideCounterpartyForNotification('ride_unrelated', 'uid_victim')` evaluates `false` unless `uid_attacker` and `uid_victim` are verified `passengerId`/`driverId` counterparties on `rides/ride_unrelated` (or caller is verified admin). Verified statically via ESLint security rules (`0` errors) and unit assertion in `src/utils/rideResponseActions.test.ts`, and deployed live to project `round-inkwell-p83d0`.
 
-#### How It Was Fixed
-Every push dispatch request now evaluates `evaluateOneSignalPushAuthPolicy` and invokes either `verifyFirebaseAdminBearer` (for `driver_approved`, `moderation_notice`, `broadcast`, or wide role/all audiences) or `verifyFirebaseUserBearer` (for ride-scoped dispatches) unconditionally before checking service keys or contacting OneSignal/Expo.
+### 2. Arbitrary User Rating Score Tampering Rejected
+- **Vector:** Approved driver or user attempts direct `setDoc(doc(db, 'userRatings', targetUid), { uid: targetUid, averageRating: 1.0, totalRatings: 999, updatedAt: serverTimestamp() })` without an unconsumed rating authored by the caller.
+- **Verification:** Rules reject the write because `lastRatingId` is absent or fails `isValidCallerRatingTarget(lastRatingId, targetUid)`, `totalRatings` fails monotonic increment (`totalRatings == existing.totalRatings + 1` or `1` on create), and `lastRatingId == existing.lastRatingId` replay is denied. Verified via `npx eslint firestore.rules --format stylish`, `src/utils/rideResponseActions.test.ts`, and live `DeployRules`.
 
-#### Step-by-Step Trace
-| Step | What Happens in the Code | Outcome |
-|---|---|---|
-| 1 | Unauthenticated `POST /api/onesignal/send` arrives at `server.ts:203` (`worker/index.ts:105` / `functions/api/onesignal/send.ts:48`) | Request enters handler |
-| 2 | `evaluateOneSignalPushAuthPolicy` returns `{ requireUserAuth: true, requireAdminAuth: true }` for `broadcast` / `all` | Escalates to strict admin Bearer check |
-| 3 | `verifyFirebaseAdminBearer(req.headers.authorization, ...)` invokes `verifyFirebaseUserBearer`, sees missing `Bearer` token at `src/services/cloudMonitoringServer.ts:79` | Returns HTTP `401` (`Token de autenticação ausente.`) — **Handled Safely** |
+### 3. `/api/push/send` Bounded Token & Payload Enforcement
+- **Vector:** Sending `tokens: Array(51).fill('ExponentPushToken[abc123456]')` or oversized nested `data` objects to `POST /api/push/send`.
+- **Verification:** `server.ts` and `worker/index.ts` reject `tokens.length > 50` with HTTP `400` and strip non-primitive/excess `data` fields (capped at 20 keys, 64-char keys, 240-char values) before forwarding to `exp.host`. Verified alongside OneSignal `web_url`-only payload enforcement in `src/services/oneSignalService.test.ts` (`148/148` unit tests passing).
 
-#### Conclusion
-**Fix Verified** - Neither anonymous requests nor non-admin Firebase tokens can invoke broadcast, approval, moderation, or unauthenticated push relays.
-
-### Unsafe Photo URL Scheme Rejected
-#### Summary
-| Field | Value |
-|---|---|
-| Issue Type | Unvalidated Image URL Scheme |
-| Impact | Medium |
-| Affected File | `src/utils/securityPrivacy.ts:5`, `src/features/passenger/PassengerWorkspace.tsx:1105`, `src/services/firestoreService.ts:326` |
-| Test Scenario | Driver profile or ride record containing `driverPhotoURL: "javascript:alert(1)"` or `"data:text/html,<script>..."`. |
-
-#### How It Was Fixed
-Added `sanitizeSafeImageUrl`, which parses candidate strings via `new URL(...)` and accepts only `https:` or `http:` origins, returning `""` for everything else.
-
-#### Step-by-Step Trace
-| Step | What Happens in the Code | Outcome |
-|---|---|---|
-| 1 | Malicious URL enters `acceptRideAtomic` (`src/services/firestoreService.ts:326`) or `PassengerWorkspace.tsx:1105` | Passed to `sanitizeSafeImageUrl` |
-| 2 | `parsed.protocol` is `'javascript:'`, failing the `https:` / `http:` check in `src/utils/securityPrivacy.ts:11` | Returns empty string `""` |
-| 3 | `PassengerWorkspace` falls back to the driver initials avatar instead of rendering `<img>` | **Handled Safely** |
-
-#### Conclusion
-**Fix Verified** - Non-HTTP(S) image URLs are stripped before persistence and ignored by the UI avatar renderer.
-
-### Cash Ride Pix Key Isolation & Offline Presence Removal
-#### Summary
-| Field | Value |
-|---|---|
-| Issue Type | Excessive Sensitive Data Exposure |
-| Impact | Medium |
-| Affected File | `src/App.tsx:940`, `src/App.tsx:1170`, `src/services/firestoreService.ts:227` |
-| Test Scenario | Driver accepts a `cash` ride while having a Pix key configured, then goes offline or logs out. |
-
-#### How It Was Fixed
-`shouldExposeDriverPixKeyOnRide('cash')` evaluates to `false`, omitting `driverPixKey` from both sandbox and Firestore ride records on non-Pix rides. Going offline (`setDriverOnlineStatus(uid, false)`) or logging out (`handleLogout`) deletes `activeDrivers/{uid}`, stops Median background GPS, and wipes sensitive local caches.
-
-#### Step-by-Step Trace
-| Step | What Happens in the Code | Outcome |
-|---|---|---|
-| 1 | Driver accepts a `cash` ride via `handleAcceptRide` (`src/App.tsx:1170` / `src/services/firestoreService.ts:331`) | `shouldExposeDriverPixKeyOnRide('cash')` returns `false` |
-| 2 | `driverPixKey` is omitted (`undefined`) from the written ride payload | Passenger cash receipt contains no Pix key |
-| 3 | Driver taps offline or logs out (`src/App.tsx:940`, `2115`) | Deletes `activeDrivers/{uid}`, stops background GPS, clears local cache — **Handled Safely** |
-
-#### Conclusion
-**Fix Verified** - Payment keys are shared strictly on Pix rides, and driver presence/local caches are removed upon going offline or signing out.
+### 4. End-to-End Headless Browser Verification (`playwright-cli`, Mobile `390x844`)
+- Verified `http://localhost:3000/?autostart=1` with `0` console errors:
+  - **Passenger Request & Cancel:** Requested ride to Cantanhede - MA, cancelled cleanly via UI flow, created second ride and verified clean reset.
+  - **Driver Approach Street Routing & Centered Zoom:** Switched geolocation ~950m away inside Pirapemas - MA, verified pending driver (`Raimundo Costa`) loads cleanly with zero listener crash, switched to approved driver (`Carlos Eduardo`), accepted ride, and confirmed map remained centered (`data-zoom-mode="driver_street_follow"`, `data-map-zoom="17"`, badge `"Centralizado · 1ª parada cliente"`), green street-snapped approach polyline rendered along real streets, `"Rota priorizando vias pavimentadas"` indicator displayed, and in-ride chat active.

@@ -36,11 +36,30 @@ test('parseOsrmRouteResponse converts GeoJSON [lng, lat] to Leaflet [lat, lng] a
   assert.deepEqual(parsed.coordinates[2], [-3.3931, -44.3589]);
 });
 
-test('parseOsrmRouteResponse returns null for invalid or empty payloads', () => {
+test('parseOsrmRouteResponse returns null for invalid, empty, or degenerate straight-line payloads', () => {
   assert.equal(parseOsrmRouteResponse(null), null);
   assert.equal(parseOsrmRouteResponse({ code: 'NoRoute', routes: [] }), null);
   assert.equal(
     parseOsrmRouteResponse({ code: 'Ok', routes: [{ geometry: { coordinates: [[-44, -3]] } }] }),
+    null
+  );
+  assert.equal(
+    parseOsrmRouteResponse({
+      code: 'Ok',
+      routes: [
+        {
+          distance: 2200,
+          duration: 180,
+          geometry: {
+            type: 'LineString',
+            coordinates: [
+              [-44.2225, -3.7267],
+              [-44.205, -3.735],
+            ],
+          },
+        },
+      ],
+    }),
     null
   );
 });

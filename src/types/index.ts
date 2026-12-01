@@ -255,11 +255,130 @@ export interface AppNotification {
     | 'moderation_notice'
     | 'admin_broadcast'
     | 'commission_confirmed'
+    | 'scheduled_trip_booked'
+    | 'scheduled_trip_booking_cancelled'
+    | 'scheduled_trip_cancelled'
+    | 'scheduled_trip_started'
+    | 'scheduled_trip_completed'
+    | 'scheduled_trip_chat'
     | 'system';
   rideId?: string;
+  scheduledTripId?: string;
+  scheduledBookingId?: string;
+  scheduledChatId?: string;
   read: boolean;
   createdAt: string;
   expiresAt?: string;
+}
+
+export type ScheduledTripStatus =
+  | 'available'
+  | 'partially_reserved'
+  | 'full'
+  | 'in_progress'
+  | 'completed'
+  | 'cancelled'
+  | 'expired';
+
+export type ScheduledBookingStatus = 'confirmed' | 'cancelled' | 'completed';
+
+export type ScheduledTripChatStatus = 'active' | 'closed';
+
+export interface ScheduledTrip {
+  id: string;
+  driverId: string;
+  driverName: string;
+  driverPhotoURL?: string;
+  driverRating?: number;
+  vehicleType: VehicleCategory;
+  vehicleInfo?: RideVehicleInfo;
+  originCity: string;
+  destinationCity: string;
+  departureDate: string; // YYYY-MM-DD
+  departureTime: string; // HH:mm
+  departureTimestamp: number;
+  departureLocation: string;
+  pricePerSeat: number;
+  totalSeats: number;
+  availableSeats: number;
+  description?: string;
+  additionalInfo?: string;
+  status: ScheduledTripStatus;
+  cancelReason?: string;
+  cancelledAt?: string;
+  startedAt?: string;
+  completedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+  historyExpiresAt?: string;
+}
+
+export interface ScheduledTripBooking {
+  id: string;
+  tripId: string;
+  driverId: string;
+  passengerId: string;
+  passengerName: string;
+  passengerPhotoURL?: string;
+  passengerPhone?: string;
+  pickupAddress: string;
+  pickupReference?: string;
+  pickupNotes?: string;
+  seatsReserved: number;
+  pricePerSeat: number;
+  tripOriginCity: string;
+  tripDestinationCity: string;
+  tripDepartureDate: string;
+  tripDepartureTime: string;
+  tripDepartureTimestamp: number;
+  tripDepartureLocation: string;
+  driverName: string;
+  driverPhotoURL?: string;
+  driverRating?: number;
+  vehicleInfo?: RideVehicleInfo;
+  status: ScheduledBookingStatus;
+  cancelReason?: string;
+  cancelledBy?: 'passenger' | 'driver' | 'admin' | 'system';
+  cancelledAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ScheduledTripChat {
+  id: string;
+  tripId: string;
+  bookingId: string;
+  driverId: string;
+  driverName: string;
+  passengerId: string;
+  passengerName: string;
+  tripOriginCity: string;
+  tripDestinationCity: string;
+  tripDepartureDate: string;
+  tripDepartureTime: string;
+  status: ScheduledTripChatStatus;
+  lastMessageText?: string;
+  lastMessageAt?: string;
+  lastMessageSenderId?: string;
+  unreadByDriver: number;
+  unreadByPassenger: number;
+  createdAt: string;
+  updatedAt: string;
+  expiresAt?: string;
+}
+
+export interface ScheduledTripMessage {
+  id: string;
+  chatId: string;
+  tripId: string;
+  bookingId: string;
+  driverId: string;
+  passengerId: string;
+  senderId: string;
+  senderName: string;
+  senderRole: 'passenger' | 'driver';
+  text: string;
+  createdAt: string;
 }
 
 export interface RideChatMessage {

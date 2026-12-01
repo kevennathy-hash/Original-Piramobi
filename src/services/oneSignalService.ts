@@ -36,6 +36,12 @@ export type RidePushEventType =
   | 'driver_approved'
   | 'moderation_notice'
   | 'commission_confirmed'
+  | 'scheduled_trip_booked'
+  | 'scheduled_trip_booking_cancelled'
+  | 'scheduled_trip_cancelled'
+  | 'scheduled_trip_started'
+  | 'scheduled_trip_completed'
+  | 'scheduled_trip_chat'
   | 'broadcast'
   | 'test';
 

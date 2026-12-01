@@ -4,6 +4,7 @@ import {
   calculateDistanceToPolylineMeters,
   classifyStepUnpavedRisk,
   evaluateOffRouteRecalculation,
+  isDegenerateStraightLineGeometry,
   selectBestOsrmRouteCandidate,
   type OsrmRouteCandidate,
 } from './routeNavigation.ts';
@@ -174,4 +175,45 @@ test('evaluateOffRouteRecalculation triggers when driver misses entrance >= 55m 
   });
   assert.equal(noisyGps.offRoute, false);
   assert.equal(noisyGps.reason, 'low_gps_accuracy');
+});
+
+test('isDegenerateStraightLineGeometry rejects long 2-point chords and accepts curved street routes', () => {
+  // 2-point straight chord spanning ~1.5 km across town must be rejected
+  assert.equal(
+    isDegenerateStraightLineGeometry([
+      [-3.7267, -44.2225],
+      [-3.7385, -44.212],
+    ]),
+    true
+  );
+
+  // Repeated duplicate points collapsing to only 2 distinct coords over >200m must be rejected
+  assert.equal(
+    isDegenerateStraightLineGeometry([
+      [-3.7267, -44.2225],
+      [-3.7267, -44.2225],
+      [-3.7385, -44.212],
+    ]),
+    true
+  );
+
+  // Real street route with intermediate street turns must be accepted
+  assert.equal(
+    isDegenerateStraightLineGeometry([
+      [-3.7267, -44.2225],
+      [-3.7295, -44.221],
+      [-3.733, -44.2175],
+      [-3.7385, -44.212],
+    ]),
+    false
+  );
+
+  // Very short segment (< 200m, e.g. final block) with 2 points is allowed
+  assert.equal(
+    isDegenerateStraightLineGeometry([
+      [-3.7267, -44.2225],
+      [-3.7272, -44.2222],
+    ]),
+    false
+  );
 });

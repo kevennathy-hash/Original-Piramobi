@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import { BellRing, LogOut, RotateCcw, X } from 'lucide-react';
 import { AccountRestrictedScreen } from './components/AccountRestrictedScreen';
@@ -28,6 +28,7 @@ import {
   applyUserModerationPenalty,
   cancelRideRequest,
   clearActiveDriverPresence,
+  completeRideWithFinanceAtomic,
   confirmCommissionPaymentAdmin,
   createBatchAdminNotifications,
   createNotificationRecord,
@@ -69,6 +70,7 @@ import {
   subscribeTariffSettings,
   subscribeUserNotifications,
   subscribeUserPushTokens,
+  subscribeUserRatingSummary,
   subscribeUserReceivedRatings,
   switchDriverActiveVehicle,
   syncActiveDriverPresence,
@@ -88,6 +90,23 @@ import {
   saveSandboxState,
   type SandboxState,
 } from './services/sandboxStore';
+import {
+  bookScheduledTripSeatAtomic,
+  cancelScheduledTrip,
+  cancelScheduledTripBookingAtomic,
+  completeScheduledTrip,
+  createScheduledTrip,
+  expirePastScheduledTrip,
+  markScheduledChatRead,
+  sendScheduledChatMessage,
+  startScheduledTrip,
+  subscribeDriverScheduledBookings,
+  subscribePassengerScheduledBookings,
+  subscribeScheduledChatMessages,
+  subscribeScheduledTrips,
+  subscribeUserScheduledChats,
+  updateScheduledTrip,
+} from './services/scheduledTripService';
 import type {
   AdminAuditLog,
   AppEnvironmentMode,
@@ -110,6 +129,10 @@ import type {
   RideLiveTracking,
   RideStatus,
   RideTrackingMetrics,
+  ScheduledTrip,
+  ScheduledTripBooking,
+  ScheduledTripChat,
+  ScheduledTripMessage,
   TariffSettings,
   UserProfile,
   UserRatingSummary,
@@ -117,7 +140,16 @@ import type {
   Vehicle,
   VehicleCategory,
 } from './types';
-import { sanitizeDriverCoordinates } from './utils/rideResponseActions';
+import {
+  isPermissionDeniedError,
+  isRideUnavailableOrTerminalError,
+  sanitizeDriverCoordinates,
+  sanitizeTrackingMetrics,
+} from './utils/rideResponseActions';
+import {
+  resolveLiveRatingStats,
+  validateBidirectionalRatingInput,
+} from './utils/rideCompletionAndRating';
 import { showBrowserPushNotification } from './services/expoPush';
 import { clearRoutingInMemoryCaches } from './services/routingService';
 import {
@@ -200,6 +232,16 @@ import {
   clearSensitiveLocalCaches,
   shouldExposeDriverPixKeyOnRide,
 } from './utils/securityPrivacy';
+import {
+  canPassengerCancelBooking,
+  computeTripStateAfterSeatDelta,
+  getScheduledBookingId,
+  getScheduledChatId,
+  isScheduledTripExpiredByTime,
+  SCHEDULED_HISTORY_RETENTION_MS,
+  validateBookingEligibility,
+  validateScheduledTripInput,
+} from './utils/scheduledTrips';
 
 export default function App() {
   const [initialSandboxBootstrap] = useState(() =>
@@ -246,6 +288,11 @@ export default function App() {
   const [fbPassengerReceivedRatings, setFbPassengerReceivedRatings] = useState<
     RatingRecord[]
   >([]);
+  const [fbDriverRatingSummary, setFbDriverRatingSummary] =
+    useState<UserRatingSummary | null>(null);
+  const [fbDriverReceivedRatings, setFbDriverReceivedRatings] = useState<
+    RatingRecord[]
+  >([]);
 
   // Admin collections (Firebase mode)
   const [fbAdminUsers, setFbAdminUsers] = useState<UserProfile[]>([]);
@@ -257,10 +304,23 @@ export default function App() {
   const [fbAdminAuditLogs, setFbAdminAuditLogs] = useState<AdminAuditLog[]>([]);
   const [fbAdminLiveTrackings, setFbAdminLiveTrackings] = useState<RideLiveTracking[]>([]);
   const [fbDriverCommissions, setFbDriverCommissions] = useState<DriverCommissionRecord[]>([]);
+  const [fbDriverCommissionsLoaded, setFbDriverCommissionsLoaded] = useState(false);
   const [fbDriverStatements, setFbDriverStatements] = useState<DriverMonthlyStatement[]>([]);
   const [fbAdminCommissions, setFbAdminCommissions] = useState<DriverCommissionRecord[]>([]);
   const [fbAdminStatements, setFbAdminStatements] = useState<DriverMonthlyStatement[]>([]);
   const [fbLiveTracking, setFbLiveTracking] = useState<RideLiveTracking | null>(null);
+  const [fbScheduledTrips, setFbScheduledTrips] = useState<ScheduledTrip[]>([]);
+  const [fbPassengerScheduledBookings, setFbPassengerScheduledBookings] = useState<
+    ScheduledTripBooking[]
+  >([]);
+  const [fbDriverScheduledBookings, setFbDriverScheduledBookings] = useState<
+    ScheduledTripBooking[]
+  >([]);
+  const [fbScheduledChats, setFbScheduledChats] = useState<ScheduledTripChat[]>([]);
+  const [fbScheduledChatMessages, setFbScheduledChatMessages] = useState<
+    ScheduledTripMessage[]
+  >([]);
+  const [activeScheduledChatId, setActiveScheduledChatId] = useState<string | null>(null);
 
   // Theme (Dark default, Light optional) & first-entry Push prompt state
   const [theme, setTheme] = useState<AppTheme>(() => getStoredTheme());
@@ -273,6 +333,18 @@ export default function App() {
     tab: DriverTab;
     seq: number;
   } | null>(null);
+  const [passengerScheduledFocus, setPassengerScheduledFocus] = useState<{
+    tripId?: string;
+    bookingId?: string;
+    chatId?: string;
+    seq: number;
+  } | null>(null);
+  const [driverScheduledFocus, setDriverScheduledFocus] = useState<{
+    tripId?: string;
+    bookingId?: string;
+    chatId?: string;
+    seq: number;
+  } | null>(null);
 
   // Live in-app Push Toast alert & timers
   const [pushToast, setPushToast] = useState<{ title: string; body: string } | null>(null);
@@ -283,9 +355,14 @@ export default function App() {
   const purgedRideIdsRef = useRef<Set<string>>(new Set());
   const purgedNotifIdsRef = useRef<Set<string>>(new Set());
   const autoCancelledRideIdsRef = useRef<Set<string>>(new Set());
+  const expiredScheduledTripIdsRef = useRef<Set<string>>(new Set());
   const sentApproachEventsRef = useRef<Set<string>>(new Set());
   const sentApprovalNotifRef = useRef<Set<string>>(new Set());
   const syncedFinanceSigRef = useRef<string>('');
+  const recoveredFinanceRideIdsRef = useRef<Set<string>>(new Set());
+  const hydratedUidRef = useRef<string | null>(null);
+  const driverOnlineRef = useRef<boolean>(false);
+  driverOnlineRef.current = Boolean(fbDriverProfile?.online);
   const lastDriverPresenceRef = useRef<{
     lat: number;
     lng: number;
@@ -293,9 +370,9 @@ export default function App() {
     atMs: number;
   } | null>(null);
 
-  const handleToggleTheme = () => {
+  const handleToggleTheme = useCallback(() => {
     setTheme((prev) => getNextTheme(prev));
-  };
+  }, []);
 
   // Persist sandbox changes
   useEffect(() => {
@@ -330,6 +407,45 @@ export default function App() {
     let cancelled = false;
     testFirestoreConnection().then(setFirebaseConnected);
 
+    const resetFirebaseAccountData = () => {
+      setFbPassengerRides([]);
+      setFbDriverRides([]);
+      setFbOpenRides([]);
+      setFbDriverVehicles([]);
+      setFbNotifications([]);
+      setFbPushTokens([]);
+      setFbOnlineDrivers([]);
+      setFbRideChatMessages([]);
+      setFbPassengerRatingSummary(null);
+      setFbPassengerReceivedRatings([]);
+      setFbDriverRatingSummary(null);
+      setFbDriverReceivedRatings([]);
+      setFbDriverCommissions([]);
+      setFbDriverCommissionsLoaded(false);
+      setFbDriverStatements([]);
+      setFbAdminUsers([]);
+      setFbAdminDrivers([]);
+      setFbAdminVehicles([]);
+      setFbAdminRides([]);
+      setFbAdminRatings([]);
+      setFbAdminReports([]);
+      setFbAdminAuditLogs([]);
+      setFbAdminLiveTrackings([]);
+      setFbAdminCommissions([]);
+      setFbAdminStatements([]);
+      setFbLiveTracking(null);
+      setFbScheduledTrips([]);
+      setFbPassengerScheduledBookings([]);
+      setFbDriverScheduledBookings([]);
+      setFbScheduledChats([]);
+      setFbScheduledChatMessages([]);
+      setActiveScheduledChatId(null);
+      expiredScheduledTripIdsRef.current.clear();
+      syncedFinanceSigRef.current = '';
+      recoveredFinanceRideIdsRef.current.clear();
+      seenNotifIdsRef.current = null;
+    };
+
     const hydrateSessionUser = async (user: FirebaseUser | null) => {
       if (cancelled) return;
       setFbAuthUser(user);
@@ -337,23 +453,29 @@ export default function App() {
       setAuthSettled(true);
 
       if (!user) {
+        hydratedUidRef.current = null;
         setFbProfile(null);
         setFbProfileChecked(false);
         setFbDriverProfile(null);
         setFbDriverProfileChecked(false);
         setFbProfileFetchError(false);
         setAdminViewMode('admin');
+        resetFirebaseAccountData();
         setEnvMode((prev) => (prev === 'firebase' ? null : prev));
         return;
       }
 
-      setEnvMode('firebase');
+      setEnvMode((prev) => (prev === 'firebase' ? prev : 'firebase'));
       if (registrationInProgressRef.current) {
         return;
       }
 
-      setFbProfileChecked(false);
-      setFbDriverProfileChecked(false);
+      const isSameHydratedUser = hydratedUidRef.current === user.uid;
+      if (!isSameHydratedUser) {
+        setFbProfileChecked(false);
+        setFbDriverProfileChecked(false);
+        resetFirebaseAccountData();
+      }
       setFbProfileFetchError(false);
 
       let prof: UserProfile | null = null;
@@ -402,6 +524,7 @@ export default function App() {
       }
 
       if (!cancelled) {
+        hydratedUidRef.current = user.uid;
         setFbProfileChecked(true);
       }
     };
@@ -438,33 +561,25 @@ export default function App() {
     unsubs.push(subscribeUserNotifications(fbProfile.uid, setFbNotifications));
     unsubs.push(subscribeUserPushTokens(fbProfile.uid, setFbPushTokens));
     unsubs.push(subscribeOnlineDrivers(setFbOnlineDrivers));
+    unsubs.push(subscribeScheduledTrips(setFbScheduledTrips));
 
     if (fbProfile.role === 'passenger') {
       unsubs.push(subscribePassengerRides(fbProfile.uid, setFbPassengerRides));
-      fetchUserRatingSummary(fbProfile.uid)
-        .then(setFbPassengerRatingSummary)
-        .catch(() => {});
+      unsubs.push(
+        subscribePassengerScheduledBookings(fbProfile.uid, setFbPassengerScheduledBookings)
+      );
+      unsubs.push(subscribeUserRatingSummary(fbProfile.uid, setFbPassengerRatingSummary));
       unsubs.push(
         subscribeUserReceivedRatings({
           uid: fbProfile.uid,
           role: 'passenger',
           cb: (items) => {
             setFbPassengerReceivedRatings(items);
-            if (items.length > 0) {
-              const avg = Number(
-                (items.reduce((s, r) => s + r.score, 0) / items.length).toFixed(2)
-              );
-              setFbPassengerRatingSummary((prev) => ({
-                uid: fbProfile.uid,
-                averageRating: prev?.averageRating ?? avg,
-                totalRatings: Math.max(prev?.totalRatings ?? 0, items.length),
-                updatedAt: prev?.updatedAt || new Date().toISOString(),
-              }));
-            }
           },
         })
       );
     } else if (fbProfile.role === 'driver') {
+      setFbDriverCommissionsLoaded(false);
       unsubs.push(
         subscribeDriverProfile(fbProfile.uid, (driverDoc) => {
           setFbDriverProfile(driverDoc);
@@ -473,10 +588,36 @@ export default function App() {
       );
       unsubs.push(subscribeDriverVehicles(fbProfile.uid, setFbDriverVehicles));
       unsubs.push(subscribeDriverRides(fbProfile.uid, setFbDriverRides));
-      unsubs.push(subscribeOpenRides(setFbOpenRides));
-      unsubs.push(subscribeDriverCommissions(fbProfile.uid, setFbDriverCommissions));
+      unsubs.push(
+        subscribeDriverScheduledBookings(fbProfile.uid, setFbDriverScheduledBookings)
+      );
+      unsubs.push(
+        subscribeDriverCommissions(fbProfile.uid, (items) => {
+          setFbDriverCommissions(items);
+          setFbDriverCommissionsLoaded(true);
+        })
+      );
       unsubs.push(subscribeDriverMonthlyStatements(fbProfile.uid, setFbDriverStatements));
-    } else if (fbProfile.role === 'admin' || fbProfile.email === ADMIN_EMAIL) {
+      unsubs.push(subscribeUserRatingSummary(fbProfile.uid, setFbDriverRatingSummary));
+      unsubs.push(
+        subscribeUserReceivedRatings({
+          uid: fbProfile.uid,
+          role: 'driver',
+          cb: (items) => {
+            setFbDriverReceivedRatings(items);
+          },
+        })
+      );
+    } else if (
+      (fbProfile.role === 'admin' || fbProfile.email === ADMIN_EMAIL) &&
+      fbAuthUser.emailVerified
+    ) {
+      unsubs.push(
+        subscribePassengerScheduledBookings(fbProfile.uid, setFbPassengerScheduledBookings)
+      );
+      unsubs.push(
+        subscribeDriverScheduledBookings(fbProfile.uid, setFbDriverScheduledBookings)
+      );
       unsubs.push(
         subscribeAdminAllCollections({
           onUsers: setFbAdminUsers,
@@ -495,13 +636,22 @@ export default function App() {
           onStatements: setFbAdminStatements,
         })
       );
+    } else if (fbProfile.role === 'admin' || fbProfile.email === ADMIN_EMAIL) {
+      unsubs.push(subscribePassengerRides(fbProfile.uid, setFbPassengerRides));
+      unsubs.push(subscribeDriverRides(fbProfile.uid, setFbDriverRides));
+      unsubs.push(
+        subscribePassengerScheduledBookings(fbProfile.uid, setFbPassengerScheduledBookings)
+      );
+      unsubs.push(
+        subscribeDriverScheduledBookings(fbProfile.uid, setFbDriverScheduledBookings)
+      );
     }
 
     // Sync authenticated user with OneSignal (Median native SDK or Web/PWA SDK v16)
     syncOneSignalUser({
       uid: fbProfile.uid,
       role: fbProfile.role,
-      online: fbProfile.role === 'driver' ? Boolean(fbDriverProfile?.online) : false,
+      online: fbProfile.role === 'driver' ? driverOnlineRef.current : false,
     })
       .then((res) => {
         if (res.subscriptionId) {
@@ -517,7 +667,53 @@ export default function App() {
     return () => {
       unsubs.forEach((fn) => fn());
     };
-  }, [envMode, fbAuthUser, fbProfile]);
+  }, [
+    envMode,
+    fbAuthUser?.uid,
+    fbAuthUser?.emailVerified,
+    fbProfile?.uid,
+    fbProfile?.role,
+    fbProfile?.email,
+  ]);
+
+  // Subscribe open rides ONLY when driver is approved & unrestricted (or admin)
+  useEffect(() => {
+    if (envMode !== 'firebase' || !fbAuthUser || !fbProfile) {
+      setFbOpenRides([]);
+      return;
+    }
+    const isAdminUser =
+      (fbProfile.role === 'admin' || fbProfile.email === ADMIN_EMAIL) &&
+      Boolean(fbAuthUser.emailVerified);
+    const isAccountBlocked =
+      fbProfile.active === false ||
+      fbProfile.moderationStatus === 'banned' ||
+      fbProfile.moderationStatus === 'suspended' ||
+      fbProfile.moderationStatus === 'temporarily_blocked';
+    const isApprovedDriver =
+      fbProfile.role === 'driver' &&
+      fbDriverProfileChecked &&
+      fbDriverProfile?.approvalStatus === 'approved' &&
+      !isAccountBlocked;
+
+    if (!isAdminUser && !isApprovedDriver) {
+      setFbOpenRides([]);
+      return;
+    }
+
+    return subscribeOpenRides(setFbOpenRides);
+  }, [
+    envMode,
+    fbAuthUser?.uid,
+    fbAuthUser?.emailVerified,
+    fbProfile?.uid,
+    fbProfile?.role,
+    fbProfile?.email,
+    fbProfile?.active,
+    fbProfile?.moderationStatus,
+    fbDriverProfileChecked,
+    fbDriverProfile?.approvalStatus,
+  ]);
 
   // Automatic monthly statement reconciliation for authenticated driver (closes past months cleanly)
   useEffect(() => {
@@ -546,6 +742,48 @@ export default function App() {
     fbProfile,
     fbDriverCommissions,
     fbDriverStatements,
+    fbSettings.commissionPercent,
+  ]);
+
+  // Self-healing financial recovery if any completed driver ride lacks its commission ledger record
+  useEffect(() => {
+    if (
+      envMode !== 'firebase' ||
+      !fbProfile ||
+      fbProfile.role !== 'driver' ||
+      !fbDriverCommissionsLoaded ||
+      fbDriverRides.length === 0
+    ) {
+      return;
+    }
+
+    const commissionIds = new Set(fbDriverCommissions.map((c) => c.id));
+    const orphanedCompleted = fbDriverRides.filter(
+      (r) =>
+        r.status === 'completed' &&
+        r.driverId === fbProfile.uid &&
+        !commissionIds.has(`comm_${r.id}`) &&
+        !recoveredFinanceRideIdsRef.current.has(r.id)
+    );
+
+    orphanedCompleted.forEach((ride) => {
+      recoveredFinanceRideIdsRef.current.add(ride.id);
+      recordRideCompletionFinance({
+        ride,
+        commissionRate: fbSettings.commissionPercent ?? DEFAULT_COMMISSION_PERCENT,
+      }).catch((err) => {
+        if (!isPermissionDeniedError(err) && !isRideUnavailableOrTerminalError(err)) {
+          recoveredFinanceRideIdsRef.current.delete(ride.id);
+        }
+      });
+    });
+  }, [
+    envMode,
+    fbProfile?.uid,
+    fbProfile?.role,
+    fbDriverCommissionsLoaded,
+    fbDriverRides,
+    fbDriverCommissions,
     fbSettings.commissionPercent,
   ]);
 
@@ -617,6 +855,7 @@ export default function App() {
   const isFirebaseAdmin = Boolean(
     envMode === 'firebase' &&
       fbProfile &&
+      fbAuthUser?.emailVerified &&
       (fbProfile.role === 'admin' ||
         fbAuthUser?.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase())
   );
@@ -637,6 +876,36 @@ export default function App() {
     actualRole: actualAccountRole,
     requestedViewRole: envMode === 'sandbox' ? sandboxRole : adminViewMode,
   });
+
+  // Subscribe to private 1-on-1 scheduled trip chats for current Firebase role
+  useEffect(() => {
+    if (envMode !== 'firebase' || !fbProfile || activeRole === 'admin') {
+      setFbScheduledChats([]);
+      return;
+    }
+    const role: 'passenger' | 'driver' = activeRole === 'driver' ? 'driver' : 'passenger';
+    return subscribeUserScheduledChats(fbProfile.uid, role, setFbScheduledChats);
+  }, [envMode, fbProfile?.uid, activeRole]);
+
+  // Subscribe to messages of the currently opened scheduled trip chat
+  useEffect(() => {
+    if (envMode !== 'firebase' || !fbProfile || !activeScheduledChatId) {
+      setFbScheduledChatMessages([]);
+      return;
+    }
+    const chat = fbScheduledChats.find((c) => c.id === activeScheduledChatId);
+    if (!chat) {
+      setFbScheduledChatMessages([]);
+      return;
+    }
+    const role: 'passenger' | 'driver' = fbProfile.uid === chat.driverId ? 'driver' : 'passenger';
+    return subscribeScheduledChatMessages({
+      chatId: chat.id,
+      role,
+      uid: fbProfile.uid,
+      cb: setFbScheduledChatMessages,
+    });
+  }, [envMode, fbProfile?.uid, activeScheduledChatId, fbScheduledChats]);
 
   const currentUser: UserProfile | null = useMemo(() => {
     if (envMode === 'sandbox') {
@@ -784,6 +1053,51 @@ export default function App() {
     retentionNowMs,
   ]);
 
+  // Automatically expire unstarted scheduled trips whose departure time has passed
+  useEffect(() => {
+    const nowMs = Date.now();
+    if (envMode === 'sandbox') {
+      const expiredIds = new Set(
+        sandbox.scheduledTrips
+          .filter((t) => t.status !== 'expired' && isScheduledTripExpiredByTime(t, nowMs))
+          .map((t) => t.id)
+      );
+      if (expiredIds.size > 0) {
+        const nowIso = new Date(nowMs).toISOString();
+        const expiresIso = new Date(nowMs + SCHEDULED_HISTORY_RETENTION_MS).toISOString();
+        setSandbox((prev) => ({
+          ...prev,
+          scheduledTrips: prev.scheduledTrips.map((t) =>
+            expiredIds.has(t.id)
+              ? { ...t, status: 'expired', historyExpiresAt: expiresIso, updatedAt: nowIso }
+              : t
+          ),
+          scheduledTripChats: prev.scheduledTripChats.map((c) =>
+            expiredIds.has(c.tripId) && c.status === 'active'
+              ? { ...c, status: 'closed', expiresAt: expiresIso, updatedAt: nowIso }
+              : c
+          ),
+        }));
+      }
+      return;
+    }
+
+    if (envMode === 'firebase' && currentUser) {
+      fbScheduledTrips
+        .filter(
+          (t) =>
+            t.driverId === currentUser.uid &&
+            t.status !== 'expired' &&
+            isScheduledTripExpiredByTime(t, nowMs) &&
+            !expiredScheduledTripIdsRef.current.has(t.id)
+        )
+        .forEach((trip) => {
+          expiredScheduledTripIdsRef.current.add(trip.id);
+          expirePastScheduledTrip(trip.id).catch(() => {});
+        });
+    }
+  }, [envMode, currentUser?.uid, sandbox.scheduledTrips, fbScheduledTrips, retentionNowMs]);
+
   // Automatically cancel unaccepted ride requests after 2 minutes (or configured timeout)
   useEffect(() => {
     const nowMs = Date.now();
@@ -857,7 +1171,14 @@ export default function App() {
     }
 
     if (envMode === 'firebase' && currentUser) {
-      const pool = fbProfile?.role === 'admin' ? fbAdminRides : fbPassengerRides;
+      const canGlobalAutoCancel = Boolean(
+        (fbProfile?.role === 'admin' || fbAuthUser?.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase()) &&
+          fbAuthUser?.emailVerified
+      );
+      const rawPool = canGlobalAutoCancel
+        ? fbAdminRides
+        : fbPassengerRides.filter((r) => r.passengerId === currentUser.uid);
+      const pool = rawPool.filter((r) => !autoCancelledRideIdsRef.current.has(r.id));
       const timedOutRides = findTimedOutUnacceptedRides(pool, nowMs, timeoutSec);
 
       timedOutRides.forEach((ride) => {
@@ -886,8 +1207,10 @@ export default function App() {
               rideId: ride.id,
             }).catch(() => {});
           })
-          .catch(() => {
-            autoCancelledRideIdsRef.current.delete(ride.id);
+          .catch((err) => {
+            if (!isPermissionDeniedError(err) && !isRideUnavailableOrTerminalError(err)) {
+              autoCancelledRideIdsRef.current.delete(ride.id);
+            }
           });
       });
 
@@ -906,8 +1229,10 @@ export default function App() {
     }
   }, [
     envMode,
-    currentUser,
+    currentUser?.uid,
     fbProfile?.role,
+    fbAuthUser?.email,
+    fbAuthUser?.emailVerified,
     sandbox.rides,
     fbPassengerRides,
     fbAdminRides,
@@ -968,6 +1293,43 @@ export default function App() {
     }
     clearSensitiveLocalCaches();
     clearRoutingInMemoryCaches();
+    hydratedUidRef.current = null;
+    seenNotifIdsRef.current = null;
+    syncedFinanceSigRef.current = '';
+    recoveredFinanceRideIdsRef.current.clear();
+    setFbPassengerRides([]);
+    setFbDriverRides([]);
+    setFbOpenRides([]);
+    setFbDriverVehicles([]);
+    setFbNotifications([]);
+    setFbPushTokens([]);
+    setFbOnlineDrivers([]);
+    setFbRideChatMessages([]);
+    setFbPassengerRatingSummary(null);
+    setFbPassengerReceivedRatings([]);
+    setFbDriverRatingSummary(null);
+    setFbDriverReceivedRatings([]);
+    setFbDriverCommissions([]);
+    setFbDriverCommissionsLoaded(false);
+    setFbDriverStatements([]);
+    setFbAdminUsers([]);
+    setFbAdminDrivers([]);
+    setFbAdminVehicles([]);
+    setFbAdminRides([]);
+    setFbAdminRatings([]);
+    setFbAdminReports([]);
+    setFbAdminAuditLogs([]);
+    setFbAdminLiveTrackings([]);
+    setFbAdminCommissions([]);
+    setFbAdminStatements([]);
+    setFbLiveTracking(null);
+    setFbScheduledTrips([]);
+    setFbPassengerScheduledBookings([]);
+    setFbDriverScheduledBookings([]);
+    setFbScheduledChats([]);
+    setFbScheduledChatMessages([]);
+    setActiveScheduledChatId(null);
+    expiredScheduledTripIdsRef.current.clear();
     setAdminViewMode('admin');
     setSandboxAdminSession(false);
     if (envMode === 'firebase') {
@@ -1199,7 +1561,7 @@ export default function App() {
                 driverPixKey: shouldExposeDriverPixKeyOnRide(r.paymentMethod)
                   ? driverPixKey
                   : undefined,
-                driverRating: currentDriver.rating,
+                driverRating: resolvedDriverAcceptRating,
                 vehicleInfo: {
                   vehicleType,
                   brand: currentVehicle.brand,
@@ -1248,7 +1610,7 @@ export default function App() {
         fbTarget && !shouldExposeDriverPixKeyOnRide(fbTarget.paymentMethod)
           ? ''
           : driverPixKey,
-      driverRating: currentDriver.rating,
+      driverRating: resolvedDriverAcceptRating,
       vehicle: currentVehicle,
       driverLocation: safeLocation,
     });
@@ -1601,13 +1963,13 @@ export default function App() {
     extraNotifications = 0
   ): RideTrackingMetrics | undefined => {
     const source = liveTracking && liveTracking.rideId === ride.id ? liveTracking : null;
-    if (!source) return ride.trackingMetrics;
+    if (!source) return sanitizeTrackingMetrics(ride.trackingMetrics);
     const notificationsSentCount = source.notificationsSentCount + extraNotifications;
     const avgIntervalSeconds =
       source.intervalCount > 0
         ? Number((source.intervalSumMs / source.intervalCount / 1000).toFixed(1))
         : 0;
-    return {
+    return sanitizeTrackingMetrics({
       updatesCount: source.updatesCount,
       skippedCount: source.skippedStaticCount + source.skippedLowAccuracyCount,
       skippedStaticCount: source.skippedStaticCount,
@@ -1617,7 +1979,7 @@ export default function App() {
       avgIntervalSeconds,
       estimatedWrites: source.updatesCount + notificationsSentCount + 1,
       estimatedReads: source.updatesCount + 2,
-    };
+    });
   };
 
   const handleAdvanceRideStatus = async (
@@ -1778,22 +2140,11 @@ export default function App() {
       milestonePushType ? 1 : 0
     );
 
-    await advanceRideStatus({
-      rideId: ride.id,
-      currentStatus: ride.status,
-      nextStatus,
-      finalPrice: nextStatus === 'completed' ? ride.estimatedPrice : undefined,
-      driverLocation: location,
-      trackingMetrics,
-    });
     if (nextStatus === 'completed') {
-      await recordRideCompletionFinance({
-        ride: {
-          ...ride,
-          status: 'completed',
-          finalPrice: ride.finalPrice ?? ride.estimatedPrice,
-          completedAt: new Date().toISOString(),
-        },
+      await completeRideWithFinanceAtomic({
+        ride,
+        driverLocation: location,
+        trackingMetrics,
         commissionRate: fbSettings.commissionPercent ?? DEFAULT_COMMISSION_PERCENT,
       });
       if (currentUser) {
@@ -1803,7 +2154,16 @@ export default function App() {
           uid: currentUser.uid,
         }).catch(() => {});
       }
+    } else {
+      await advanceRideStatus({
+        rideId: ride.id,
+        currentStatus: ride.status,
+        nextStatus,
+        driverLocation: location,
+        trackingMetrics,
+      });
     }
+
     if (milestonePushType) {
       const fbTitle =
         nextStatus === 'in_progress'
@@ -1818,13 +2178,13 @@ export default function App() {
             }`
           : `Sua corrida foi atualizada para: ${RIDE_STATUS_LABELS[nextStatus]}.`;
 
-      await createNotificationRecord({
+      createNotificationRecord({
         userId: ride.passengerId,
         title: fbTitle,
         body: fbBody,
         type: milestonePushType,
         rideId: ride.id,
-      });
+      }).catch(() => {});
       dispatchOneSignalPush({
         eventType: milestonePushType,
         title: fbTitle,
@@ -1981,16 +2341,882 @@ export default function App() {
     }).catch(() => {});
   };
 
+  // --- Scheduled Trips (Viagens Agendadas) Unified Handlers ---
+  const handleCreateScheduledTrip = async (params: {
+    originCity: string;
+    destinationCity: string;
+    departureDate: string;
+    departureTime: string;
+    departureLocation: string;
+    pricePerSeat: number;
+    totalSeats: number;
+    description?: string;
+    additionalInfo?: string;
+  }): Promise<ScheduledTrip> => {
+    if (!currentUser || !currentVehicle) {
+      throw new Error('Cadastre um veículo ativo antes de publicar uma viagem agendada.');
+    }
+    if (!canDriverOperate(currentDriver, currentUser)) {
+      throw new Error('Seu cadastro de motorista precisa estar aprovado e ativo.');
+    }
+
+    const vehicleType: VehicleCategory =
+      currentVehicle.vehicleType === 'moto' ? 'moto' : 'car';
+    const vehicleInfo = {
+      vehicleType,
+      brand: currentVehicle.brand,
+      model: currentVehicle.model,
+      color: currentVehicle.color,
+      plate: currentVehicle.plate,
+      year: currentVehicle.year,
+    };
+
+    if (envMode === 'sandbox') {
+      const check = validateScheduledTripInput({
+        driverId: currentUser.uid,
+        existingDriverTrips: sandbox.scheduledTrips,
+        originCity: params.originCity,
+        destinationCity: params.destinationCity,
+        departureDate: params.departureDate,
+        departureTime: params.departureTime,
+        totalSeats: params.totalSeats,
+        pricePerSeat: params.pricePerSeat,
+        departureLocation: params.departureLocation,
+        vehicleType,
+      });
+      if (!check.valid || !check.departureTimestamp) {
+        throw new Error(check.error || 'Dados inválidos para criar a viagem.');
+      }
+
+      const nowIso = new Date().toISOString();
+      const created: ScheduledTrip = {
+        id: generateSafeId('sch'),
+        driverId: currentUser.uid,
+        driverName: currentUser.name,
+        driverPhotoURL: currentUser.photoURL,
+        driverRating: resolvedDriverAcceptRating,
+        vehicleType,
+        vehicleInfo,
+        originCity: params.originCity.trim(),
+        destinationCity: params.destinationCity.trim(),
+        departureDate: params.departureDate.trim(),
+        departureTime: params.departureTime.trim(),
+        departureTimestamp: check.departureTimestamp,
+        departureLocation: params.departureLocation.trim(),
+        pricePerSeat: Number(params.pricePerSeat),
+        totalSeats: params.totalSeats,
+        availableSeats: params.totalSeats,
+        description: params.description?.trim() || undefined,
+        additionalInfo: params.additionalInfo?.trim() || undefined,
+        status: 'available',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      setSandbox((prev) => ({
+        ...prev,
+        scheduledTrips: [created, ...prev.scheduledTrips],
+      }));
+      return created;
+    }
+
+    return createScheduledTrip({
+      driverId: currentUser.uid,
+      driverName: currentUser.name,
+      driverPhotoURL: currentUser.photoURL,
+      driverRating: resolvedDriverAcceptRating,
+      vehicleType,
+      vehicleInfo,
+      originCity: params.originCity,
+      destinationCity: params.destinationCity,
+      departureDate: params.departureDate,
+      departureTime: params.departureTime,
+      departureLocation: params.departureLocation,
+      pricePerSeat: params.pricePerSeat,
+      totalSeats: params.totalSeats,
+      description: params.description,
+      additionalInfo: params.additionalInfo,
+      existingDriverTrips: fbScheduledTrips,
+    });
+  };
+
+  const handleUpdateScheduledTrip = async (params: {
+    tripId: string;
+    originCity: string;
+    destinationCity: string;
+    departureDate: string;
+    departureTime: string;
+    departureLocation: string;
+    pricePerSeat: number;
+    totalSeats: number;
+    description?: string;
+    additionalInfo?: string;
+  }) => {
+    if (!currentUser) throw new Error('Faça login para editar esta viagem.');
+    const vehicleType: VehicleCategory =
+      currentVehicle?.vehicleType === 'moto' ? 'moto' : 'car';
+
+    if (envMode === 'sandbox') {
+      const existing = sandbox.scheduledTrips.find((t) => t.id === params.tripId);
+      if (!existing || existing.driverId !== currentUser.uid) {
+        throw new Error('Viagem não encontrada.');
+      }
+      const bookedSeats = Math.max(0, existing.totalSeats - existing.availableSeats);
+      const check = validateScheduledTripInput({
+        driverId: currentUser.uid,
+        existingDriverTrips: [],
+        editingTripId: params.tripId,
+        alreadyBookedSeats: bookedSeats,
+        originCity: params.originCity,
+        destinationCity: params.destinationCity,
+        departureDate: params.departureDate,
+        departureTime: params.departureTime,
+        totalSeats: params.totalSeats,
+        pricePerSeat: params.pricePerSeat,
+        departureLocation: params.departureLocation,
+        vehicleType,
+      });
+      if (!check.valid || !check.departureTimestamp) {
+        throw new Error(check.error || 'Dados inválidos para atualizar a viagem.');
+      }
+      const nextAvailable = params.totalSeats - bookedSeats;
+      const nextStatus: ScheduledTrip['status'] =
+        nextAvailable === 0
+          ? 'full'
+          : nextAvailable < params.totalSeats
+            ? 'partially_reserved'
+            : 'available';
+      const nowIso = new Date().toISOString();
+
+      setSandbox((prev) => ({
+        ...prev,
+        scheduledTrips: prev.scheduledTrips.map((t) =>
+          t.id === params.tripId
+            ? {
+                ...t,
+                originCity: params.originCity.trim(),
+                destinationCity: params.destinationCity.trim(),
+                departureDate: params.departureDate.trim(),
+                departureTime: params.departureTime.trim(),
+                departureTimestamp: check.departureTimestamp!,
+                departureLocation: params.departureLocation.trim(),
+                pricePerSeat: Number(params.pricePerSeat),
+                totalSeats: params.totalSeats,
+                availableSeats: nextAvailable,
+                status: nextStatus,
+                description: params.description?.trim() || undefined,
+                additionalInfo: params.additionalInfo?.trim() || undefined,
+                updatedAt: nowIso,
+              }
+            : t
+        ),
+        scheduledTripBookings: prev.scheduledTripBookings.map((b) =>
+          b.tripId === params.tripId && b.status === 'confirmed'
+            ? {
+                ...b,
+                tripOriginCity: params.originCity.trim(),
+                tripDestinationCity: params.destinationCity.trim(),
+                tripDepartureDate: params.departureDate.trim(),
+                tripDepartureTime: params.departureTime.trim(),
+                tripDepartureTimestamp: check.departureTimestamp!,
+                tripDepartureLocation: params.departureLocation.trim(),
+                pricePerSeat: Number(params.pricePerSeat),
+                updatedAt: nowIso,
+              }
+            : b
+        ),
+        scheduledTripChats: prev.scheduledTripChats.map((c) =>
+          c.tripId === params.tripId
+            ? {
+                ...c,
+                tripOriginCity: params.originCity.trim(),
+                tripDestinationCity: params.destinationCity.trim(),
+                tripDepartureDate: params.departureDate.trim(),
+                tripDepartureTime: params.departureTime.trim(),
+                updatedAt: nowIso,
+              }
+            : c
+        ),
+      }));
+      return;
+    }
+
+    await updateScheduledTrip({
+      ...params,
+      driverId: currentUser.uid,
+      vehicleType,
+    });
+  };
+
+  const handleStartScheduledTrip = async (trip: ScheduledTrip) => {
+    if (!currentUser || trip.driverId !== currentUser.uid) {
+      throw new Error('Apenas o motorista responsável pode iniciar esta viagem.');
+    }
+    const nowIso = new Date().toISOString();
+
+    if (envMode === 'sandbox') {
+      setSandbox((prev) => {
+        const confirmed = prev.scheduledTripBookings.filter(
+          (b) => b.tripId === trip.id && b.status === 'confirmed'
+        );
+        const notifs: AppNotification[] = confirmed.map((b) => ({
+          id: generateSafeId('notif'),
+          userId: b.passengerId,
+          title: 'Viagem agendada iniciada',
+          body: `${currentUser.name} iniciou a viagem ${trip.originCity} → ${trip.destinationCity}.`,
+          type: 'scheduled_trip_started',
+          scheduledTripId: trip.id,
+          scheduledBookingId: b.id,
+          read: false,
+          createdAt: nowIso,
+          expiresAt: computeNotificationExpiresAtIso(),
+        }));
+        return {
+          ...prev,
+          scheduledTrips: prev.scheduledTrips.map((t) =>
+            t.id === trip.id
+              ? { ...t, status: 'in_progress', startedAt: nowIso, updatedAt: nowIso }
+              : t
+          ),
+          notifications: [...notifs, ...prev.notifications],
+        };
+      });
+      return;
+    }
+
+    await startScheduledTrip(trip.id);
+    const confirmedBookings = fbDriverScheduledBookings.filter(
+      (b) => b.tripId === trip.id && b.status === 'confirmed'
+    );
+    confirmedBookings.forEach((b) => {
+      const title = 'Viagem agendada iniciada';
+      const body = `${currentUser.name} iniciou a viagem ${trip.originCity} → ${trip.destinationCity}.`;
+      createNotificationRecord({
+        userId: b.passengerId,
+        title,
+        body,
+        type: 'scheduled_trip_started',
+        scheduledTripId: trip.id,
+        scheduledBookingId: b.id,
+      }).catch(() => {});
+      dispatchOneSignalPush({
+        eventType: 'scheduled_trip_started',
+        title,
+        body,
+        externalUserIds: [b.passengerId],
+        rideId: trip.id,
+        idempotencyKey: `sch_start_${trip.id}_${b.passengerId}`,
+      }).catch(() => {});
+    });
+  };
+
+  const handleCompleteScheduledTrip = async (trip: ScheduledTrip) => {
+    if (!currentUser || trip.driverId !== currentUser.uid) {
+      throw new Error('Apenas o motorista responsável pode encerrar esta viagem.');
+    }
+    const nowIso = new Date().toISOString();
+    const expiresIso = new Date(Date.now() + SCHEDULED_HISTORY_RETENTION_MS).toISOString();
+
+    if (envMode === 'sandbox') {
+      setSandbox((prev) => {
+        const affected = prev.scheduledTripBookings.filter(
+          (b) => b.tripId === trip.id && b.status === 'confirmed'
+        );
+        const notifs: AppNotification[] = affected.map((b) => ({
+          id: generateSafeId('notif'),
+          userId: b.passengerId,
+          title: 'Viagem agendada encerrada',
+          body: `A viagem ${trip.originCity} → ${trip.destinationCity} foi concluída com sucesso.`,
+          type: 'scheduled_trip_completed',
+          scheduledTripId: trip.id,
+          scheduledBookingId: b.id,
+          read: false,
+          createdAt: nowIso,
+          expiresAt: computeNotificationExpiresAtIso(),
+        }));
+        return {
+          ...prev,
+          scheduledTrips: prev.scheduledTrips.map((t) =>
+            t.id === trip.id
+              ? {
+                  ...t,
+                  status: 'completed',
+                  completedAt: nowIso,
+                  historyExpiresAt: expiresIso,
+                  updatedAt: nowIso,
+                }
+              : t
+          ),
+          scheduledTripBookings: prev.scheduledTripBookings.map((b) =>
+            b.tripId === trip.id && b.status === 'confirmed'
+              ? { ...b, status: 'completed', updatedAt: nowIso }
+              : b
+          ),
+          scheduledTripChats: prev.scheduledTripChats.map((c) =>
+            c.tripId === trip.id && c.status === 'active'
+              ? { ...c, status: 'closed', expiresAt: expiresIso, updatedAt: nowIso }
+              : c
+          ),
+          notifications: [...notifs, ...prev.notifications],
+        };
+      });
+      return;
+    }
+
+    const { affectedBookings } = await completeScheduledTrip({
+      tripId: trip.id,
+      driverId: currentUser.uid,
+    });
+    affectedBookings.forEach((b) => {
+      const title = 'Viagem agendada encerrada';
+      const body = `A viagem ${trip.originCity} → ${trip.destinationCity} foi concluída com sucesso.`;
+      createNotificationRecord({
+        userId: b.passengerId,
+        title,
+        body,
+        type: 'scheduled_trip_completed',
+        scheduledTripId: trip.id,
+        scheduledBookingId: b.id,
+      }).catch(() => {});
+      dispatchOneSignalPush({
+        eventType: 'scheduled_trip_completed',
+        title,
+        body,
+        externalUserIds: [b.passengerId],
+        rideId: trip.id,
+        idempotencyKey: `sch_done_${trip.id}_${b.passengerId}`,
+      }).catch(() => {});
+    });
+  };
+
+  const handleCancelScheduledTrip = async (trip: ScheduledTrip, reason: string) => {
+    if (!currentUser || trip.driverId !== currentUser.uid) {
+      throw new Error('Apenas o motorista responsável pode cancelar esta viagem.');
+    }
+    const cleanReason = (reason || 'Cancelada pelo motorista').trim().slice(0, 240);
+    const nowIso = new Date().toISOString();
+    const expiresIso = new Date(Date.now() + SCHEDULED_HISTORY_RETENTION_MS).toISOString();
+
+    if (envMode === 'sandbox') {
+      setSandbox((prev) => {
+        const affected = prev.scheduledTripBookings.filter(
+          (b) => b.tripId === trip.id && b.status === 'confirmed'
+        );
+        const notifs: AppNotification[] = affected.map((b) => ({
+          id: generateSafeId('notif'),
+          userId: b.passengerId,
+          title: 'Viagem agendada cancelada',
+          body: `${trip.originCity} → ${trip.destinationCity} foi cancelada pelo motorista. Motivo: ${cleanReason}`,
+          type: 'scheduled_trip_cancelled',
+          scheduledTripId: trip.id,
+          scheduledBookingId: b.id,
+          read: false,
+          createdAt: nowIso,
+          expiresAt: computeNotificationExpiresAtIso(),
+        }));
+        return {
+          ...prev,
+          scheduledTrips: prev.scheduledTrips.map((t) =>
+            t.id === trip.id
+              ? {
+                  ...t,
+                  status: 'cancelled',
+                  cancelReason: cleanReason,
+                  cancelledAt: nowIso,
+                  historyExpiresAt: expiresIso,
+                  updatedAt: nowIso,
+                }
+              : t
+          ),
+          scheduledTripBookings: prev.scheduledTripBookings.map((b) =>
+            b.tripId === trip.id && b.status === 'confirmed'
+              ? {
+                  ...b,
+                  status: 'cancelled',
+                  cancelReason: cleanReason,
+                  cancelledBy: 'driver',
+                  cancelledAt: nowIso,
+                  updatedAt: nowIso,
+                }
+              : b
+          ),
+          scheduledTripChats: prev.scheduledTripChats.map((c) =>
+            c.tripId === trip.id && c.status === 'active'
+              ? { ...c, status: 'closed', expiresAt: expiresIso, updatedAt: nowIso }
+              : c
+          ),
+          notifications: [...notifs, ...prev.notifications],
+        };
+      });
+      return;
+    }
+
+    const { affectedBookings } = await cancelScheduledTrip({
+      tripId: trip.id,
+      driverId: currentUser.uid,
+      reason: cleanReason,
+    });
+    affectedBookings.forEach((b) => {
+      const title = 'Viagem agendada cancelada';
+      const body = `${trip.originCity} → ${trip.destinationCity} foi cancelada pelo motorista. Motivo: ${cleanReason}`;
+      createNotificationRecord({
+        userId: b.passengerId,
+        title,
+        body,
+        type: 'scheduled_trip_cancelled',
+        scheduledTripId: trip.id,
+        scheduledBookingId: b.id,
+      }).catch(() => {});
+      dispatchOneSignalPush({
+        eventType: 'scheduled_trip_cancelled',
+        title,
+        body,
+        externalUserIds: [b.passengerId],
+        rideId: trip.id,
+        idempotencyKey: `sch_cancel_${trip.id}_${b.passengerId}`,
+      }).catch(() => {});
+    });
+  };
+
+  const handleReserveScheduledSeat = async (params: {
+    trip: ScheduledTrip;
+    pickupAddress: string;
+    pickupReference?: string;
+    pickupNotes?: string;
+    passengerPhone?: string;
+  }): Promise<{ bookingId: string; chatId: string }> => {
+    if (!currentUser || isUserCurrentlyRestricted(currentUser)) {
+      throw new Error('Sua conta não está habilitada para realizar reservas.');
+    }
+
+    if (envMode === 'sandbox') {
+      const latestTrip =
+        sandbox.scheduledTrips.find((t) => t.id === params.trip.id) || params.trip;
+      const bookingId = getScheduledBookingId(latestTrip.id, currentUser.uid);
+      const chatId = getScheduledChatId(latestTrip.id, currentUser.uid);
+      const existingBooking = sandbox.scheduledTripBookings.find((b) => b.id === bookingId);
+
+      const check = validateBookingEligibility({
+        trip: latestTrip,
+        callerUid: currentUser.uid,
+        existingBooking,
+        pickupAddress: params.pickupAddress,
+      });
+      if (!check.allowed) {
+        throw new Error(check.reason || 'Não foi possível confirmar sua reserva.');
+      }
+
+      const deltaRes = computeTripStateAfterSeatDelta(latestTrip, -1);
+      if (!deltaRes.valid) {
+        throw new Error('Não há mais vagas disponíveis nesta viagem.');
+      }
+
+      const nowIso = new Date().toISOString();
+      const newBooking: ScheduledTripBooking = {
+        id: bookingId,
+        tripId: latestTrip.id,
+        driverId: latestTrip.driverId,
+        passengerId: currentUser.uid,
+        passengerName: currentUser.name,
+        passengerPhotoURL: currentUser.photoURL,
+        passengerPhone: (params.passengerPhone || currentUser.phone || '').trim() || undefined,
+        pickupAddress: params.pickupAddress.trim(),
+        pickupReference: params.pickupReference?.trim() || undefined,
+        pickupNotes: params.pickupNotes?.trim() || undefined,
+        seatsReserved: 1,
+        pricePerSeat: latestTrip.pricePerSeat,
+        tripOriginCity: latestTrip.originCity,
+        tripDestinationCity: latestTrip.destinationCity,
+        tripDepartureDate: latestTrip.departureDate,
+        tripDepartureTime: latestTrip.departureTime,
+        tripDepartureTimestamp: latestTrip.departureTimestamp,
+        tripDepartureLocation: latestTrip.departureLocation,
+        driverName: latestTrip.driverName,
+        driverPhotoURL: latestTrip.driverPhotoURL,
+        driverRating: latestTrip.driverRating,
+        vehicleInfo: latestTrip.vehicleInfo,
+        status: 'confirmed',
+        createdAt: existingBooking?.createdAt || nowIso,
+        updatedAt: nowIso,
+      };
+
+      setSandbox((prev) => {
+        const prevTrip = prev.scheduledTrips.find((t) => t.id === latestTrip.id);
+        if (!prevTrip) return prev;
+        const freshDelta = computeTripStateAfterSeatDelta(prevTrip, -1);
+        if (!freshDelta.valid) return prev;
+
+        const hasBooking = prev.scheduledTripBookings.some((b) => b.id === bookingId);
+        const hasChat = prev.scheduledTripChats.some((c) => c.id === chatId);
+        const newChat: ScheduledTripChat = {
+          id: chatId,
+          tripId: latestTrip.id,
+          bookingId,
+          driverId: latestTrip.driverId,
+          driverName: latestTrip.driverName,
+          passengerId: currentUser.uid,
+          passengerName: currentUser.name,
+          tripOriginCity: latestTrip.originCity,
+          tripDestinationCity: latestTrip.destinationCity,
+          tripDepartureDate: latestTrip.departureDate,
+          tripDepartureTime: latestTrip.departureTime,
+          status: 'active',
+          unreadByDriver: 0,
+          unreadByPassenger: 0,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        const driverNotif: AppNotification = {
+          id: generateSafeId('notif'),
+          userId: latestTrip.driverId,
+          title: 'Nova vaga reservada',
+          body: `${currentUser.name} reservou 1 vaga para ${latestTrip.destinationCity}. Embarque: ${params.pickupAddress.trim()}.`,
+          type: 'scheduled_trip_booked',
+          scheduledTripId: latestTrip.id,
+          scheduledBookingId: bookingId,
+          scheduledChatId: chatId,
+          read: false,
+          createdAt: nowIso,
+          expiresAt: computeNotificationExpiresAtIso(),
+        };
+
+        return {
+          ...prev,
+          scheduledTrips: prev.scheduledTrips.map((t) =>
+            t.id === latestTrip.id
+              ? {
+                  ...t,
+                  availableSeats: freshDelta.nextAvailableSeats,
+                  status: freshDelta.nextStatus,
+                  updatedAt: nowIso,
+                }
+              : t
+          ),
+          scheduledTripBookings: hasBooking
+            ? prev.scheduledTripBookings.map((b) => (b.id === bookingId ? newBooking : b))
+            : [newBooking, ...prev.scheduledTripBookings],
+          scheduledTripChats: hasChat
+            ? prev.scheduledTripChats.map((c) =>
+                c.id === chatId
+                  ? { ...c, status: 'active', expiresAt: undefined, updatedAt: nowIso }
+                  : c
+              )
+            : [newChat, ...prev.scheduledTripChats],
+          notifications: [driverNotif, ...prev.notifications],
+        };
+      });
+
+      return { bookingId, chatId };
+    }
+
+    const res = await bookScheduledTripSeatAtomic({
+      tripId: params.trip.id,
+      passengerId: currentUser.uid,
+      passengerName: currentUser.name,
+      passengerPhone: params.passengerPhone || currentUser.phone,
+      passengerPhotoURL: currentUser.photoURL,
+      pickupAddress: params.pickupAddress,
+      pickupReference: params.pickupReference,
+      pickupNotes: params.pickupNotes,
+    });
+
+    const title = 'Nova vaga reservada';
+    const body = `${currentUser.name} reservou 1 vaga para ${res.trip.destinationCity}. Embarque: ${params.pickupAddress.trim()}.`;
+    createNotificationRecord({
+      userId: res.trip.driverId,
+      title,
+      body,
+      type: 'scheduled_trip_booked',
+      scheduledTripId: res.trip.id,
+      scheduledBookingId: res.bookingId,
+      scheduledChatId: res.chatId,
+    }).catch(() => {});
+    dispatchOneSignalPush({
+      eventType: 'scheduled_trip_booked',
+      title,
+      body,
+      externalUserIds: [res.trip.driverId],
+      rideId: res.trip.id,
+      idempotencyKey: `sch_book_${res.bookingId}_${Date.now()}`,
+    }).catch(() => {});
+
+    return { bookingId: res.bookingId, chatId: res.chatId };
+  };
+
+  const handleCancelScheduledBooking = async (params: {
+    booking: ScheduledTripBooking;
+    reason: string;
+  }) => {
+    if (!currentUser) throw new Error('Faça login para cancelar sua reserva.');
+    const cleanReason = (params.reason || 'Cancelada pelo passageiro').trim().slice(0, 240);
+
+    if (envMode === 'sandbox') {
+      const trip = sandbox.scheduledTrips.find((t) => t.id === params.booking.tripId);
+      const check = canPassengerCancelBooking(params.booking, trip, currentUser.uid);
+      if (!check.allowed) {
+        throw new Error(check.reason || 'Não foi possível cancelar esta reserva.');
+      }
+      const chatId = getScheduledChatId(params.booking.tripId, currentUser.uid);
+      const nowIso = new Date().toISOString();
+      const expiresIso = new Date(Date.now() + SCHEDULED_HISTORY_RETENTION_MS).toISOString();
+
+      setSandbox((prev) => {
+        const targetTrip = prev.scheduledTrips.find((t) => t.id === params.booking.tripId);
+        const deltaRes = targetTrip ? computeTripStateAfterSeatDelta(targetTrip, 1) : null;
+        const driverNotif: AppNotification = {
+          id: generateSafeId('notif'),
+          userId: params.booking.driverId,
+          title: 'Reserva cancelada pelo passageiro',
+          body: `${currentUser.name} cancelou a vaga para ${params.booking.tripDestinationCity}. Motivo: ${cleanReason}`,
+          type: 'scheduled_trip_booking_cancelled',
+          scheduledTripId: params.booking.tripId,
+          scheduledBookingId: params.booking.id,
+          read: false,
+          createdAt: nowIso,
+          expiresAt: computeNotificationExpiresAtIso(),
+        };
+
+        return {
+          ...prev,
+          scheduledTrips:
+            targetTrip && deltaRes?.valid
+              ? prev.scheduledTrips.map((t) =>
+                  t.id === params.booking.tripId
+                    ? {
+                        ...t,
+                        availableSeats: deltaRes.nextAvailableSeats,
+                        status: deltaRes.nextStatus,
+                        updatedAt: nowIso,
+                      }
+                    : t
+                )
+              : prev.scheduledTrips,
+          scheduledTripBookings: prev.scheduledTripBookings.map((b) =>
+            b.id === params.booking.id
+              ? {
+                  ...b,
+                  status: 'cancelled',
+                  cancelReason: cleanReason,
+                  cancelledBy: 'passenger',
+                  cancelledAt: nowIso,
+                  updatedAt: nowIso,
+                }
+              : b
+          ),
+          scheduledTripChats: prev.scheduledTripChats.map((c) =>
+            c.id === chatId
+              ? { ...c, status: 'closed', expiresAt: expiresIso, updatedAt: nowIso }
+              : c
+          ),
+          notifications: [driverNotif, ...prev.notifications],
+        };
+      });
+      return;
+    }
+
+    const { trip } = await cancelScheduledTripBookingAtomic({
+      bookingId: params.booking.id,
+      tripId: params.booking.tripId,
+      passengerId: currentUser.uid,
+      reason: cleanReason,
+    });
+
+    const title = 'Reserva cancelada pelo passageiro';
+    const body = `${currentUser.name} cancelou a vaga para ${trip.destinationCity}. Motivo: ${cleanReason}`;
+    createNotificationRecord({
+      userId: trip.driverId,
+      title,
+      body,
+      type: 'scheduled_trip_booking_cancelled',
+      scheduledTripId: trip.id,
+      scheduledBookingId: params.booking.id,
+    }).catch(() => {});
+    dispatchOneSignalPush({
+      eventType: 'scheduled_trip_booking_cancelled',
+      title,
+      body,
+      externalUserIds: [trip.driverId],
+      rideId: trip.id,
+      idempotencyKey: `sch_bkg_cancel_${params.booking.id}_${Date.now()}`,
+    }).catch(() => {});
+  };
+
+  const handleSendScheduledChatMessage = async (
+    chat: ScheduledTripChat,
+    rawText: string
+  ) => {
+    if (!currentUser) throw new Error('Faça login para enviar mensagens.');
+    const check = validateChatMessageText(rawText);
+    if (!check.valid) {
+      throw new Error(check.error || 'Digite uma mensagem válida.');
+    }
+    if (chat.status !== 'active') {
+      throw new Error('Esta conversa já foi encerrada.');
+    }
+
+    const senderRole: 'passenger' | 'driver' =
+      currentUser.uid === chat.driverId ? 'driver' : 'passenger';
+    const recipientId = senderRole === 'driver' ? chat.passengerId : chat.driverId;
+
+    if (envMode === 'sandbox') {
+      const nowIso = new Date().toISOString();
+      const newMsg: ScheduledTripMessage = {
+        id: generateSafeId('smsg'),
+        chatId: chat.id,
+        tripId: chat.tripId,
+        bookingId: chat.bookingId,
+        driverId: chat.driverId,
+        passengerId: chat.passengerId,
+        senderId: currentUser.uid,
+        senderName: currentUser.name,
+        senderRole,
+        text: check.sanitized,
+        createdAt: nowIso,
+      };
+      const chatNotif: AppNotification = {
+        id: generateSafeId('notif'),
+        userId: recipientId,
+        title: `Mensagem de ${currentUser.name.split(' ')[0]}`,
+        body: check.sanitized,
+        type: 'scheduled_trip_chat',
+        scheduledTripId: chat.tripId,
+        scheduledBookingId: chat.bookingId,
+        scheduledChatId: chat.id,
+        read: false,
+        createdAt: nowIso,
+        expiresAt: computeNotificationExpiresAtIso(),
+      };
+      setSandbox((prev) => ({
+        ...prev,
+        scheduledTripMessages: [...prev.scheduledTripMessages, newMsg],
+        scheduledTripChats: prev.scheduledTripChats.map((c) =>
+          c.id === chat.id
+            ? {
+                ...c,
+                lastMessageText: check.sanitized,
+                lastMessageAt: nowIso,
+                lastMessageSenderId: currentUser.uid,
+                unreadByDriver:
+                  senderRole === 'passenger' ? (c.unreadByDriver || 0) + 1 : c.unreadByDriver,
+                unreadByPassenger:
+                  senderRole === 'driver' ? (c.unreadByPassenger || 0) + 1 : c.unreadByPassenger,
+                updatedAt: nowIso,
+              }
+            : c
+        ),
+        notifications: [chatNotif, ...prev.notifications],
+      }));
+      return;
+    }
+
+    const msgId = await sendScheduledChatMessage({
+      chat,
+      senderId: currentUser.uid,
+      senderName: currentUser.name,
+      senderRole,
+      text: check.sanitized,
+    });
+
+    const title = `Mensagem de ${currentUser.name.split(' ')[0]}`;
+    createNotificationRecord({
+      userId: recipientId,
+      title,
+      body: check.sanitized,
+      type: 'scheduled_trip_chat',
+      scheduledTripId: chat.tripId,
+      scheduledBookingId: chat.bookingId,
+      scheduledChatId: chat.id,
+    }).catch(() => {});
+    dispatchOneSignalPush({
+      eventType: 'scheduled_trip_chat',
+      title,
+      body: check.sanitized,
+      externalUserIds: [recipientId],
+      rideId: chat.tripId,
+      idempotencyKey: `sch_chat_${chat.id}_${msgId}`,
+    }).catch(() => {});
+  };
+
+  const handleMarkScheduledChatRead = async (chatId: string) => {
+    if (!currentUser) return;
+    if (envMode === 'sandbox') {
+      setSandbox((prev) => ({
+        ...prev,
+        scheduledTripChats: prev.scheduledTripChats.map((c) => {
+          if (c.id !== chatId) return c;
+          const isDriver = c.driverId === currentUser.uid;
+          return {
+            ...c,
+            ...(isDriver ? { unreadByDriver: 0 } : { unreadByPassenger: 0 }),
+          };
+        }),
+      }));
+      return;
+    }
+    const target = fbScheduledChats.find((c) => c.id === chatId);
+    const role: 'passenger' | 'driver' =
+      target?.driverId === currentUser.uid || activeRole === 'driver' ? 'driver' : 'passenger';
+    await markScheduledChatRead(chatId, role);
+  };
+
+  const handleOpenScheduledNotification = (notif: AppNotification) => {
+    if (activeRole === 'passenger') {
+      setPassengerTabSignal((prev) => ({
+        tab: 'scheduled',
+        seq: (prev?.seq ?? 0) + 1,
+      }));
+      setPassengerScheduledFocus((prev) => ({
+        tripId: notif.scheduledTripId,
+        bookingId: notif.scheduledBookingId,
+        chatId: notif.scheduledChatId,
+        seq: (prev?.seq ?? 0) + 1,
+      }));
+    } else if (activeRole === 'driver') {
+      setDriverTabSignal((prev) => ({
+        tab: 'scheduled',
+        seq: (prev?.seq ?? 0) + 1,
+      }));
+      setDriverScheduledFocus((prev) => ({
+        tripId: notif.scheduledTripId,
+        bookingId: notif.scheduledBookingId,
+        chatId: notif.scheduledChatId,
+        seq: (prev?.seq ?? 0) + 1,
+      }));
+    }
+  };
+
   const handleSubmitRating = async (params: {
     rideId: string;
     driverId: string;
     score: number;
     comment: string;
   }) => {
-    if (!currentUser) return;
+    if (!currentUser) {
+      throw new Error('Faça login novamente para enviar sua avaliação.');
+    }
     if (envMode === 'sandbox') {
+      const targetRide = sandbox.rides.find((r) => r.id === params.rideId);
+      const validation = validateBidirectionalRatingInput({
+        callerUid: currentUser.uid,
+        rideId: params.rideId,
+        raterRole: 'passenger',
+        passengerId: currentUser.uid,
+        driverId: params.driverId,
+        rideStatus: targetRide?.status || 'requested',
+        ridePassengerId: targetRide?.passengerId || '',
+        rideDriverId: targetRide?.driverId,
+        score: params.score,
+        alreadyRatedFlag: Boolean(
+          targetRide?.rated ||
+            targetRide?.passengerRated ||
+            sandbox.ratings.some((r) => r.id === `rat_p_${params.rideId}`)
+        ),
+      });
+      if (!validation.allowed) {
+        throw new Error(validation.reason || 'Não foi possível validar sua avaliação.');
+      }
+
       const nowIso = new Date().toISOString();
-      const ratingId = `rat_p_${params.rideId}`;
+      const ratingId = validation.ratingId;
       setSandbox((prev) => {
         if (prev.ratings.some((r) => r.id === ratingId)) {
           return prev;
@@ -2003,8 +3229,8 @@ export default function App() {
           raterRole: 'passenger',
           targetUserId: params.driverId,
           raterName: currentUser.name,
-          score: params.score,
-          comment: params.comment,
+          score: validation.safeScore,
+          comment: params.comment.trim().slice(0, 400),
           createdAt: nowIso,
         };
         const allDriverRatings = [
@@ -2015,7 +3241,7 @@ export default function App() {
         ];
         const avg =
           allDriverRatings.reduce((s, r) => s + r.score, 0) / allDriverRatings.length;
-        const nextAvg = Number(avg.toFixed(1));
+        const nextAvg = Number(avg.toFixed(2));
         const otherSummaries = prev.userRatings.filter((u) => u.uid !== params.driverId);
         return {
           ...prev,
@@ -2039,6 +3265,26 @@ export default function App() {
       });
       return;
     }
+
+    const localRide = [...fbPassengerRides, ...fbAdminRides].find((r) => r.id === params.rideId);
+    if (localRide) {
+      const precheck = validateBidirectionalRatingInput({
+        callerUid: currentUser.uid,
+        rideId: params.rideId,
+        raterRole: 'passenger',
+        passengerId: currentUser.uid,
+        driverId: params.driverId,
+        rideStatus: localRide.status,
+        ridePassengerId: localRide.passengerId,
+        rideDriverId: localRide.driverId,
+        score: params.score,
+        alreadyRatedFlag: Boolean(localRide.rated || localRide.passengerRated),
+      });
+      if (!precheck.allowed) {
+        throw new Error(precheck.reason || 'Não foi possível validar sua avaliação.');
+      }
+    }
+
     await submitBidirectionalRating({
       rideId: params.rideId,
       passengerId: currentUser.uid,
@@ -2056,10 +3302,32 @@ export default function App() {
     score: number;
     comment: string;
   }) => {
-    if (!currentUser) return;
+    if (!currentUser) {
+      throw new Error('Faça login novamente para enviar sua avaliação.');
+    }
     if (envMode === 'sandbox') {
+      const targetRide = sandbox.rides.find((r) => r.id === params.rideId);
+      const validation = validateBidirectionalRatingInput({
+        callerUid: currentUser.uid,
+        rideId: params.rideId,
+        raterRole: 'driver',
+        passengerId: params.passengerId,
+        driverId: currentUser.uid,
+        rideStatus: targetRide?.status || 'requested',
+        ridePassengerId: targetRide?.passengerId || '',
+        rideDriverId: targetRide?.driverId,
+        score: params.score,
+        alreadyRatedFlag: Boolean(
+          targetRide?.driverRated ||
+            sandbox.ratings.some((r) => r.id === `rat_d_${params.rideId}`)
+        ),
+      });
+      if (!validation.allowed) {
+        throw new Error(validation.reason || 'Não foi possível validar sua avaliação.');
+      }
+
       const nowIso = new Date().toISOString();
-      const ratingId = `rat_d_${params.rideId}`;
+      const ratingId = validation.ratingId;
       setSandbox((prev) => {
         if (prev.ratings.some((r) => r.id === ratingId)) {
           return prev;
@@ -2072,8 +3340,8 @@ export default function App() {
           raterRole: 'driver',
           targetUserId: params.passengerId,
           raterName: currentUser.name,
-          score: params.score,
-          comment: params.comment,
+          score: validation.safeScore,
+          comment: params.comment.trim().slice(0, 400),
           createdAt: nowIso,
         };
         const allPassengerRatings = [
@@ -2107,6 +3375,25 @@ export default function App() {
         };
       });
       return;
+    }
+
+    const localRide = [...fbDriverRides, ...fbAdminRides].find((r) => r.id === params.rideId);
+    if (localRide) {
+      const precheck = validateBidirectionalRatingInput({
+        callerUid: currentUser.uid,
+        rideId: params.rideId,
+        raterRole: 'driver',
+        passengerId: params.passengerId,
+        driverId: currentUser.uid,
+        rideStatus: localRide.status,
+        ridePassengerId: localRide.passengerId,
+        rideDriverId: localRide.driverId,
+        score: params.score,
+        alreadyRatedFlag: Boolean(localRide.driverRated),
+      });
+      if (!precheck.allowed) {
+        throw new Error(precheck.reason || 'Não foi possível validar sua avaliação.');
+      }
     }
 
     await submitBidirectionalRating({
@@ -3151,6 +4438,165 @@ export default function App() {
     await toggleUserActiveAdmin(uid, active);
   };
 
+  // Stable callback & memoized data projections for Passenger/Driver workspaces (prevents child effect storms)
+  const latestWorkspaceActionsRef = useRef({
+    handleSyncApproachTracking,
+    handleSyncDriverGps,
+    handleCancelRide,
+    handleAcceptRide,
+    handleDeclineRide,
+    handleAdvanceRideStatus,
+    handleRequestRide,
+    handleToggleDriverOnline,
+  });
+  latestWorkspaceActionsRef.current = {
+    handleSyncApproachTracking,
+    handleSyncDriverGps,
+    handleCancelRide,
+    handleAcceptRide,
+    handleDeclineRide,
+    handleAdvanceRideStatus,
+    handleRequestRide,
+    handleToggleDriverOnline,
+  };
+
+  const stableSyncApproachTracking = useCallback(
+    (params: Parameters<typeof handleSyncApproachTracking>[0]) =>
+      latestWorkspaceActionsRef.current.handleSyncApproachTracking(params),
+    []
+  );
+  const stableSyncDriverGps = useCallback(
+    (location: { lat: number; lng: number }, gpsActive: boolean) =>
+      latestWorkspaceActionsRef.current.handleSyncDriverGps(location, gpsActive),
+    []
+  );
+  const stableCancelPassengerRide = useCallback(
+    (rideId: string, reason: string) =>
+      latestWorkspaceActionsRef.current.handleCancelRide(rideId, reason, 'passenger'),
+    []
+  );
+  const stableCancelDriverRide = useCallback(
+    (rideId: string, reason: string) =>
+      latestWorkspaceActionsRef.current.handleCancelRide(rideId, reason, 'driver'),
+    []
+  );
+  const stableAcceptRide = useCallback(
+    (rideId: string, location?: { lat: number; lng: number }) =>
+      latestWorkspaceActionsRef.current.handleAcceptRide(rideId, location),
+    []
+  );
+  const stableDeclineRide = useCallback(
+    (rideId: string) => latestWorkspaceActionsRef.current.handleDeclineRide(rideId),
+    []
+  );
+  const stableAdvanceRideStatus = useCallback(
+    (ride: Ride, nextStatus: RideStatus, location?: { lat: number; lng: number }) =>
+      latestWorkspaceActionsRef.current.handleAdvanceRideStatus(ride, nextStatus, location),
+    []
+  );
+  const stableRequestRide = useCallback(
+    (params: Parameters<typeof handleRequestRide>[0]) =>
+      latestWorkspaceActionsRef.current.handleRequestRide(params),
+    []
+  );
+  const stableToggleDriverOnline = useCallback(
+    (online: boolean, location?: { lat: number; lng: number }, gpsActive?: boolean) =>
+      latestWorkspaceActionsRef.current.handleToggleDriverOnline(online, location, gpsActive),
+    []
+  );
+
+  const visibleSandboxRides = useMemo(
+    () => partitionRidesByRetention(sandbox.rides, retentionNowMs).kept,
+    [sandbox.rides, retentionNowMs]
+  );
+  const visibleFbPassengerRides = useMemo(
+    () => partitionRidesByRetention(fbPassengerRides, retentionNowMs).kept,
+    [fbPassengerRides, retentionNowMs]
+  );
+  const visibleFbDriverRides = useMemo(
+    () => partitionRidesByRetention(fbDriverRides, retentionNowMs).kept,
+    [fbDriverRides, retentionNowMs]
+  );
+  const visibleFbAdminRides = useMemo(
+    () => partitionRidesByRetention(fbAdminRides, retentionNowMs).kept,
+    [fbAdminRides, retentionNowMs]
+  );
+
+  const passengerRidesList = useMemo(() => {
+    const uid = currentUser?.uid;
+    if (!uid) return [];
+    if (envMode === 'sandbox') {
+      return visibleSandboxRides.filter((r) => r.passengerId === uid);
+    }
+    if (isFirebaseAdmin) {
+      return visibleFbAdminRides.filter((r) => r.passengerId === uid);
+    }
+    return visibleFbPassengerRides;
+  }, [
+    envMode,
+    currentUser?.uid,
+    isFirebaseAdmin,
+    visibleSandboxRides,
+    visibleFbAdminRides,
+    visibleFbPassengerRides,
+  ]);
+
+  const driverRidesList = useMemo(() => {
+    const uid = currentUser?.uid;
+    if (!uid) return [];
+    if (envMode === 'sandbox') {
+      return visibleSandboxRides.filter((r) => r.driverId === uid);
+    }
+    if (isFirebaseAdmin) {
+      return visibleFbAdminRides.filter((r) => r.driverId === uid);
+    }
+    return visibleFbDriverRides;
+  }, [
+    envMode,
+    currentUser?.uid,
+    isFirebaseAdmin,
+    visibleSandboxRides,
+    visibleFbAdminRides,
+    visibleFbDriverRides,
+  ]);
+
+  const driverOpenRidesList = useMemo(() => {
+    if (envMode === 'sandbox') {
+      return visibleSandboxRides.filter(
+        (r) => r.status === 'requested' || r.status === 'searching_driver'
+      );
+    }
+    if (isFirebaseAdmin) {
+      return visibleFbAdminRides.filter(
+        (r) => r.status === 'requested' || r.status === 'searching_driver'
+      );
+    }
+    return fbOpenRides;
+  }, [envMode, isFirebaseAdmin, visibleSandboxRides, visibleFbAdminRides, fbOpenRides]);
+
+  const activeOnlineDrivers: OnlineDriverPresence[] = useMemo(() => {
+    if (envMode !== 'sandbox') return fbOnlineDrivers;
+    return sandbox.drivers
+      .filter((d) => d.online && d.approvalStatus === 'approved' && d.currentLocation)
+      .map((d) => {
+        const matchedVehicle = getActiveDriverVehicle(
+          sandbox.vehicles.filter((v) => v.driverId === d.uid),
+          d
+        ).activeVehicle;
+        return {
+          uid: d.uid,
+          online: d.online,
+          available: d.available,
+          gpsActive: true,
+          lat: d.currentLocation!.lat,
+          lng: d.currentLocation!.lng,
+          vehicleType: matchedVehicle?.vehicleType || d.activeVehicleType || 'car',
+          vehicleLabel: d.vehicleSummary?.split(' · ').slice(0, 3).join(' · '),
+          updatedAt: d.updatedAt,
+        };
+      });
+  }, [envMode, fbOnlineDrivers, sandbox.drivers, sandbox.vehicles]);
+
   // --- Direct Public Legal Routes (/privacidade and /termos) ---
   if (typeof window !== 'undefined') {
     const pathname = window.location.pathname.toLowerCase();
@@ -3380,37 +4826,6 @@ export default function App() {
     storedLockFlag: isPushLockedInStorage(),
   });
 
-  const activeOnlineDrivers: OnlineDriverPresence[] =
-    envMode === 'sandbox'
-      ? sandbox.drivers
-          .filter((d) => d.online && d.approvalStatus === 'approved' && d.currentLocation)
-          .map((d) => {
-            const matchedVehicle = getActiveDriverVehicle(
-              sandbox.vehicles.filter((v) => v.driverId === d.uid),
-              d
-            ).activeVehicle;
-            return {
-              uid: d.uid,
-              online: d.online,
-              available: d.available,
-              gpsActive: true,
-              lat: d.currentLocation!.lat,
-              lng: d.currentLocation!.lng,
-              vehicleType: matchedVehicle?.vehicleType || d.activeVehicleType || 'car',
-              vehicleLabel: d.vehicleSummary?.split(' · ').slice(0, 3).join(' · '),
-              updatedAt: d.updatedAt,
-            };
-          })
-      : fbOnlineDrivers;
-
-  const visibleSandboxRides = partitionRidesByRetention(sandbox.rides, retentionNowMs).kept;
-  const visibleFbPassengerRides = partitionRidesByRetention(
-    fbPassengerRides,
-    retentionNowMs
-  ).kept;
-  const visibleFbDriverRides = partitionRidesByRetention(fbDriverRides, retentionNowMs).kept;
-  const visibleFbAdminRides = partitionRidesByRetention(fbAdminRides, retentionNowMs).kept;
-
   const sandboxPassengerSummary: UserRatingSummary | null =
     envMode === 'sandbox'
       ? sandbox.userRatings.find((u) => u.uid === currentUser.uid) || null
@@ -3422,6 +4837,24 @@ export default function App() {
           (r) => r.passengerId === currentUser.uid && r.raterRole === 'driver'
         )
       : fbPassengerReceivedRatings;
+
+  const driverRatingSummaryForView: UserRatingSummary | null =
+    envMode === 'sandbox'
+      ? sandbox.userRatings.find((u) => u.uid === currentDriver.uid) || null
+      : fbDriverRatingSummary;
+
+  const driverReceivedRatingsForView: RatingRecord[] =
+    envMode === 'sandbox'
+      ? sandbox.ratings.filter(
+          (r) => r.driverId === currentDriver.uid && (r.raterRole || 'passenger') === 'passenger'
+        )
+      : fbDriverReceivedRatings;
+
+  const resolvedDriverAcceptRating = resolveLiveRatingStats({
+    summary: driverRatingSummaryForView,
+    receivedRatings: driverReceivedRatingsForView,
+    fallbackAverage: currentDriver.rating,
+  }).average;
 
   return (
     <div className="min-h-screen pm-canvas flex flex-col">
@@ -3545,6 +4978,14 @@ export default function App() {
                     }
                   }}
                   onOpenNotificationItem={(notif) => {
+                    if (
+                      notif.scheduledTripId ||
+                      notif.scheduledBookingId ||
+                      notif.scheduledChatId
+                    ) {
+                      handleOpenScheduledNotification(notif);
+                      return;
+                    }
                     if (activeRole === 'passenger') {
                       setPassengerTabSignal((prev) => ({
                         tab: notif.rideId ? 'home' : 'notifications',
@@ -3704,12 +5145,6 @@ export default function App() {
         ) : (
           <>
             {activeRole === 'passenger' && (() => {
-              const passengerRidesList =
-                envMode === 'sandbox'
-                  ? visibleSandboxRides.filter((r) => r.passengerId === currentUser.uid)
-                  : isFirebaseAdmin
-                    ? visibleFbAdminRides.filter((r) => r.passengerId === currentUser.uid)
-                    : visibleFbPassengerRides;
               const passengerActiveRide = passengerRidesList.find(
                 (r) =>
                   r.status === 'accepted' ||
@@ -3734,10 +5169,8 @@ export default function App() {
                   pushTokens={userPushTokens}
                   onlineDrivers={activeOnlineDrivers}
                   settings={currentSettings}
-                  onRequestRide={handleRequestRide}
-                  onCancelRide={(rideId, reason) =>
-                    handleCancelRide(rideId, reason, 'passenger')
-                  }
+                  onRequestRide={stableRequestRide}
+                  onCancelRide={stableCancelPassengerRide}
                   onSubmitRating={handleSubmitRating}
                   onMarkNotificationRead={handleMarkNotificationRead}
                   onMarkAllNotificationsRead={handleMarkAllNotificationsRead}
@@ -3752,6 +5185,36 @@ export default function App() {
                     envMode === 'sandbox' ? sandbox.rideMessages : fbRideChatMessages
                   }
                   onSendChatMessage={handleSendChatMessage}
+                  scheduledTrips={
+                    envMode === 'sandbox' ? sandbox.scheduledTrips : fbScheduledTrips
+                  }
+                  scheduledBookings={
+                    envMode === 'sandbox'
+                      ? sandbox.scheduledTripBookings.filter(
+                          (b) => b.passengerId === currentUser.uid
+                        )
+                      : fbPassengerScheduledBookings
+                  }
+                  scheduledChats={
+                    envMode === 'sandbox'
+                      ? sandbox.scheduledTripChats.filter(
+                          (c) => c.passengerId === currentUser.uid
+                        )
+                      : fbScheduledChats.filter((c) => c.passengerId === currentUser.uid)
+                  }
+                  scheduledMessages={
+                    envMode === 'sandbox'
+                      ? sandbox.scheduledTripMessages
+                      : fbScheduledChatMessages
+                  }
+                  onReserveScheduledSeat={handleReserveScheduledSeat}
+                  onCancelScheduledBooking={handleCancelScheduledBooking}
+                  onSendScheduledChatMessage={handleSendScheduledChatMessage}
+                  onMarkScheduledChatRead={handleMarkScheduledChatRead}
+                  onScheduledChatTargetChange={setActiveScheduledChatId}
+                  scheduledFocusSignal={passengerScheduledFocus}
+                  onConsumeScheduledFocus={() => setPassengerScheduledFocus(null)}
+                  onOpenScheduledNotification={handleOpenScheduledNotification}
                   theme={theme}
                   onToggleTheme={handleToggleTheme}
                   onLogout={handleLogout}
@@ -3761,12 +5224,6 @@ export default function App() {
             })()}
 
             {activeRole === 'driver' && (() => {
-              const driverRidesList =
-                envMode === 'sandbox'
-                  ? visibleSandboxRides.filter((r) => r.driverId === currentUser.uid)
-                  : isFirebaseAdmin
-                    ? visibleFbAdminRides.filter((r) => r.driverId === currentUser.uid)
-                    : visibleFbDriverRides;
               const driverActiveRide = driverRidesList.find(
                 (r) =>
                   r.status === 'accepted' ||
@@ -3789,32 +5246,18 @@ export default function App() {
                   vehicles={currentDriverVehicles}
                   driverRides={driverRidesList}
                   liveTracking={driverLiveTracking}
-                  openRides={
-                    envMode === 'sandbox'
-                      ? visibleSandboxRides.filter(
-                          (r) =>
-                            r.status === 'requested' || r.status === 'searching_driver'
-                        )
-                      : isFirebaseAdmin
-                        ? visibleFbAdminRides.filter(
-                            (r) =>
-                              r.status === 'requested' || r.status === 'searching_driver'
-                          )
-                        : fbOpenRides
-                  }
+                  openRides={driverOpenRidesList}
                   notifications={userNotifications}
                   pushTokens={userPushTokens}
                   onlineDrivers={activeOnlineDrivers}
                   settings={currentSettings}
-                  onToggleOnline={handleToggleDriverOnline}
-                  onSyncDriverGps={handleSyncDriverGps}
-                  onSyncApproachTracking={handleSyncApproachTracking}
-                  onAcceptRide={handleAcceptRide}
-                  onDeclineRide={handleDeclineRide}
-                  onAdvanceRideStatus={handleAdvanceRideStatus}
-                  onCancelRide={(rideId, reason) =>
-                    handleCancelRide(rideId, reason, 'driver')
-                  }
+                  onToggleOnline={stableToggleDriverOnline}
+                  onSyncDriverGps={stableSyncDriverGps}
+                  onSyncApproachTracking={stableSyncApproachTracking}
+                  onAcceptRide={stableAcceptRide}
+                  onDeclineRide={stableDeclineRide}
+                  onAdvanceRideStatus={stableAdvanceRideStatus}
+                  onCancelRide={stableCancelDriverRide}
                   onSaveVehicle={handleSaveVehicle}
                   onSwitchVehicleMode={handleSwitchVehicleMode}
                   onUpdateProfile={handleUpdateProfile}
@@ -3825,6 +5268,8 @@ export default function App() {
                   onRegisterExpoToken={handleRegisterExpoToken}
                   onSendTestPush={handleSendTestPush}
                   onSubmitPassengerRating={handleSubmitPassengerRating}
+                  driverRatingSummary={driverRatingSummaryForView}
+                  receivedRatings={driverReceivedRatingsForView}
                   onSubmitReport={handleSubmitReport}
                   chatMessages={
                     envMode === 'sandbox' ? sandbox.rideMessages : fbRideChatMessages
@@ -3843,6 +5288,41 @@ export default function App() {
                       : fbDriverStatements
                   }
                   onReportCommissionPayment={handleReportCommissionPayment}
+                  scheduledTrips={
+                    envMode === 'sandbox'
+                      ? sandbox.scheduledTrips.filter((t) => t.driverId === currentUser.uid)
+                      : fbScheduledTrips.filter((t) => t.driverId === currentUser.uid)
+                  }
+                  scheduledBookings={
+                    envMode === 'sandbox'
+                      ? sandbox.scheduledTripBookings.filter(
+                          (b) => b.driverId === currentUser.uid
+                        )
+                      : fbDriverScheduledBookings
+                  }
+                  scheduledChats={
+                    envMode === 'sandbox'
+                      ? sandbox.scheduledTripChats.filter(
+                          (c) => c.driverId === currentUser.uid
+                        )
+                      : fbScheduledChats.filter((c) => c.driverId === currentUser.uid)
+                  }
+                  scheduledMessages={
+                    envMode === 'sandbox'
+                      ? sandbox.scheduledTripMessages
+                      : fbScheduledChatMessages
+                  }
+                  onCreateScheduledTrip={handleCreateScheduledTrip}
+                  onUpdateScheduledTrip={handleUpdateScheduledTrip}
+                  onStartScheduledTrip={handleStartScheduledTrip}
+                  onCompleteScheduledTrip={handleCompleteScheduledTrip}
+                  onCancelScheduledTrip={handleCancelScheduledTrip}
+                  onSendScheduledChatMessage={handleSendScheduledChatMessage}
+                  onMarkScheduledChatRead={handleMarkScheduledChatRead}
+                  onScheduledChatTargetChange={setActiveScheduledChatId}
+                  scheduledFocusSignal={driverScheduledFocus}
+                  onConsumeScheduledFocus={() => setDriverScheduledFocus(null)}
+                  onOpenScheduledNotification={handleOpenScheduledNotification}
                   theme={theme}
                   onToggleTheme={handleToggleTheme}
                   onLogout={handleLogout}

@@ -5,6 +5,7 @@ import {
 } from '../utils/persistentCache';
 import { calculateHaversineKm } from '../utils/rideEngine';
 import {
+  isDegenerateStraightLineGeometry,
   selectBestOsrmRouteCandidate,
   type OsrmRouteCandidate,
 } from '../utils/routeNavigation';
@@ -73,7 +74,7 @@ export function parseOsrmRouteResponse(payload: unknown): RoadRouteResult | null
     )
     .map(([lng, lat]) => [lat, lng]);
 
-  if (coordinates.length < 2) return null;
+  if (coordinates.length < 2 || isDegenerateStraightLineGeometry(coordinates)) return null;
 
   const distanceMeters = typeof best.distance === 'number' ? best.distance : 0;
   const durationSeconds = typeof best.duration === 'number' ? best.duration : 0;
@@ -141,14 +142,20 @@ export async function fetchRoadRoute(
   const key = makeCacheKey(origin, destination);
   if (!bypassCache) {
     const cached = routeCache.get(key);
-    if (cached) return cached;
+    if (
+      cached &&
+      cached.source === 'road' &&
+      !isDegenerateStraightLineGeometry(cached.coordinates)
+    ) {
+      return cached;
+    }
 
     const diskCached = persistentRouteCache.get(key);
     if (
       diskCached &&
       diskCached.source === 'road' &&
       Array.isArray(diskCached.coordinates) &&
-      diskCached.coordinates.length >= 2
+      !isDegenerateStraightLineGeometry(diskCached.coordinates)
     ) {
       routeCache.set(key, diskCached);
       return diskCached;
@@ -159,34 +166,41 @@ export async function fetchRoadRoute(
     return fallback;
   }
 
-  for (const baseEndpoint of OSRM_ROUTING_ENDPOINTS) {
-    if (externalSignal?.aborted) return fallback;
+  const queryVariants = [
+    '?overview=full&geometries=geojson&alternatives=3&steps=true',
+    '?overview=full&geometries=geojson&alternatives=3&steps=true&radiuses=250;250',
+  ];
 
-    const controller = new AbortController();
-    const timeoutId = globalThis.setTimeout(() => controller.abort(), 7500);
-    const onExternalAbort = () => controller.abort();
-    externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
-
-    try {
-      const url = `${baseEndpoint}/${origin.lng},${origin.lat};${destination.lng},${destination.lat}?overview=full&geometries=geojson&alternatives=3&steps=true`;
-      const res = await fetch(url, { signal: controller.signal });
-      if (!res.ok) continue;
-      const json = await res.json();
-      const parsed = parseOsrmRouteResponse(json);
-      if (!parsed) continue;
-
-      routeCache.set(key, parsed);
-      persistentRouteCache.set(key, {
-        ...parsed,
-        coordinates: simplifyRouteCoordinates(parsed.coordinates, 320),
-      });
-      return parsed;
-    } catch {
-      // Try next OSM routing provider unless caller aborted
+  for (const querySuffix of queryVariants) {
+    for (const baseEndpoint of OSRM_ROUTING_ENDPOINTS) {
       if (externalSignal?.aborted) return fallback;
-    } finally {
-      globalThis.clearTimeout(timeoutId);
-      externalSignal?.removeEventListener('abort', onExternalAbort);
+
+      const controller = new AbortController();
+      const timeoutId = globalThis.setTimeout(() => controller.abort(), 7500);
+      const onExternalAbort = () => controller.abort();
+      externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+
+      try {
+        const url = `${baseEndpoint}/${origin.lng},${origin.lat};${destination.lng},${destination.lat}${querySuffix}`;
+        const res = await fetch(url, { signal: controller.signal });
+        if (!res.ok) continue;
+        const json = await res.json();
+        const parsed = parseOsrmRouteResponse(json);
+        if (!parsed || isDegenerateStraightLineGeometry(parsed.coordinates)) continue;
+
+        routeCache.set(key, parsed);
+        persistentRouteCache.set(key, {
+          ...parsed,
+          coordinates: simplifyRouteCoordinates(parsed.coordinates, 320),
+        });
+        return parsed;
+      } catch {
+        // Try next OSM routing provider unless caller aborted
+        if (externalSignal?.aborted) return fallback;
+      } finally {
+        globalThis.clearTimeout(timeoutId);
+        externalSignal?.removeEventListener('abort', onExternalAbort);
+      }
     }
   }
 

@@ -68,6 +68,7 @@ import {
 } from '../utils/driverFinance';
 import {
   canTransitionRideStatus,
+  doesRideMatchDriverVehicle,
   generateSafeId,
   migrateLegacyDefaultTariffSettings,
   sanitizePixKey,
@@ -78,11 +79,25 @@ import {
 } from '../utils/rideHistoryRetention';
 import {
   buildRideAcceptPayload,
+  buildRideCancelPayload,
   classifyAcceptPermissionDenied,
+  classifyCancelPermissionDenied,
   formatRideActionErrorBR,
   isPermissionDeniedError,
+  resolveEffectiveCancelledBy,
   sanitizeDriverCoordinates,
+  sanitizeTrackingMetrics,
 } from '../utils/rideResponseActions';
+import {
+  buildCommissionScalarPayload,
+  computeNextDriverTotals,
+  computeUpdatedUserRatingSummary,
+  formatRatingErrorBR,
+  formatRideCompletionErrorBR,
+  resolveAtomicRideCompletionDecision,
+  toDriverCommissionRecordFromScalar,
+  validateBidirectionalRatingInput,
+} from '../utils/rideCompletionAndRating';
 
 function tsToIso(val: unknown): string {
   if (!val) return new Date().toISOString();
@@ -647,6 +662,13 @@ export async function acceptRideAtomic(params: {
           reason: 'Solicitação cancelada automaticamente por falta de motorista dentro do tempo limite.',
         };
       }
+      if (!doesRideMatchDriverVehicle(data.vehicleType, params.vehicle.vehicleType)) {
+        const neededLabel = data.vehicleType === 'moto' ? 'Moto' : 'Carro';
+        return {
+          accepted: false,
+          reason: `Esta solicitação exige modalidade ${neededLabel}. Alterne para ${neededLabel} para aceitar.`,
+        };
+      }
 
       const scalarPayload = buildRideAcceptPayload({
         driverId: params.driverId,
@@ -685,6 +707,10 @@ export async function acceptRideAtomic(params: {
               userData.moderationStatus === 'suspended' ||
               userData.moderationStatus === 'temporarily_blocked')
         );
+        const isVerifiedAdmin = Boolean(
+          auth.currentUser?.emailVerified &&
+            auth.currentUser?.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase()
+        );
         return {
           accepted: false,
           reason: classifyAcceptPermissionDenied({
@@ -694,6 +720,7 @@ export async function acceptRideAtomic(params: {
             driverApprovalStatus:
               typeof driverData?.approvalStatus === 'string' ? driverData.approvalStatus : null,
             userRestricted,
+            isVerifiedAdmin,
           }),
         };
       } catch {
@@ -752,8 +779,9 @@ export async function updateDriverApproachTracking(params: {
     if (params.markArrivedNotified) {
       payload.arrivedNotifiedAt = serverTimestamp();
     }
-    if (params.trackingMetrics) {
-      payload.trackingMetrics = params.trackingMetrics;
+    const safeMetrics = sanitizeTrackingMetrics(params.trackingMetrics);
+    if (safeMetrics) {
+      payload.trackingMetrics = safeMetrics;
     }
     await updateDoc(doc(db, 'rides', params.rideId), payload);
   } catch {
@@ -914,7 +942,12 @@ export function subscribeRideLiveTracking(
       }
     },
     (error) => {
-      handleFirestoreError(error, OperationType.GET, path);
+      if (isPermissionDeniedError(error)) {
+        console.warn(`Firestore listener permission warning (${path}):`, error);
+        cb(null);
+        return;
+      }
+      console.warn(`Firestore listener transient warning (${path}):`, error);
     }
   );
 }
@@ -937,8 +970,9 @@ export async function advanceRideStatus(params: {
       payload.driverLocation = params.driverLocation;
       payload.driverLocationUpdatedAt = serverTimestamp();
     }
-    if (params.trackingMetrics) {
-      payload.trackingMetrics = params.trackingMetrics;
+    const safeMetrics = sanitizeTrackingMetrics(params.trackingMetrics);
+    if (safeMetrics) {
+      payload.trackingMetrics = safeMetrics;
     }
     if (params.nextStatus === 'in_progress') payload.startedAt = serverTimestamp();
     if (params.nextStatus === 'completed') {
@@ -963,21 +997,112 @@ export async function cancelRideRequest(params: {
   trackingMetrics?: RideTrackingMetrics;
 }): Promise<void> {
   const path = `rides/${params.rideId}`;
+  const currentUid = auth.currentUser?.uid || '';
+  if (!currentUid) {
+    throw new Error('Sua sessão de autenticação expirou. Faça login novamente para cancelar a corrida.');
+  }
+
+  let txStage: 'tx_get' | 'tx_update' = 'tx_get';
+  let effectiveCancelledBy: 'passenger' | 'driver' | 'admin' | 'system' = params.cancelledBy;
+
   try {
-    const payload: Record<string, unknown> = {
-      status: 'cancelled',
-      cancelledBy: params.cancelledBy,
-      cancelReason: params.reason.trim().slice(0, 240),
-      cancelledAt: serverTimestamp(),
-      historyExpiresAt: Timestamp.fromMillis(Date.now() + RIDE_HISTORY_RETENTION_MS),
-    };
-    if (params.trackingMetrics) {
-      payload.trackingMetrics = params.trackingMetrics;
+    const rideRef = doc(db, 'rides', params.rideId);
+    const result = await runTransaction(db, async (tx) => {
+      txStage = 'tx_get';
+      const snap = await tx.get(rideRef);
+      if (!snap.exists()) {
+        throw new Error('Esta corrida não foi encontrada.');
+      }
+
+      const data = snap.data();
+      if (data.status === 'cancelled') {
+        return { alreadyCancelled: true as const };
+      }
+      if (data.status === 'completed' || data.status === 'expired') {
+        throw new Error('Esta corrida já foi encerrada ou não está mais ativa para cancelamento.');
+      }
+      // Race guard: if auto-timeout fires just as a driver accepted, never overwrite an accepted/active ride
+      if (
+        params.cancelledBy === 'system' &&
+        data.status !== 'requested' &&
+        data.status !== 'searching_driver'
+      ) {
+        return { alreadyCancelled: true as const };
+      }
+
+      effectiveCancelledBy = resolveEffectiveCancelledBy({
+        requestedCancelledBy: params.cancelledBy,
+        callerUid: currentUid,
+        passengerId: data.passengerId,
+        driverId: data.driverId,
+      });
+
+      if (
+        data.status === 'in_progress' &&
+        (effectiveCancelledBy === 'passenger' || effectiveCancelledBy === 'system')
+      ) {
+        throw new Error(
+          'Não é possível cancelar pelo aplicativo do passageiro depois que a viagem já foi iniciada.'
+        );
+      }
+
+      const scalarPayload = buildRideCancelPayload({
+        cancelledBy: effectiveCancelledBy,
+        reason: params.reason,
+        trackingMetrics: params.trackingMetrics,
+      });
+
+      txStage = 'tx_update';
+      tx.update(rideRef, {
+        ...scalarPayload,
+        cancelledAt: serverTimestamp(),
+        historyExpiresAt: Timestamp.fromMillis(Date.now() + RIDE_HISTORY_RETENTION_MS),
+      });
+      return { alreadyCancelled: false as const };
+    });
+
+    if (result.alreadyCancelled) {
+      return;
     }
-    await updateDoc(doc(db, 'rides', params.rideId), payload);
     await deactivateRideLiveTracking({ rideId: params.rideId, status: 'cancelled' });
   } catch (error) {
-    console.error(`Firestore cancel error (${path}):`, error);
+    console.error(
+      `Firestore cancel error (${path}, stage=${txStage}, uid=${currentUid}, cancelledBy=${effectiveCancelledBy}):`,
+      error
+    );
+    if (isPermissionDeniedError(error)) {
+      try {
+        const snap = await getDoc(doc(db, 'rides', params.rideId)).catch(() => null);
+        const rideData = snap?.exists() ? snap.data() : null;
+        const isParticipant = Boolean(
+          rideData &&
+            (rideData.passengerId === currentUid || rideData.driverId === currentUid)
+        );
+        const isVerifiedAdmin = Boolean(
+          auth.currentUser?.emailVerified &&
+            auth.currentUser?.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase()
+        );
+        throw new Error(
+          classifyCancelPermissionDenied({
+            stage: txStage,
+            uidMatchesAuth: auth.currentUser?.uid === currentUid,
+            rideExists: Boolean(snap?.exists()),
+            isParticipant,
+            isVerifiedAdmin,
+            rideStatus: typeof rideData?.status === 'string' ? rideData.status : null,
+            cancelledBy: effectiveCancelledBy,
+          })
+        );
+      } catch (diagErr) {
+        if (
+          diagErr instanceof Error &&
+          !isPermissionDeniedError(diagErr) &&
+          diagErr.message
+        ) {
+          throw diagErr;
+        }
+      }
+    }
     throw new Error(formatRideActionErrorBR(error, 'cancel'));
   }
 }
@@ -1000,6 +1125,9 @@ export async function createNotificationRecord(params: {
   body: string;
   type: AppNotification['type'];
   rideId?: string;
+  scheduledTripId?: string;
+  scheduledBookingId?: string;
+  scheduledChatId?: string;
 }): Promise<void> {
   const notifId = generateSafeId('notif');
   const path = `notifications/${notifId}`;
@@ -1011,6 +1139,9 @@ export async function createNotificationRecord(params: {
       body: params.body.slice(0, 400),
       type: params.type,
       rideId: params.rideId || '',
+      ...(params.scheduledTripId ? { scheduledTripId: params.scheduledTripId } : {}),
+      ...(params.scheduledBookingId ? { scheduledBookingId: params.scheduledBookingId } : {}),
+      ...(params.scheduledChatId ? { scheduledChatId: params.scheduledChatId } : {}),
       read: false,
       createdAt: serverTimestamp(),
       expiresAt: Timestamp.fromMillis(Date.now() + NOTIFICATION_RETENTION_MS),
@@ -1073,57 +1204,122 @@ export async function submitBidirectionalRating(params: {
   score: number;
   comment: string;
 }): Promise<void> {
-  const safeScore = Math.min(5, Math.max(1, Math.round(params.score)));
-  const ratingId = `rat_${params.raterRole === 'driver' ? 'd' : 'p'}_${params.rideId}`;
-  const targetUserId = params.raterRole === 'driver' ? params.passengerId : params.driverId;
-  const path = `ratings/${ratingId}`;
-  try {
-    await setDoc(doc(db, 'ratings', ratingId), {
-      id: ratingId,
-      rideId: params.rideId,
-      passengerId: params.passengerId,
-      driverId: params.driverId,
-      raterRole: params.raterRole,
-      targetUserId,
-      raterName: params.raterName.trim().slice(0, 100),
-      score: safeScore,
-      comment: params.comment.trim().slice(0, 400),
-      createdAt: serverTimestamp(),
-    });
-
-    await updateDoc(
-      doc(db, 'rides', params.rideId),
-      params.raterRole === 'passenger'
-        ? { rated: true, passengerRated: true }
-        : { driverRated: true }
+  const callerUid = auth.currentUser?.uid || '';
+  if (!callerUid) {
+    throw new Error(
+      'Sua sessão de autenticação expirou. Faça login novamente para enviar a avaliação.'
     );
+  }
+  if (!Number.isFinite(params.score) || params.score < 1 || params.score > 5) {
+    throw new Error('Selecione uma nota válida entre 1 e 5 estrelas.');
+  }
 
-    const summaryRef = doc(db, 'userRatings', targetUserId);
+  const safeScore = Math.min(5, Math.max(1, Math.round(params.score)));
+  const ratingId = `rat_${params.raterRole === 'driver' ? 'd' : 'p'}_${params.rideId.trim()}`;
+  const rideRef = doc(db, 'rides', params.rideId.trim());
+  const ratingRef = doc(db, 'ratings', ratingId);
+
+  try {
     await runTransaction(db, async (tx) => {
-      const snap = await tx.get(summaryRef);
-      if (!snap.exists()) {
+      const rideSnap = await tx.get(rideRef);
+      if (!rideSnap.exists()) {
+        throw new Error('Corrida não encontrada para avaliação.');
+      }
+      const rideData = rideSnap.data();
+      const validation = validateBidirectionalRatingInput({
+        callerUid,
+        rideId: params.rideId,
+        raterRole: params.raterRole,
+        passengerId: params.passengerId,
+        driverId: params.driverId,
+        rideStatus: rideData.status as RideStatus,
+        ridePassengerId: String(rideData.passengerId || ''),
+        rideDriverId: rideData.driverId ? String(rideData.driverId) : undefined,
+        score: safeScore,
+        alreadyRatedFlag: false,
+      });
+
+      if (!validation.allowed) {
+        throw new Error(validation.reason || 'Não foi possível validar sua avaliação.');
+      }
+
+      const targetUserId = validation.targetUserId;
+      const summaryRef = doc(db, 'userRatings', targetUserId);
+
+      // Perform all remaining reads before any transaction writes
+      const existingRatingSnap = await tx.get(ratingRef);
+      const summarySnap = await tx.get(summaryRef);
+
+      if (existingRatingSnap.exists()) {
+        // Recover missing ride flag or summary if a legacy non-atomic submission left partial state
+        if (params.raterRole === 'passenger') {
+          if (!rideData.rated || !rideData.passengerRated) {
+            tx.update(rideRef, { rated: true, passengerRated: true });
+          }
+        } else if (!rideData.driverRated) {
+          tx.update(rideRef, { driverRated: true });
+        }
+
+        if (!summarySnap.exists()) {
+          const existingScore = Math.min(
+            5,
+            Math.max(1, Math.round(Number(existingRatingSnap.data().score ?? safeScore)))
+          );
+          tx.set(summaryRef, {
+            uid: targetUserId,
+            averageRating: existingScore,
+            totalRatings: 1,
+            lastRatingId: ratingId,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        return;
+      }
+
+      const nextSummary = computeUpdatedUserRatingSummary(
+        summarySnap.exists() ? summarySnap.data() : null,
+        {
+          targetUserId,
+          ratingId,
+          score: safeScore,
+        }
+      );
+
+      tx.set(ratingRef, {
+        id: ratingId,
+        rideId: params.rideId.trim(),
+        passengerId: String(rideData.passengerId),
+        driverId: String(rideData.driverId),
+        raterRole: params.raterRole,
+        targetUserId,
+        raterName:
+          params.raterName.trim().slice(0, 100) ||
+          (params.raterRole === 'driver' ? 'Motorista' : 'Passageiro'),
+        score: safeScore,
+        comment: params.comment.trim().slice(0, 400),
+        createdAt: serverTimestamp(),
+      });
+
+      tx.update(
+        rideRef,
+        params.raterRole === 'passenger'
+          ? { rated: true, passengerRated: true }
+          : { driverRated: true }
+      );
+
+      if (nextSummary.changed) {
         tx.set(summaryRef, {
-          uid: targetUserId,
-          averageRating: safeScore,
-          totalRatings: 1,
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        const prev = snap.data();
-        const prevAvg = Number(prev.averageRating ?? safeScore);
-        const prevCount = Number(prev.totalRatings ?? 0);
-        const nextCount = prevCount + 1;
-        const nextAvg = Number(((prevAvg * prevCount + safeScore) / nextCount).toFixed(2));
-        tx.set(summaryRef, {
-          uid: targetUserId,
-          averageRating: Math.min(5, Math.max(1, nextAvg)),
-          totalRatings: nextCount,
+          uid: nextSummary.uid,
+          averageRating: nextSummary.averageRating,
+          totalRatings: nextSummary.totalRatings,
+          lastRatingId: nextSummary.lastRatingId,
           updatedAt: serverTimestamp(),
         });
       }
     });
   } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
+    console.error(`Firestore rating error (ratings/${ratingId}, uid=${callerUid}):`, error);
+    throw new Error(formatRatingErrorBR(error));
   }
 }
 
@@ -1142,7 +1338,6 @@ export async function submitDriverRating(params: {
 }
 
 export async function fetchUserRatingSummary(uid: string): Promise<UserRatingSummary | null> {
-  const path = `userRatings/${uid}`;
   try {
     const snap = await getDoc(doc(db, 'userRatings', uid));
     if (!snap.exists()) return null;
@@ -1156,6 +1351,32 @@ export async function fetchUserRatingSummary(uid: string): Promise<UserRatingSum
   } catch {
     return null;
   }
+}
+
+export function subscribeUserRatingSummary(
+  uid: string,
+  cb: (summary: UserRatingSummary | null) => void
+): () => void {
+  const path = `userRatings/${uid}`;
+  return onSnapshot(
+    doc(db, 'userRatings', uid),
+    (snap) => {
+      if (!snap.exists()) {
+        cb(null);
+        return;
+      }
+      const d = snap.data();
+      cb({
+        uid: String(d.uid),
+        averageRating: Number(d.averageRating ?? 5),
+        totalRatings: Number(d.totalRatings ?? 0),
+        updatedAt: tsToIso(d.updatedAt),
+      });
+    },
+    (error) => {
+      console.warn(`Firestore listener warning (${path}):`, error);
+    }
+  );
 }
 
 export function subscribeUserReceivedRatings(params: {
@@ -1721,7 +1942,14 @@ export function subscribeOpenRides(cb: (rides: Ride[]) => void): () => void {
         .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
       cb(items);
     },
-    (error) => handleFirestoreError(error, OperationType.LIST, path)
+    (error) => {
+      if (isPermissionDeniedError(error)) {
+        console.warn(`Firestore open rides listener restricted (${path}):`, error);
+        cb([]);
+        return;
+      }
+      console.warn(`Firestore open rides listener warning (${path}):`, error);
+    }
   );
 }
 
@@ -1744,6 +1972,9 @@ export function subscribeUserNotifications(
             body: String(d.body),
             type: d.type as AppNotification['type'],
             rideId: d.rideId ? String(d.rideId) : undefined,
+            scheduledTripId: d.scheduledTripId ? String(d.scheduledTripId) : undefined,
+            scheduledBookingId: d.scheduledBookingId ? String(d.scheduledBookingId) : undefined,
+            scheduledChatId: d.scheduledChatId ? String(d.scheduledChatId) : undefined,
             read: Boolean(d.read),
             createdAt: tsToIso(d.createdAt),
             expiresAt: d.expiresAt ? tsToIso(d.expiresAt) : undefined,
@@ -2076,7 +2307,14 @@ export function subscribeRideChatMessages(params: {
         .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
       params.cb(items);
     },
-    (error) => handleFirestoreError(error, OperationType.LIST, path)
+    (error) => {
+      if (isPermissionDeniedError(error)) {
+        console.warn(`Firestore chat listener permission warning (${path}):`, error);
+        params.cb([]);
+        return;
+      }
+      console.warn(`Firestore chat listener warning (${path}):`, error);
+    }
   );
 }
 
@@ -2271,16 +2509,28 @@ export async function syncDriverMonthlyStatementsInFirestore(params: {
   targetMonthsOnly?: string[];
   allowPaidUpdate?: boolean;
 }): Promise<void> {
+  let existingStatements = params.existingStatements;
+  if (!existingStatements) {
+    try {
+      const stmtSnap = await getDocs(
+        query(collection(db, 'driverMonthlyStatements'), where('driverId', '==', params.driverId))
+      );
+      existingStatements = stmtSnap.docs.map((d) => mapDriverMonthlyStatementDoc(d.data()));
+    } catch {
+      existingStatements = [];
+    }
+  }
+
   const computed = buildDriverMonthlyStatementsFromRecords({
     driverId: params.driverId,
     driverName: params.driverName,
     records: params.records,
-    existingStatements: params.existingStatements,
+    existingStatements,
     commissionRateDefault: params.commissionRateDefault,
   });
 
   const existingById = new Map<string, DriverMonthlyStatement>();
-  for (const s of params.existingStatements || []) {
+  for (const s of existingStatements || []) {
     existingById.set(s.id, s);
   }
 
@@ -2302,15 +2552,18 @@ export async function syncDriverMonthlyStatementsInFirestore(params: {
 
     if (unchanged) continue;
 
-    // Non-admin callers cannot modify paidCommissionTotal if a doc already exists with a different value
+    // Non-admin callers cannot modify paidCommissionTotal or reopen/alter a closed month
     if (prev && !params.allowPaidUpdate && prev.paidCommissionTotal !== stmt.paidCommissionTotal) {
+      continue;
+    }
+    if (prev && prev.closed && !params.allowPaidUpdate) {
       continue;
     }
 
     const payload: Record<string, unknown> = {
       id: stmt.id,
       driverId: stmt.driverId,
-      driverName: stmt.driverName.slice(0, 100),
+      driverName: stmt.driverName.slice(0, 100) || 'Motorista PiraMobi',
       competenceMonth: stmt.competenceMonth,
       closed: stmt.closed,
       completedRidesCount: stmt.completedRidesCount,
@@ -2327,7 +2580,199 @@ export async function syncDriverMonthlyStatementsInFirestore(params: {
       payload.closedAt = Timestamp.fromDate(new Date(stmt.closedAt));
     }
 
-    await setDoc(doc(db, 'driverMonthlyStatements', stmt.id), payload).catch(() => {});
+    try {
+      await setDoc(doc(db, 'driverMonthlyStatements', stmt.id), payload);
+    } catch (stmtErr) {
+      console.warn(`Monthly statement sync warning (driverMonthlyStatements/${stmt.id}):`, stmtErr);
+    }
+  }
+}
+
+export async function completeRideWithFinanceAtomic(params: {
+  ride: Ride;
+  driverLocation?: { lat: number; lng: number };
+  trackingMetrics?: RideTrackingMetrics;
+  commissionRate?: number;
+}): Promise<DriverCommissionRecord | null> {
+  const { ride } = params;
+  const callerUid = auth.currentUser?.uid || '';
+  if (!callerUid) {
+    throw new Error(
+      'Sua sessão de autenticação expirou. Faça login novamente para finalizar a corrida.'
+    );
+  }
+
+  const isVerifiedAdmin = Boolean(
+    auth.currentUser?.emailVerified &&
+      auth.currentUser?.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase()
+  );
+
+  const completedAtIso = ride.completedAt || new Date().toISOString();
+  const initialGross =
+    ride.status === 'completed' &&
+    typeof ride.finalPrice === 'number' &&
+    Number.isFinite(ride.finalPrice) &&
+    ride.finalPrice >= 0
+      ? ride.finalPrice
+      : ride.estimatedPrice;
+
+  // Run API split calculation BEFORE entering Firestore runTransaction (no network inside tx)
+  const preSplit = await calculateValidatedSplit({
+    rideId: ride.id,
+    grossAmount: initialGross,
+    commissionRate: params.commissionRate ?? DEFAULT_COMMISSION_PERCENT,
+    completedAtIso,
+  });
+
+  const safeLocation = sanitizeDriverCoordinates(params.driverLocation);
+  const safeMetrics = sanitizeTrackingMetrics(params.trackingMetrics);
+  const commId = getCommissionRecordId(ride.id);
+  const rideRef = doc(db, 'rides', ride.id);
+  const commRef = doc(db, 'driverCommissions', commId);
+  let txStage: 'tx_get' | 'tx_update' = 'tx_get';
+
+  try {
+    const txOutcome = await runTransaction(db, async (tx) => {
+      txStage = 'tx_get';
+      const rideSnap = await tx.get(rideRef);
+      if (!rideSnap.exists()) {
+        throw new Error('Corrida não encontrada no servidor.');
+      }
+
+      const liveRide = rideSnap.data();
+      const assignedDriverId = liveRide.driverId ? String(liveRide.driverId) : ride.driverId || '';
+      const commSnap = await tx.get(commRef);
+      const driverRef = assignedDriverId ? doc(db, 'drivers', assignedDriverId) : null;
+      const driverSnap = driverRef ? await tx.get(driverRef) : null;
+
+      const decision = resolveAtomicRideCompletionDecision({
+        callerUid,
+        isVerifiedAdmin,
+        rideDriverId: assignedDriverId,
+        rideStatus: liveRide.status as RideStatus,
+        commissionExists: commSnap.exists(),
+      });
+
+      if (decision.action === 'noop_already_recorded' && commSnap.exists()) {
+        const commData = commSnap.data();
+        return {
+          driverId: assignedDriverId,
+          driverName: String(liveRide.driverName || ride.driverName || 'Motorista PiraMobi'),
+          competenceMonth: String(commData.competenceMonth || preSplit.competenceMonth),
+          commissionRate: Number(commData.commissionRate ?? preSplit.commissionRate),
+          record: mapDriverCommissionDoc(commData),
+          alreadyRecorded: true,
+        };
+      }
+
+      const authoritativeGross =
+        decision.action === 'complete_and_record'
+          ? Number(liveRide.estimatedPrice ?? ride.estimatedPrice)
+          : typeof liveRide.finalPrice === 'number' && Number.isFinite(liveRide.finalPrice)
+            ? Number(liveRide.finalPrice)
+            : Number(liveRide.estimatedPrice ?? ride.estimatedPrice);
+
+      const scalar = buildCommissionScalarPayload({
+        ride: {
+          id: ride.id,
+          driverId: assignedDriverId,
+          driverName: String(liveRide.driverName || ride.driverName || 'Motorista PiraMobi'),
+          passengerName: String(liveRide.passengerName || ride.passengerName || 'Passageiro'),
+          origin: (liveRide.origin as GeoPointData) || ride.origin,
+          destination: (liveRide.destination as GeoPointData) || ride.destination,
+          vehicleType: liveRide.vehicleType === 'moto' ? 'moto' : ride.vehicleType || 'car',
+          paymentMethod:
+            liveRide.paymentMethod === 'cash' ? 'cash' : ride.paymentMethod || 'pix',
+          estimatedPrice: Number(liveRide.estimatedPrice ?? ride.estimatedPrice),
+          finalPrice: authoritativeGross,
+        },
+        authoritativeGrossAmount: authoritativeGross,
+        commissionRate: preSplit.commissionRate,
+        completedAtIso,
+      });
+
+      txStage = 'tx_update';
+      if (decision.action === 'complete_and_record') {
+        const rideUpdatePayload: Record<string, unknown> = {
+          status: 'completed',
+          completedAt: serverTimestamp(),
+          historyExpiresAt: Timestamp.fromMillis(Date.now() + RIDE_HISTORY_RETENTION_MS),
+          finalPrice: authoritativeGross,
+          paymentStatus: 'paid',
+        };
+        if (safeLocation) {
+          rideUpdatePayload.driverLocation = safeLocation;
+          rideUpdatePayload.driverLocationUpdatedAt = serverTimestamp();
+        }
+        if (safeMetrics) {
+          rideUpdatePayload.trackingMetrics = safeMetrics;
+        }
+        tx.update(rideRef, rideUpdatePayload);
+      }
+
+      if (!commSnap.exists()) {
+        tx.set(commRef, {
+          ...scalar,
+          rideCompletedAt: Timestamp.fromDate(new Date(completedAtIso)),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+
+        if (driverRef && driverSnap && driverSnap.exists()) {
+          const nextTotals = computeNextDriverTotals(driverSnap.data(), scalar.netAmount);
+          tx.update(driverRef, {
+            totalRides: nextTotals.totalRides,
+            totalEarnings: nextTotals.totalEarnings,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+
+      return {
+        driverId: assignedDriverId,
+        driverName: scalar.driverName,
+        competenceMonth: scalar.competenceMonth,
+        commissionRate: scalar.commissionRate,
+        record: toDriverCommissionRecordFromScalar(scalar, completedAtIso),
+        alreadyRecorded: false,
+      };
+    });
+
+    await deactivateRideLiveTracking({ rideId: ride.id, status: 'completed' });
+
+    if (txOutcome.driverId) {
+      try {
+        const [commSnap, stmtSnap] = await Promise.all([
+          getDocs(query(collection(db, 'driverCommissions'), where('driverId', '==', txOutcome.driverId))),
+          getDocs(
+            query(
+              collection(db, 'driverMonthlyStatements'),
+              where('driverId', '==', txOutcome.driverId)
+            )
+          ),
+        ]);
+        const records = commSnap.docs.map((s) => mapDriverCommissionDoc(s.data()));
+        const existingStatements = stmtSnap.docs.map((s) => mapDriverMonthlyStatementDoc(s.data()));
+        await syncDriverMonthlyStatementsInFirestore({
+          driverId: txOutcome.driverId,
+          driverName: txOutcome.driverName,
+          records,
+          existingStatements,
+          commissionRateDefault: txOutcome.commissionRate,
+          targetMonthsOnly: [txOutcome.competenceMonth],
+        });
+      } catch (postSyncErr) {
+        console.warn('Post-completion monthly statement sync warning:', postSyncErr);
+      }
+    }
+
+    return txOutcome.record;
+  } catch (error) {
+    console.error(
+      `Firestore completion error (rides/${ride.id}, comm=driverCommissions/${commId}, stage=${txStage}, uid=${callerUid}):`,
+      error
+    );
+    throw new Error(formatRideCompletionErrorBR(error));
   }
 }
 
@@ -2335,101 +2780,11 @@ export async function recordRideCompletionFinance(params: {
   ride: Ride;
   commissionRate?: number;
 }): Promise<DriverCommissionRecord | null> {
-  const { ride } = params;
-  if (!ride.driverId) return null;
-
-  const commId = getCommissionRecordId(ride.id);
-  const commRef = doc(db, 'driverCommissions', commId);
-
-  try {
-    const existingSnap = await getDoc(commRef);
-    if (existingSnap.exists()) {
-      return mapDriverCommissionDoc(existingSnap.data());
-    }
-
-    const completedAtIso = ride.completedAt || new Date().toISOString();
-    const grossRaw =
-      typeof ride.finalPrice === 'number' && Number.isFinite(ride.finalPrice) && ride.finalPrice > 0
-        ? ride.finalPrice
-        : ride.estimatedPrice;
-
-    const split = await calculateValidatedSplit({
-      rideId: ride.id,
-      grossAmount: grossRaw,
-      commissionRate: params.commissionRate ?? DEFAULT_COMMISSION_PERCENT,
-      completedAtIso,
-    });
-
-    await setDoc(commRef, {
-      id: commId,
-      rideId: ride.id,
-      driverId: ride.driverId,
-      driverName: (ride.driverName || 'Motorista PiraMobi').trim().slice(0, 100),
-      passengerName: (ride.passengerName || 'Passageiro').trim().slice(0, 100),
-      originAddress: (ride.origin?.address || 'Pirapemas - MA').trim().slice(0, 240),
-      destinationAddress: (ride.destination?.address || 'Destino').trim().slice(0, 240),
-      vehicleType: ride.vehicleType === 'moto' ? 'moto' : 'car',
-      paymentMethod: ride.paymentMethod === 'cash' ? 'cash' : 'pix',
-      competenceMonth: split.competenceMonth,
-      rideCompletedAt: Timestamp.fromDate(new Date(completedAtIso)),
-      grossAmount: split.grossAmount,
-      commissionRate: split.commissionRate,
-      commissionAmount: split.commissionAmount,
-      netAmount: split.netAmount,
-      status: 'pending',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-
-    // Update driver aggregate earnings & ride count atomically
-    const driverRef = doc(db, 'drivers', ride.driverId);
-    await runTransaction(db, async (tx) => {
-      const snap = await tx.get(driverRef);
-      if (!snap.exists()) return;
-      const d = snap.data();
-      tx.update(driverRef, {
-        totalRides: Number(d.totalRides ?? 0) + 1,
-        totalEarnings: Number((Number(d.totalEarnings ?? 0) + split.netAmount).toFixed(2)),
-        updatedAt: serverTimestamp(),
-      });
-    }).catch(() => {});
-
-    // Recompute monthly statement for the driver's competence month
-    const q = query(collection(db, 'driverCommissions'), where('driverId', '==', ride.driverId));
-    const snap = await getDocs(q);
-    const records = snap.docs.map((s) => mapDriverCommissionDoc(s.data()));
-    await syncDriverMonthlyStatementsInFirestore({
-      driverId: ride.driverId,
-      driverName: ride.driverName || 'Motorista PiraMobi',
-      records,
-      commissionRateDefault: split.commissionRate,
-      targetMonthsOnly: [split.competenceMonth],
-    });
-
-    return {
-      id: commId,
-      rideId: ride.id,
-      driverId: ride.driverId,
-      driverName: ride.driverName || 'Motorista PiraMobi',
-      passengerName: ride.passengerName || 'Passageiro',
-      originAddress: ride.origin?.address || 'Pirapemas - MA',
-      destinationAddress: ride.destination?.address || 'Destino',
-      vehicleType: ride.vehicleType || 'car',
-      paymentMethod: ride.paymentMethod || 'pix',
-      competenceMonth: split.competenceMonth,
-      rideCompletedAt: completedAtIso,
-      grossAmount: split.grossAmount,
-      commissionRate: split.commissionRate,
-      commissionAmount: split.commissionAmount,
-      netAmount: split.netAmount,
-      status: 'pending',
-      createdAt: completedAtIso,
-      updatedAt: completedAtIso,
-    };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, `driverCommissions/${commId}`);
-    return null;
-  }
+  if (!params.ride.driverId) return null;
+  return completeRideWithFinanceAtomic({
+    ride: params.ride,
+    commissionRate: params.commissionRate,
+  });
 }
 
 export function subscribeDriverCommissions(

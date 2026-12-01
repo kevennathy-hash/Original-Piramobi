@@ -152,11 +152,37 @@ async function startServer() {
         return;
       }
 
+      if (tokens.length > 50) {
+        res.status(400).json({
+          ok: false,
+          error: 'Limite máximo de 50 tokens por envio excedido.',
+        });
+        return;
+      }
+
+      const sanitizedData: Record<string, string | number | boolean> | undefined =
+        data && typeof data === 'object' && !Array.isArray(data)
+          ? Object.fromEntries(
+              Object.entries(data)
+                .slice(0, 20)
+                .filter(
+                  (entry): entry is [string, string | number | boolean] =>
+                    typeof entry[1] === 'string' ||
+                    typeof entry[1] === 'number' ||
+                    typeof entry[1] === 'boolean'
+                )
+                .map(([k, v]) => [
+                  k.slice(0, 64),
+                  typeof v === 'string' ? v.slice(0, 240) : v,
+                ])
+            )
+          : undefined;
+
       const stringTokens = tokens.filter((t): t is string => typeof t === 'string');
       const messages = buildExpoPushMessages(stringTokens, {
         title,
         body,
-        data,
+        data: sanitizedData,
       });
 
       if (messages.length === 0) {

@@ -1,4 +1,4 @@
-import type { PaymentMethod, Ride, Vehicle, VehicleCategory } from '../types';
+import type { PaymentMethod, Ride, RideTrackingMetrics, Vehicle, VehicleCategory } from '../types';
 import { doesRideMatchDriverVehicle, sanitizePixKey } from './rideEngine';
 import { sanitizeSafeImageUrl, shouldExposeDriverPixKeyOnRide } from './securityPrivacy';
 
@@ -137,6 +137,96 @@ export function isPermissionDeniedError(error: unknown): boolean {
   );
 }
 
+export type RideCancelActor = 'passenger' | 'driver' | 'admin' | 'system';
+
+export interface RideCancelScalarPayload {
+  status: 'cancelled';
+  cancelledBy: RideCancelActor;
+  cancelReason: string;
+  trackingMetrics?: RideTrackingMetrics;
+}
+
+function toFiniteNonNegativeInt(val: unknown): number {
+  const num = Number(val);
+  if (!Number.isFinite(num) || num < 0) return 0;
+  return Math.round(num);
+}
+
+/**
+ * Normalizes optional ride tracking metrics strictly to the 9 allowlisted keys
+ * enforced by firestore.rules isValidRide().
+ */
+export function sanitizeTrackingMetrics(
+  metrics?: Partial<RideTrackingMetrics> | null
+): RideTrackingMetrics | undefined {
+  if (!metrics || typeof metrics !== 'object') return undefined;
+  const rawAvg = Number(metrics.avgIntervalSeconds);
+  const safeAvg =
+    Number.isFinite(rawAvg) && rawAvg >= 0 ? Number(rawAvg.toFixed(1)) : 0;
+
+  return {
+    updatesCount: toFiniteNonNegativeInt(metrics.updatesCount),
+    skippedCount: toFiniteNonNegativeInt(metrics.skippedCount),
+    skippedStaticCount: toFiniteNonNegativeInt(metrics.skippedStaticCount),
+    skippedLowAccuracyCount: toFiniteNonNegativeInt(metrics.skippedLowAccuracyCount),
+    gpsFailuresCount: toFiniteNonNegativeInt(metrics.gpsFailuresCount),
+    notificationsSentCount: toFiniteNonNegativeInt(metrics.notificationsSentCount),
+    avgIntervalSeconds: safeAvg,
+    estimatedWrites: toFiniteNonNegativeInt(metrics.estimatedWrites),
+    estimatedReads: toFiniteNonNegativeInt(metrics.estimatedReads),
+  };
+}
+
+/**
+ * Reconciles cancelledBy against the ride document's passengerId/driverId so
+ * firestore.rules cancel checks never fail when a user switches views or roles.
+ */
+export function resolveEffectiveCancelledBy(params: {
+  requestedCancelledBy: RideCancelActor;
+  callerUid: string;
+  passengerId?: unknown;
+  driverId?: unknown;
+}): RideCancelActor {
+  const uid = params.callerUid.trim();
+  const passengerId = typeof params.passengerId === 'string' ? params.passengerId : '';
+  const driverId = typeof params.driverId === 'string' ? params.driverId : '';
+
+  if (params.requestedCancelledBy === 'system' && uid && passengerId === uid) {
+    return 'system';
+  }
+  if (params.requestedCancelledBy === 'driver' && uid && driverId === uid) {
+    return 'driver';
+  }
+  if (uid && passengerId === uid) {
+    return 'passenger';
+  }
+  if (uid && driverId === uid) {
+    return 'driver';
+  }
+  return params.requestedCancelledBy;
+}
+
+/**
+ * Builds sanitized scalar cancel fields matching firestore.rules cancel affectedKeys.
+ */
+export function buildRideCancelPayload(params: {
+  cancelledBy: RideCancelActor;
+  reason: string;
+  trackingMetrics?: Partial<RideTrackingMetrics> | null;
+}): RideCancelScalarPayload {
+  const safeReason = (params.reason || '').trim().slice(0, 240);
+  const safeMetrics = sanitizeTrackingMetrics(params.trackingMetrics);
+  const payload: RideCancelScalarPayload = {
+    status: 'cancelled',
+    cancelledBy: params.cancelledBy,
+    cancelReason: safeReason,
+  };
+  if (safeMetrics) {
+    payload.trackingMetrics = safeMetrics;
+  }
+  return payload;
+}
+
 /**
  * Distinguishes exact reasons when Firestore raises permission-denied during ride acceptance.
  */
@@ -146,6 +236,7 @@ export function classifyAcceptPermissionDenied(params: {
   driverDocExists: boolean;
   driverApprovalStatus?: string | null;
   userRestricted?: boolean;
+  isVerifiedAdmin?: boolean;
 }): string {
   if (!params.uidMatchesAuth) {
     return 'Sua sessão de autenticação expirou. Faça login novamente para aceitar corridas.';
@@ -153,13 +244,54 @@ export function classifyAcceptPermissionDenied(params: {
   if (params.userRestricted) {
     return 'Sua conta está temporariamente restrita ou desativada no momento.';
   }
-  if (!params.driverDocExists || params.driverApprovalStatus !== 'approved') {
+  if (!params.isVerifiedAdmin && (!params.driverDocExists || params.driverApprovalStatus !== 'approved')) {
     return 'Seu cadastro de motorista ainda não está aprovado no servidor. Verifique a aba Perfil/Admin.';
   }
   if (params.stage === 'tx_get') {
     return 'Outro motorista já aceitou esta corrida ou ela acabou de ser encerrada.';
   }
   return 'Não foi possível concluir o aceite desta corrida no servidor. Atualize as solicitações e tente novamente.';
+}
+
+/**
+ * Distinguishes exact reasons when Firestore raises permission-denied during ride cancellation.
+ */
+export function classifyCancelPermissionDenied(params: {
+  stage: 'tx_get' | 'tx_update';
+  uidMatchesAuth: boolean;
+  rideExists: boolean;
+  isParticipant: boolean;
+  isVerifiedAdmin?: boolean;
+  rideStatus?: string | null;
+  cancelledBy?: string | null;
+}): string {
+  if (!params.uidMatchesAuth) {
+    return 'Sua sessão de autenticação expirou. Faça login novamente para cancelar a corrida.';
+  }
+  if (!params.rideExists) {
+    return 'Esta corrida não está mais ativa no servidor.';
+  }
+  if (
+    params.rideStatus === 'cancelled' ||
+    params.rideStatus === 'completed' ||
+    params.rideStatus === 'expired'
+  ) {
+    return 'Esta corrida já foi encerrada ou cancelada anteriormente.';
+  }
+  if (
+    params.rideStatus === 'in_progress' &&
+    (params.cancelledBy === 'passenger' || params.cancelledBy === 'system') &&
+    !params.isVerifiedAdmin
+  ) {
+    return 'Não é possível cancelar pelo aplicativo do passageiro depois que a viagem já foi iniciada.';
+  }
+  if (!params.isParticipant && !params.isVerifiedAdmin) {
+    return 'Você não tem permissão para cancelar esta corrida porque não é o passageiro nem o motorista responsável.';
+  }
+  if (params.stage === 'tx_get') {
+    return 'Não foi possível acessar esta corrida para cancelamento. Atualize a tela e tente novamente.';
+  }
+  return 'Não foi possível cancelar esta corrida no servidor. Atualize a tela e tente novamente.';
 }
 
 /**

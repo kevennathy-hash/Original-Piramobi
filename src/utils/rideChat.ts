@@ -2,7 +2,9 @@ import type { Ride, RideChatMessage, RideStatus } from '../types';
 
 export const CHAT_ACTIVE_RIDE_STATUSES: readonly RideStatus[] = [
   'accepted',
+  'driver_en_route',
   'driver_arriving',
+  'driver_nearby',
   'driver_arrived',
   'in_progress',
 ];

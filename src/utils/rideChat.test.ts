@@ -24,7 +24,15 @@ test('isRideChatAvailable allows chat only when accepted or in progress with ass
     true
   );
   assert.equal(
+    isRideChatAvailable({ status: 'driver_en_route', driverId: 'drv_1' }),
+    true
+  );
+  assert.equal(
     isRideChatAvailable({ status: 'driver_arriving', driverId: 'drv_1' }),
+    true
+  );
+  assert.equal(
+    isRideChatAvailable({ status: 'driver_nearby', driverId: 'drv_1' }),
     true
   );
   assert.equal(
