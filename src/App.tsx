@@ -98,6 +98,7 @@ import {
   createScheduledTrip,
   expirePastScheduledTrip,
   markScheduledChatRead,
+  purgeExpiredScheduledTripsForDriver,
   sendScheduledChatMessage,
   startScheduledTrip,
   subscribeDriverScheduledBookings,
@@ -238,6 +239,7 @@ import {
   getScheduledBookingId,
   getScheduledChatId,
   isScheduledTripExpiredByTime,
+  partitionScheduledDataFor24hCleanup,
   SCHEDULED_HISTORY_RETENTION_MS,
   validateBookingEligibility,
   validateScheduledTripInput,
@@ -354,6 +356,7 @@ export default function App() {
   const [timeoutCheckTick, setTimeoutCheckTick] = useState(0);
   const purgedRideIdsRef = useRef<Set<string>>(new Set());
   const purgedNotifIdsRef = useRef<Set<string>>(new Set());
+  const purgedScheduledTripIdsRef = useRef<Set<string>>(new Set());
   const autoCancelledRideIdsRef = useRef<Set<string>>(new Set());
   const expiredScheduledTripIdsRef = useRef<Set<string>>(new Set());
   const sentApproachEventsRef = useRef<Set<string>>(new Set());
@@ -999,10 +1002,11 @@ export default function App() {
     seenNotifIdsRef.current = null;
     purgedRideIdsRef.current.clear();
     purgedNotifIdsRef.current.clear();
+    purgedScheduledTripIdsRef.current.clear();
     autoCancelledRideIdsRef.current.clear();
   }, [envMode, currentUser?.uid]);
 
-  // Automatically purge rides and notifications whose 24-hour retention window has expired
+  // Automatically purge rides, notifications, and 24h expired/cancelled scheduled trips
   useEffect(() => {
     if (envMode === 'sandbox') {
       const { expired: expiredRides } = partitionRidesByRetention(
@@ -1013,7 +1017,19 @@ export default function App() {
         sandbox.notifications,
         retentionNowMs
       );
-      if (expiredRides.length > 0 || expiredNotifs.length > 0) {
+      const scheduledCleanup = partitionScheduledDataFor24hCleanup({
+        trips: sandbox.scheduledTrips,
+        bookings: sandbox.scheduledTripBookings,
+        chats: sandbox.scheduledTripChats,
+        messages: sandbox.scheduledTripMessages,
+        nowMs: retentionNowMs,
+      });
+      const hasExpiredScheduled =
+        scheduledCleanup.tripsToDelete.length > 0 ||
+        scheduledCleanup.bookingsToDelete.length > 0 ||
+        scheduledCleanup.chatsToDelete.length > 0 ||
+        scheduledCleanup.messagesToDelete.length > 0;
+      if (expiredRides.length > 0 || expiredNotifs.length > 0 || hasExpiredScheduled) {
         setSandbox((prev) => purgeExpiredSandboxData(prev, retentionNowMs));
       }
       return;
@@ -1041,15 +1057,53 @@ export default function App() {
         purgedNotifIdsRef.current.add(notif.id);
         deleteExpiredNotificationRecord(notif.id).catch(() => {});
       });
+
+      const driverScheduledTrips = fbScheduledTrips.filter(
+        (t) => t.driverId === currentUser.uid && !purgedScheduledTripIdsRef.current.has(t.id)
+      );
+      if (driverScheduledTrips.length > 0) {
+        const scheduledPartition = partitionScheduledDataFor24hCleanup({
+          trips: driverScheduledTrips,
+          bookings: fbDriverScheduledBookings,
+          chats: fbScheduledChats,
+          messages: [],
+          nowMs: retentionNowMs,
+        });
+        if (scheduledPartition.tripsToDelete.length > 0) {
+          scheduledPartition.tripsToDelete.forEach((t) =>
+            purgedScheduledTripIdsRef.current.add(t.id)
+          );
+          purgeExpiredScheduledTripsForDriver({
+            driverId: currentUser.uid,
+            trips: driverScheduledTrips,
+            bookings: fbDriverScheduledBookings,
+            chats: fbScheduledChats,
+            nowMs: retentionNowMs,
+          }).then((deletedIds) => {
+            if (deletedIds.length === 0) {
+              scheduledPartition.tripsToDelete.forEach((t) =>
+                purgedScheduledTripIdsRef.current.delete(t.id)
+              );
+            }
+          }).catch(() => {});
+        }
+      }
     }
   }, [
     envMode,
     currentUser,
     sandbox.rides,
     sandbox.notifications,
+    sandbox.scheduledTrips,
+    sandbox.scheduledTripBookings,
+    sandbox.scheduledTripChats,
+    sandbox.scheduledTripMessages,
     fbPassengerRides,
     fbDriverRides,
     fbNotifications,
+    fbScheduledTrips,
+    fbDriverScheduledBookings,
+    fbScheduledChats,
     retentionNowMs,
   ]);
 

@@ -12,6 +12,7 @@ import {
   validateChatMessageText,
 } from '../../utils/rideChat';
 import {
+  formatScheduledActionErrorBR,
   formatScheduledDateBR,
   isScheduledChatOpenForSending,
 } from '../../utils/scheduledTrips';
@@ -97,9 +98,7 @@ export function ScheduledTripChatPanel({
       await onSendMessage(chat, check.sanitized);
       setDraft('');
     } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : 'Não foi possível enviar a mensagem.'
-      );
+      setErrorMsg(formatScheduledActionErrorBR(err, 'chat'));
     } finally {
       setSending(false);
     }

@@ -35,7 +35,10 @@ import {
   partitionRidesByRetention,
 } from '../utils/rideHistoryRetention';
 import { migrateLegacyDefaultTariffSettings } from '../utils/rideEngine';
-import { toLocalDateInputValue } from '../utils/scheduledTrips';
+import {
+  partitionScheduledDataFor24hCleanup,
+  toLocalDateInputValue,
+} from '../utils/scheduledTrips';
 
 export interface SandboxState {
   users: UserProfile[];
@@ -687,38 +690,25 @@ export function purgeExpiredSandboxData(
     }
   }
 
-  const expiredTripIds = new Set<string>();
-  const keptScheduledTrips = (state.scheduledTrips || []).filter((t) => {
-    if (!t.historyExpiresAt) return true;
-    const expMs = new Date(t.historyExpiresAt).getTime();
-    if (!Number.isNaN(expMs) && expMs <= nowMs) {
-      expiredTripIds.add(t.id);
-      return false;
-    }
-    return true;
+  const scheduledCleanup = partitionScheduledDataFor24hCleanup({
+    trips: state.scheduledTrips || [],
+    bookings: state.scheduledTripBookings || [],
+    chats: state.scheduledTripChats || [],
+    messages: state.scheduledTripMessages || [],
+    nowMs,
   });
 
-  const expiredChatIds = new Set<string>();
-  const keptScheduledChats = (state.scheduledTripChats || []).filter((c) => {
-    if (expiredTripIds.has(c.tripId)) {
-      expiredChatIds.add(c.id);
-      return false;
-    }
-    if (!c.expiresAt) return true;
-    const expMs = new Date(c.expiresAt).getTime();
-    if (!Number.isNaN(expMs) && expMs <= nowMs) {
-      expiredChatIds.add(c.id);
-      return false;
-    }
-    return true;
-  });
+  const scheduledChanged =
+    scheduledCleanup.tripsToDelete.length > 0 ||
+    scheduledCleanup.bookingsToDelete.length > 0 ||
+    scheduledCleanup.chatsToDelete.length > 0 ||
+    scheduledCleanup.messagesToDelete.length > 0;
 
   if (
     expiredRides.length === 0 &&
     expiredNotifications.length === 0 &&
     !trackingsChanged &&
-    expiredTripIds.size === 0 &&
-    expiredChatIds.size === 0
+    !scheduledChanged
   ) {
     return state;
   }
@@ -728,14 +718,10 @@ export function purgeExpiredSandboxData(
     rides: keptRides,
     liveTrackings: nextTrackings,
     rideMessages: state.rideMessages.filter((m) => !expiredIds.has(m.rideId)),
-    scheduledTrips: keptScheduledTrips,
-    scheduledTripBookings: (state.scheduledTripBookings || []).filter(
-      (b) => !expiredTripIds.has(b.tripId)
-    ),
-    scheduledTripChats: keptScheduledChats,
-    scheduledTripMessages: (state.scheduledTripMessages || []).filter(
-      (m) => !expiredTripIds.has(m.tripId) && !expiredChatIds.has(m.chatId)
-    ),
+    scheduledTrips: scheduledCleanup.keptTrips,
+    scheduledTripBookings: scheduledCleanup.keptBookings,
+    scheduledTripChats: scheduledCleanup.keptChats,
+    scheduledTripMessages: scheduledCleanup.keptMessages,
     notifications: keptNotifications,
   };
 }

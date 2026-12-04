@@ -28,6 +28,7 @@ import {
   canPassengerCancelBooking,
   filterPublicScheduledTrips,
   filterVisibleBookingsForPassenger,
+  formatScheduledActionErrorBR,
   formatScheduledDateBR,
   MAX_SCHEDULE_HORIZON_MS,
   type PublicScheduledTripSummary,
@@ -288,9 +289,7 @@ export function PassengerScheduledView({
         `Vaga reservada para ${rawTrip.originCity} → ${rawTrip.destinationCity}. Use o chat privado se precisar combinar detalhes com o motorista.`
       );
     } catch (err) {
-      setBookingError(
-        err instanceof Error ? err.message : 'Não foi possível confirmar sua reserva.'
-      );
+      setBookingError(formatScheduledActionErrorBR(err, 'reserve'));
     } finally {
       setBookingBusy(false);
     }
@@ -303,10 +302,11 @@ export function PassengerScheduledView({
     try {
       await onCancelBooking({ booking: cancellingBooking, reason: cancelReason });
       setCancellingBooking(null);
-    } catch (err) {
-      setCancelError(
-        err instanceof Error ? err.message : 'Não foi possível cancelar a reserva.'
+      setBookingSuccessBanner(
+        'Reserva cancelada com sucesso. Sua vaga foi liberada e o chat privado foi encerrado.'
       );
+    } catch (err) {
+      setCancelError(formatScheduledActionErrorBR(err, 'cancel_booking'));
     } finally {
       setCancelBusy(false);
     }
@@ -1087,6 +1087,7 @@ export function PassengerScheduledView({
             {cancelError && (
               <div
                 role="alert"
+                data-testid="passenger-sch-cancel-error"
                 className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-600 dark:text-red-300"
               >
                 {cancelError}

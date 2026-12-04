@@ -1,6 +1,7 @@
 import {
   collection,
   doc,
+  getDoc,
   getDocs,
   onSnapshot,
   query,
@@ -12,8 +13,9 @@ import {
   where,
   writeBatch,
   type DocumentData,
+  type DocumentReference,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase/config';
+import { auth, db, handleFirestoreError, OperationType } from '../firebase/config';
 import type {
   RideVehicleInfo,
   ScheduledTrip,
@@ -29,8 +31,10 @@ import { isPermissionDeniedError } from '../utils/rideResponseActions';
 import {
   canPassengerCancelBooking,
   computeTripStateAfterSeatDelta,
+  formatScheduledActionErrorBR,
   getScheduledBookingId,
   getScheduledChatId,
+  partitionScheduledDataFor24hCleanup,
   SCHEDULED_HISTORY_RETENTION_MS,
   validateBookingEligibility,
   validateScheduledTripInput,
@@ -467,7 +471,6 @@ export async function updateScheduledTrip(params: {
 }
 
 export async function startScheduledTrip(tripId: string): Promise<void> {
-  const path = `scheduledTrips/${tripId}`;
   try {
     await updateDoc(doc(db, 'scheduledTrips', tripId), {
       status: 'in_progress',
@@ -475,7 +478,7 @@ export async function startScheduledTrip(tripId: string): Promise<void> {
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+    throw new Error(formatScheduledActionErrorBR(error, 'start_trip'));
   }
 }
 
@@ -483,59 +486,80 @@ export async function completeScheduledTrip(params: {
   tripId: string;
   driverId: string;
 }): Promise<{ affectedBookings: ScheduledTripBooking[] }> {
-  const path = `scheduledTrips/${params.tripId}`;
-  try {
-    const bookingsSnap = await getDocs(
-      query(
-        collection(db, 'scheduledTripBookings'),
-        where('driverId', '==', params.driverId),
-        where('tripId', '==', params.tripId)
-      )
-    );
-    const chatsSnap = await getDocs(
-      query(
-        collection(db, 'scheduledTripChats'),
-        where('driverId', '==', params.driverId),
-        where('tripId', '==', params.tripId)
-      )
-    );
+  const activeUid = auth.currentUser?.uid;
+  if (activeUid && activeUid !== params.driverId) {
+    throw new Error('Apenas o motorista responsável autenticado pode encerrar esta viagem.');
+  }
 
+  const tripRef = doc(db, 'scheduledTrips', params.tripId);
+  try {
+    const tripSnap = await getDoc(tripRef);
+    if (!tripSnap.exists()) {
+      throw new Error('Viagem agendada não encontrada.');
+    }
+    const existingTrip = mapScheduledTripDoc(tripSnap.data());
+    if (existingTrip.driverId !== params.driverId) {
+      throw new Error('Apenas o motorista responsável pode encerrar esta viagem.');
+    }
+    if (existingTrip.status === 'cancelled' || existingTrip.status === 'expired') {
+      throw new Error('Esta viagem já foi cancelada ou expirou.');
+    }
+
+    const [bookingsSnap, chatsSnap] = await Promise.all([
+      getDocs(query(collection(db, 'scheduledTripBookings'), where('driverId', '==', params.driverId))),
+      getDocs(query(collection(db, 'scheduledTripChats'), where('driverId', '==', params.driverId))),
+    ]);
+
+    const tripBookings = bookingsSnap.docs.filter((d) => String(d.data().tripId) === params.tripId);
+    const tripChats = chatsSnap.docs.filter((d) => String(d.data().tripId) === params.tripId);
     const historyExpiresAt = Timestamp.fromMillis(Date.now() + SCHEDULED_HISTORY_RETENTION_MS);
-    const batch = writeBatch(db);
-    batch.update(doc(db, 'scheduledTrips', params.tripId), {
-      status: 'completed',
-      completedAt: serverTimestamp(),
-      historyExpiresAt,
-      updatedAt: serverTimestamp(),
-    });
 
     const affectedBookings: ScheduledTripBooking[] = [];
-    bookingsSnap.docs.forEach((docSnap) => {
-      const b = mapScheduledBookingDoc(docSnap.data());
-      if (b.status === 'confirmed') {
-        affectedBookings.push(b);
-        batch.update(docSnap.ref, {
-          status: 'completed',
-          updatedAt: serverTimestamp(),
-        });
-      }
-    });
+    const phase1Batch = writeBatch(db);
+    let phase1Ops = 0;
 
-    chatsSnap.docs.forEach((docSnap) => {
-      const c = mapScheduledChatDoc(docSnap.data());
-      if (c.status === 'active') {
-        batch.update(docSnap.ref, {
+    if (existingTrip.status !== 'completed') {
+      phase1Batch.update(tripRef, {
+        status: 'completed',
+        completedAt: serverTimestamp(),
+        historyExpiresAt,
+        updatedAt: serverTimestamp(),
+      });
+      phase1Ops += 1;
+
+      tripBookings.forEach((docSnap) => {
+        const b = mapScheduledBookingDoc(docSnap.data());
+        if (b.status === 'confirmed') {
+          affectedBookings.push(b);
+          phase1Batch.update(docSnap.ref, {
+            status: 'completed',
+            updatedAt: serverTimestamp(),
+          });
+          phase1Ops += 1;
+        }
+      });
+    }
+
+    if (phase1Ops > 0) {
+      await phase1Batch.commit();
+    }
+
+    const activeChats = tripChats.filter((docSnap) => mapScheduledChatDoc(docSnap.data()).status === 'active');
+    for (let i = 0; i < activeChats.length; i += 200) {
+      const chatBatch = writeBatch(db);
+      activeChats.slice(i, i + 200).forEach((docSnap) => {
+        chatBatch.update(docSnap.ref, {
           status: 'closed',
           expiresAt: historyExpiresAt,
           updatedAt: serverTimestamp(),
         });
-      }
-    });
+      });
+      await chatBatch.commit();
+    }
 
-    await batch.commit();
     return { affectedBookings };
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+    throw new Error(formatScheduledActionErrorBR(error, 'complete_trip'));
   }
 }
 
@@ -544,69 +568,91 @@ export async function cancelScheduledTrip(params: {
   driverId: string;
   reason: string;
 }): Promise<{ affectedBookings: ScheduledTripBooking[] }> {
-  const path = `scheduledTrips/${params.tripId}`;
-  const cleanReason = (params.reason || 'Cancelada pelo motorista').trim().slice(0, 240);
-  try {
-    const bookingsSnap = await getDocs(
-      query(
-        collection(db, 'scheduledTripBookings'),
-        where('driverId', '==', params.driverId),
-        where('tripId', '==', params.tripId)
-      )
-    );
-    const chatsSnap = await getDocs(
-      query(
-        collection(db, 'scheduledTripChats'),
-        where('driverId', '==', params.driverId),
-        where('tripId', '==', params.tripId)
-      )
-    );
+  const activeUid = auth.currentUser?.uid;
+  if (!activeUid) {
+    throw new Error('Sua sessão expirou. Faça login novamente para cancelar a viagem.');
+  }
+  if (activeUid !== params.driverId) {
+    throw new Error('Apenas o motorista responsável autenticado pode cancelar esta viagem.');
+  }
 
+  const tripRef = doc(db, 'scheduledTrips', params.tripId);
+  const cleanReason = (params.reason || 'Cancelada pelo motorista').trim().slice(0, 240);
+
+  try {
+    const tripSnap = await getDoc(tripRef);
+    if (!tripSnap.exists()) {
+      throw new Error('Esta viagem agendada não foi encontrada ou já foi removida.');
+    }
+    const existingTrip = mapScheduledTripDoc(tripSnap.data());
+    if (existingTrip.driverId !== params.driverId) {
+      throw new Error('Apenas o motorista responsável pode cancelar esta viagem.');
+    }
+    if (existingTrip.status === 'completed' || existingTrip.status === 'expired') {
+      throw new Error('Esta viagem já foi encerrada ou expirou e não pode mais ser cancelada.');
+    }
+
+    const [bookingsSnap, chatsSnap] = await Promise.all([
+      getDocs(query(collection(db, 'scheduledTripBookings'), where('driverId', '==', params.driverId))),
+      getDocs(query(collection(db, 'scheduledTripChats'), where('driverId', '==', params.driverId))),
+    ]);
+
+    const tripBookings = bookingsSnap.docs.filter((d) => String(d.data().tripId) === params.tripId);
+    const tripChats = chatsSnap.docs.filter((d) => String(d.data().tripId) === params.tripId);
     const historyExpiresAt = Timestamp.fromMillis(Date.now() + SCHEDULED_HISTORY_RETENTION_MS);
-    const batch = writeBatch(db);
-    batch.update(doc(db, 'scheduledTrips', params.tripId), {
-      status: 'cancelled',
-      cancelReason: cleanReason,
-      cancelledAt: serverTimestamp(),
-      historyExpiresAt,
-      updatedAt: serverTimestamp(),
-    });
 
     const affectedBookings: ScheduledTripBooking[] = [];
-    bookingsSnap.docs.forEach((docSnap) => {
-      const b = mapScheduledBookingDoc(docSnap.data());
-      if (b.status === 'confirmed') {
+    const confirmedDocs = tripBookings.filter(
+      (docSnap) => mapScheduledBookingDoc(docSnap.data()).status === 'confirmed'
+    );
+
+    // Phase 1: Atomically update trip + confirmed bookings together (well below Firestore's 20-doc-access rule cap)
+    if (existingTrip.status !== 'cancelled') {
+      const phase1Batch = writeBatch(db);
+      phase1Batch.update(tripRef, {
+        status: 'cancelled',
+        cancelReason: cleanReason,
+        cancelledAt: serverTimestamp(),
+        historyExpiresAt,
+        updatedAt: serverTimestamp(),
+      });
+
+      confirmedDocs.forEach((docSnap) => {
+        const b = mapScheduledBookingDoc(docSnap.data());
         affectedBookings.push(b);
-        batch.update(docSnap.ref, {
+        phase1Batch.update(docSnap.ref, {
           status: 'cancelled',
           cancelReason: cleanReason,
           cancelledBy: 'driver',
           cancelledAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
-      }
-    });
+      });
 
-    chatsSnap.docs.forEach((docSnap) => {
-      const c = mapScheduledChatDoc(docSnap.data());
-      if (c.status === 'active') {
-        batch.update(docSnap.ref, {
+      await phase1Batch.commit();
+    }
+
+    // Phase 2: Close active private 1-on-1 chats cleanly (best-effort chunked batch)
+    const activeChats = tripChats.filter((docSnap) => mapScheduledChatDoc(docSnap.data()).status === 'active');
+    for (let i = 0; i < activeChats.length; i += 200) {
+      const chatBatch = writeBatch(db);
+      activeChats.slice(i, i + 200).forEach((docSnap) => {
+        chatBatch.update(docSnap.ref, {
           status: 'closed',
           expiresAt: historyExpiresAt,
           updatedAt: serverTimestamp(),
         });
-      }
-    });
+      });
+      await chatBatch.commit();
+    }
 
-    await batch.commit();
     return { affectedBookings };
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+    throw new Error(formatScheduledActionErrorBR(error, 'cancel_trip'));
   }
 }
 
 export async function expirePastScheduledTrip(tripId: string): Promise<void> {
-  const path = `scheduledTrips/${tripId}`;
   try {
     await updateDoc(doc(db, 'scheduledTrips', tripId), {
       status: 'expired',
@@ -615,6 +661,87 @@ export async function expirePastScheduledTrip(tripId: string): Promise<void> {
     });
   } catch {
     // Best-effort automatic expiration
+  }
+}
+
+async function commitDeleteDocRefsInBatches(refs: DocumentReference[]): Promise<void> {
+  for (let i = 0; i < refs.length; i += 350) {
+    const batch = writeBatch(db);
+    refs.slice(i, i + 350).forEach((ref) => batch.delete(ref));
+    await batch.commit();
+  }
+}
+
+/**
+ * Permanently deletes scheduled trips (and their linked bookings, chats, and messages)
+ * belonging to the authenticated driver once 24 hours have passed after expiration or cancellation.
+ * Never deletes future, active, or <24h trips, and never touches on-demand `rides`.
+ */
+export async function purgeExpiredScheduledTripsForDriver(params: {
+  driverId: string;
+  trips: ScheduledTrip[];
+  bookings: ScheduledTripBooking[];
+  chats: ScheduledTripChat[];
+  nowMs?: number;
+}): Promise<string[]> {
+  const activeUid = auth.currentUser?.uid;
+  if (!activeUid || activeUid !== params.driverId) return [];
+
+  const nowMs = params.nowMs ?? Date.now();
+  const driverTrips = params.trips.filter((t) => t.driverId === params.driverId);
+  if (driverTrips.length === 0 && params.chats.every((c) => c.driverId !== params.driverId)) {
+    return [];
+  }
+
+  const partition = partitionScheduledDataFor24hCleanup({
+    trips: driverTrips,
+    bookings: params.bookings.filter((b) => b.driverId === params.driverId),
+    chats: params.chats.filter((c) => c.driverId === params.driverId),
+    messages: [],
+    nowMs,
+  });
+
+  if (partition.tripsToDelete.length === 0 && partition.chatsToDelete.length === 0) {
+    return [];
+  }
+
+  const deletedTripIds = new Set(partition.tripsToDelete.map((t) => t.id));
+  const deletedChatIds = new Set(partition.chatsToDelete.map((c) => c.id));
+
+  try {
+    // Query fresh server children owned by driverId so no orphaned messages or bookings survive
+    const [bookingsSnap, chatsSnap, messagesSnap] = await Promise.all([
+      getDocs(query(collection(db, 'scheduledTripBookings'), where('driverId', '==', params.driverId))),
+      getDocs(query(collection(db, 'scheduledTripChats'), where('driverId', '==', params.driverId))),
+      getDocs(query(collection(db, 'scheduledTripMessages'), where('driverId', '==', params.driverId))),
+    ]);
+
+    const messageRefs = messagesSnap.docs
+      .filter((d) => {
+        const data = d.data();
+        return deletedTripIds.has(String(data.tripId)) || deletedChatIds.has(String(data.chatId));
+      })
+      .map((d) => d.ref);
+
+    const chatRefs = chatsSnap.docs
+      .filter((d) => deletedTripIds.has(String(d.data().tripId)) || deletedChatIds.has(d.id))
+      .map((d) => d.ref);
+
+    const bookingRefs = bookingsSnap.docs
+      .filter((d) => deletedTripIds.has(String(d.data().tripId)))
+      .map((d) => d.ref);
+
+    const tripRefs = partition.tripsToDelete.map((t) => doc(db, 'scheduledTrips', t.id));
+
+    await commitDeleteDocRefsInBatches(messageRefs);
+    await commitDeleteDocRefsInBatches(chatRefs);
+    await commitDeleteDocRefsInBatches(bookingRefs);
+    await commitDeleteDocRefsInBatches(tripRefs);
+
+    return Array.from(deletedTripIds);
+  } catch {
+    // Non-fatal background retention cleanup; will retry on next cycle
+    return [];
   }
 }
 
@@ -633,7 +760,6 @@ export async function bookScheduledTripSeatAtomic(params: {
   const tripRef = doc(db, 'scheduledTrips', params.tripId);
   const bookingRef = doc(db, 'scheduledTripBookings', bookingId);
   const chatRef = doc(db, 'scheduledTripChats', chatId);
-  const path = `scheduledTripBookings/${bookingId}`;
 
   try {
     let resolvedTrip!: ScheduledTrip;
@@ -769,10 +895,7 @@ export async function bookScheduledTripSeatAtomic(params: {
 
     return { bookingId, chatId, trip: resolvedTrip };
   } catch (error) {
-    if (error instanceof Error && !isPermissionDeniedError(error)) {
-      throw error;
-    }
-    handleFirestoreError(error, OperationType.WRITE, path);
+    throw new Error(formatScheduledActionErrorBR(error, 'reserve'));
   }
 }
 
@@ -782,11 +905,24 @@ export async function cancelScheduledTripBookingAtomic(params: {
   passengerId: string;
   reason: string;
 }): Promise<{ trip: ScheduledTrip }> {
+  const activeUid = auth.currentUser?.uid;
+  if (!activeUid) {
+    throw new Error('Sua sessão expirou. Faça login novamente para cancelar a reserva.');
+  }
+  if (activeUid !== params.passengerId) {
+    throw new Error('Apenas o passageiro titular autenticado pode cancelar esta reserva.');
+  }
+
+  const canonicalBookingId = getScheduledBookingId(params.tripId, params.passengerId);
+  if (params.bookingId !== canonicalBookingId) {
+    throw new Error('Apenas o passageiro titular pode cancelar esta reserva.');
+  }
+
   const chatId = getScheduledChatId(params.tripId, params.passengerId);
   const tripRef = doc(db, 'scheduledTrips', params.tripId);
-  const bookingRef = doc(db, 'scheduledTripBookings', params.bookingId);
+  const bookingRef = doc(db, 'scheduledTripBookings', canonicalBookingId);
   const chatRef = doc(db, 'scheduledTripChats', chatId);
-  const path = `scheduledTripBookings/${params.bookingId}`;
+  const cleanReason = (params.reason || 'Cancelada pelo passageiro').trim().slice(0, 240);
 
   try {
     let resolvedTrip!: ScheduledTrip;
@@ -823,13 +959,13 @@ export async function cancelScheduledTripBookingAtomic(params: {
 
       tx.update(bookingRef, {
         status: 'cancelled',
-        cancelReason: (params.reason || 'Cancelada pelo passageiro').trim().slice(0, 240),
+        cancelReason: cleanReason,
         cancelledBy: 'passenger',
         cancelledAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
 
-      if (chatSnap.exists()) {
+      if (chatSnap.exists() && mapScheduledChatDoc(chatSnap.data()).status !== 'closed') {
         tx.update(chatRef, {
           status: 'closed',
           expiresAt: Timestamp.fromMillis(Date.now() + SCHEDULED_HISTORY_RETENTION_MS),
@@ -840,10 +976,29 @@ export async function cancelScheduledTripBookingAtomic(params: {
 
     return { trip: resolvedTrip };
   } catch (error) {
-    if (error instanceof Error && !isPermissionDeniedError(error)) {
-      throw error;
+    if (isPermissionDeniedError(error)) {
+      // Diagnose exact state on server so the user sees a clear business explanation
+      try {
+        const [latestTripSnap, latestBookingSnap] = await Promise.all([
+          getDoc(tripRef),
+          getDoc(bookingRef),
+        ]);
+        if (!latestBookingSnap.exists() || !latestTripSnap.exists()) {
+          throw new Error('Esta reserva ou viagem não está mais disponível no servidor.');
+        }
+        const latestTrip = mapScheduledTripDoc(latestTripSnap.data());
+        const latestBooking = mapScheduledBookingDoc(latestBookingSnap.data());
+        const diag = canPassengerCancelBooking(latestBooking, latestTrip, params.passengerId);
+        if (!diag.allowed && diag.reason) {
+          throw new Error(diag.reason);
+        }
+      } catch (diagErr) {
+        if (diagErr instanceof Error && !isPermissionDeniedError(diagErr)) {
+          throw diagErr;
+        }
+      }
     }
-    handleFirestoreError(error, OperationType.UPDATE, path);
+    throw new Error(formatScheduledActionErrorBR(error, 'cancel_booking'));
   }
 }
 
@@ -863,7 +1018,6 @@ export async function sendScheduledChatMessage(params: {
   }
 
   const msgId = generateSafeId('smsg');
-  const path = `scheduledTripMessages/${msgId}`;
   try {
     const batch = writeBatch(db);
     batch.set(doc(db, 'scheduledTripMessages', msgId), {
@@ -893,7 +1047,7 @@ export async function sendScheduledChatMessage(params: {
     await batch.commit();
     return msgId;
   } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
+    throw new Error(formatScheduledActionErrorBR(error, 'chat'));
   }
 }
 

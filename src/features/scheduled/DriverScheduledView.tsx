@@ -29,6 +29,7 @@ import { formatBRL } from '../../utils/rideEngine';
 import {
   countDriverActiveScheduledTrips,
   filterVisibleBookingsForDriver,
+  formatScheduledActionErrorBR,
   formatScheduledDateBR,
   isScheduledTripActiveStatus,
   MAX_DRIVER_ACTIVE_SCHEDULED_TRIPS,
@@ -121,6 +122,8 @@ export function DriverScheduledView({
   const [cancellingTrip, setCancellingTrip] = useState<ScheduledTrip | null>(null);
   const [cancelReason, setCancelReason] = useState(SCHEDULED_TRIP_CANCEL_REASONS[0]);
   const [cancelBusy, setCancelBusy] = useState(false);
+  const [cancelError, setCancelError] = useState<string | null>(null);
+  const [lifecycleBusyId, setLifecycleBusyId] = useState<string | null>(null);
 
   // Form state
   const tomorrowDefault = useMemo(
@@ -141,6 +144,7 @@ export function DriverScheduledView({
   const [formError, setFormError] = useState<string | null>(null);
   const [formBusy, setFormBusy] = useState(false);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
     onChatTargetChange?.(activeChatId);
@@ -298,17 +302,22 @@ export function DriverScheduledView({
 
   const handleConfirmCancelTrip = async () => {
     if (!cancellingTrip || cancelBusy) return;
+    const targetTrip = cancellingTrip;
+    setCancelError(null);
+    setActionError(null);
     setCancelBusy(true);
     try {
-      await onCancelTrip(cancellingTrip, cancelReason);
+      await onCancelTrip(targetTrip, cancelReason);
+      const currentChat = chats.find((c) => c.id === activeChatId);
+      if (currentChat && currentChat.tripId === targetTrip.id) {
+        setActiveChatId(null);
+      }
+      setCancellingTrip(null);
       setActionFeedback(
         'Viagem cancelada. Todos os passageiros com vaga reservada foram notificados.'
       );
-      setCancellingTrip(null);
     } catch (err) {
-      setActionFeedback(
-        err instanceof Error ? err.message : 'Erro ao cancelar viagem agendada.'
-      );
+      setCancelError(formatScheduledActionErrorBR(err, 'cancel_trip'));
     } finally {
       setCancelBusy(false);
     }
@@ -419,6 +428,27 @@ export function DriverScheduledView({
             onClick={() => setActionFeedback(null)}
             aria-label="Fechar mensagem"
             className="p-1 rounded-lg hover:bg-emerald-500/15"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {actionError && (
+        <div
+          role="alert"
+          data-testid="driver-scheduled-action-error"
+          className="p-4 rounded-2xl bg-red-500/10 border border-red-500/30 text-xs sm:text-sm text-red-600 dark:text-red-300 flex items-center justify-between gap-3"
+        >
+          <span className="flex items-center gap-2 font-medium">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            {actionError}
+          </span>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            aria-label="Fechar erro"
+            className="p-1 rounded-lg hover:bg-red-500/15"
           >
             <X className="w-4 h-4" />
           </button>
@@ -748,7 +778,7 @@ export function DriverScheduledView({
                                   : 'text-[#2563EB] dark:text-blue-400'
                             }`}
                           >
-                            {SCHEDULED_TRIP_STATUS_LABELS[effectiveStatus]}
+                            {SCHEDULED_TRIP_STATUS_LABELS[effectiveStatus] || effectiveStatus}
                           </span>
                           <span aria-hidden="true" className="pm-text-muted">·</span>
                           <span className="pm-text-muted tabular-nums">
@@ -809,6 +839,7 @@ export function DriverScheduledView({
                           type="button"
                           data-testid={`driver-sch-cancel-trip-btn-${trip.id}`}
                           onClick={() => {
+                            setCancelError(null);
                             setCancelReason(SCHEDULED_TRIP_CANCEL_REASONS[0]);
                             setCancellingTrip(trip);
                           }}
@@ -847,7 +878,7 @@ export function DriverScheduledView({
                   <div className="flex items-start justify-between gap-3 border-b pm-divider pb-3">
                     <div>
                       <p className="text-xs font-semibold text-[#2563EB] dark:text-blue-400">
-                        {SCHEDULED_TRIP_STATUS_LABELS[effStatus]} ·{' '}
+                        {SCHEDULED_TRIP_STATUS_LABELS[effStatus] || effStatus} ·{' '}
                         {formatScheduledDateBR(selectedTrip.departureDate)} às{' '}
                         {selectedTrip.departureTime}
                       </p>
@@ -872,40 +903,67 @@ export function DriverScheduledView({
                         effStatus === 'full') && (
                         <button
                           type="button"
+                          disabled={lifecycleBusyId === selectedTrip.id}
                           data-testid="driver-sch-start-trip-btn"
                           onClick={async () => {
-                            await onStartTrip(selectedTrip);
-                            setActionFeedback('Viagem iniciada! Passageiros notificados.');
+                            if (lifecycleBusyId) return;
+                            setActionError(null);
+                            setLifecycleBusyId(selectedTrip.id);
+                            try {
+                              await onStartTrip(selectedTrip);
+                              setActionFeedback('Viagem iniciada! Passageiros notificados.');
+                            } catch (err) {
+                              setActionError(formatScheduledActionErrorBR(err, 'start_trip'));
+                            } finally {
+                              setLifecycleBusyId(null);
+                            }
                           }}
-                          className="min-h-[42px] px-4 rounded-xl bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 inline-flex items-center gap-1.5"
+                          className="min-h-[42px] px-4 rounded-xl bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 disabled:opacity-60 inline-flex items-center gap-1.5"
                         >
                           <Play className="w-3.5 h-3.5" />
-                          <span>Iniciar viagem</span>
+                          <span>
+                            {lifecycleBusyId === selectedTrip.id ? 'Atualizando...' : 'Iniciar viagem'}
+                          </span>
                         </button>
                       )}
 
                       <button
                         type="button"
+                        disabled={lifecycleBusyId === selectedTrip.id}
                         data-testid="driver-sch-complete-trip-btn"
                         onClick={async () => {
-                          await onCompleteTrip(selectedTrip);
-                          setActionFeedback(
-                            'Viagem encerrada e reservas marcadas como concluídas.'
-                          );
+                          if (lifecycleBusyId) return;
+                          setActionError(null);
+                          setLifecycleBusyId(selectedTrip.id);
+                          try {
+                            await onCompleteTrip(selectedTrip);
+                            setActionFeedback(
+                              'Viagem encerrada e reservas marcadas como concluídas.'
+                            );
+                          } catch (err) {
+                            setActionError(formatScheduledActionErrorBR(err, 'complete_trip'));
+                          } finally {
+                            setLifecycleBusyId(null);
+                          }
                         }}
-                        className="min-h-[42px] px-4 rounded-xl bg-[#2563EB] text-white text-xs font-semibold hover:bg-[#1D4ED8] inline-flex items-center gap-1.5"
+                        className="min-h-[42px] px-4 rounded-xl bg-[#2563EB] text-white text-xs font-semibold hover:bg-[#1D4ED8] disabled:opacity-60 inline-flex items-center gap-1.5"
                       >
                         <CheckCircle2 className="w-3.5 h-3.5" />
-                        <span>Encerrar viagem</span>
+                        <span>
+                          {lifecycleBusyId === selectedTrip.id ? 'Encerrando...' : 'Encerrar viagem'}
+                        </span>
                       </button>
 
                       <button
                         type="button"
+                        disabled={lifecycleBusyId === selectedTrip.id}
+                        data-testid="driver-sch-detail-cancel-trip-btn"
                         onClick={() => {
+                          setCancelError(null);
                           setCancelReason(SCHEDULED_TRIP_CANCEL_REASONS[0]);
                           setCancellingTrip(selectedTrip);
                         }}
-                        className="min-h-[42px] px-4 rounded-xl border border-red-500/35 bg-red-500/10 text-red-600 dark:text-red-300 text-xs font-semibold inline-flex items-center gap-1.5"
+                        className="min-h-[42px] px-4 rounded-xl border border-red-500/35 bg-red-500/10 text-red-600 dark:text-red-300 text-xs font-semibold disabled:opacity-50 inline-flex items-center gap-1.5"
                       >
                         <XCircle className="w-3.5 h-3.5" />
                         <span>Cancelar viagem</span>
@@ -926,6 +984,7 @@ export function DriverScheduledView({
                     ) : (
                       <div className="space-y-2.5">
                         {selectedTripBookings.map((bkg) => {
+                          const passengerDisplayName = bkg.passengerName || 'Passageiro';
                           const avatar = sanitizeSafeImageUrl(bkg.passengerPhotoURL);
                           const chat =
                             chats.find(
@@ -948,18 +1007,18 @@ export function DriverScheduledView({
                                   {avatar ? (
                                     <img
                                       src={avatar}
-                                      alt={bkg.passengerName}
+                                      alt={passengerDisplayName}
                                       referrerPolicy="no-referrer"
                                       className="w-9 h-9 rounded-full object-cover border border-[var(--pm-border)] shrink-0"
                                     />
                                   ) : (
                                     <div className="w-9 h-9 rounded-full bg-[#2563EB]/15 text-[#2563EB] dark:text-blue-400 font-bold flex items-center justify-center shrink-0">
-                                      {bkg.passengerName.slice(0, 2).toUpperCase()}
+                                      {passengerDisplayName.slice(0, 2).toUpperCase()}
                                     </div>
                                   )}
                                   <div className="min-w-0">
                                     <p className="text-sm font-bold truncate">
-                                      {bkg.passengerName}
+                                      {passengerDisplayName}
                                     </p>
                                     {bkg.passengerPhone && (
                                       <p className="pm-text-muted flex items-center gap-1">
@@ -979,7 +1038,7 @@ export function DriverScheduledView({
                                         : 'text-[#2563EB] dark:text-blue-400'
                                   }`}
                                 >
-                                  {SCHEDULED_BOOKING_STATUS_LABELS[bkg.status]}
+                                  {SCHEDULED_BOOKING_STATUS_LABELS[bkg.status] || bkg.status}
                                 </span>
                               </div>
 
@@ -1008,7 +1067,7 @@ export function DriverScheduledView({
                                   className="w-full min-h-[40px] px-3.5 rounded-xl bg-[#2563EB] text-white text-xs font-semibold hover:bg-[#1D4ED8] inline-flex items-center justify-center gap-2"
                                 >
                                   <MessageCircle className="w-4 h-4" />
-                                  <span>Chat privado com {bkg.passengerName.split(' ')[0]}</span>
+                                  <span>Chat privado com {passengerDisplayName.split(' ')[0]}</span>
                                   {unreadForDriver > 0 && (
                                     <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-white text-[#2563EB] text-[11px] font-bold flex items-center justify-center tabular-nums">
                                       {unreadForDriver}
@@ -1046,6 +1105,16 @@ export function DriverScheduledView({
               </p>
             </div>
 
+            {cancelError && (
+              <div
+                role="alert"
+                data-testid="driver-sch-cancel-error"
+                className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-600 dark:text-red-300"
+              >
+                {cancelError}
+              </div>
+            )}
+
             <div className="space-y-2">
               {SCHEDULED_TRIP_CANCEL_REASONS.map((reason) => (
                 <label
@@ -1068,7 +1137,11 @@ export function DriverScheduledView({
               <button
                 type="button"
                 disabled={cancelBusy}
-                onClick={() => setCancellingTrip(null)}
+                data-testid="driver-sch-cancel-back-btn"
+                onClick={() => {
+                  setCancelError(null);
+                  setCancellingTrip(null);
+                }}
                 className="min-h-[44px] rounded-xl border pm-subcard text-sm font-semibold disabled:opacity-50"
               >
                 Voltar

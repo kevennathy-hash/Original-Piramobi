@@ -183,14 +183,18 @@ service cloud.firestore {
         (bookingData.driverId == request.auth.uid && bookingData.passengerId == targetUserId);
     }
 
+    function checkScheduledBookingCounterparty(bookingId, targetUserId) {
+      let bookingPath = /databases/$(database)/documents/scheduledTripBookings/$(bookingId);
+      return exists(bookingPath) && isScheduledTripDataCounterparty(get(bookingPath).data, targetUserId);
+    }
+
     function isScheduledTripCounterpartyForNotification(notifData, targetUserId) {
       let bookingId = ('scheduledBookingId' in notifData && isValidId(notifData.scheduledBookingId))
         ? notifData.scheduledBookingId
         : (('scheduledTripId' in notifData && isValidId(notifData.scheduledTripId))
             ? ('bkg_' + notifData.scheduledTripId + '_' + request.auth.uid)
             : '');
-      let bookingPath = /databases/$(database)/documents/scheduledTripBookings/$(bookingId);
-      return bookingId != '' && exists(bookingPath) && isScheduledTripDataCounterparty(get(bookingPath).data, targetUserId);
+      return bookingId != '' && checkScheduledBookingCounterparty(bookingId, targetUserId);
     }
 
     function isRatingDataMatchingTarget(ratingData, targetUid) {
@@ -960,6 +964,60 @@ service cloud.firestore {
         isValidScheduledChatDataForMessage(get(chatPath).data, get(tripPath).data, msgData);
     }
 
+    function isPassengerReservingOwnBookingOnTrip(tripId) {
+      let bookingPath = /databases/$(database)/documents/scheduledTripBookings/$(('bkg_' + tripId + '_' + request.auth.uid));
+      return existsAfter(bookingPath) &&
+        getAfter(bookingPath).data.status == 'confirmed' &&
+        getAfter(bookingPath).data.tripId == tripId &&
+        getAfter(bookingPath).data.passengerId == request.auth.uid;
+    }
+
+    function isPassengerCancellingOwnBookingOnTrip(tripId) {
+      let bookingPath = /databases/$(database)/documents/scheduledTripBookings/$(('bkg_' + tripId + '_' + request.auth.uid));
+      return exists(bookingPath) &&
+        get(bookingPath).data.status == 'confirmed' &&
+        getAfter(bookingPath).data.status == 'cancelled';
+    }
+
+    function isTripDataOpenForPassengerCancel(tripData, tripAfterData) {
+      return tripData.status in ['available', 'partially_reserved', 'full'] &&
+        tripData.departureAt + duration.value(2, 'm') > request.time &&
+        tripAfterData.availableSeats == tripData.availableSeats + 1;
+    }
+
+    function isPassengerCancelBookingTripSync(tripId) {
+      let tripPath = /databases/$(database)/documents/scheduledTrips/$(tripId);
+      return exists(tripPath) &&
+        existsAfter(tripPath) &&
+        isTripDataOpenForPassengerCancel(get(tripPath).data, getAfter(tripPath).data);
+    }
+
+    function isDriverTripAfterStatus(tripId, expectedStatus) {
+      let tripPath = /databases/$(database)/documents/scheduledTrips/$(tripId);
+      return existsAfter(tripPath) && getAfter(tripPath).data.status == expectedStatus;
+    }
+
+    function isParentScheduledTripDataExpiredForCleanup(tripData) {
+      return tripData.status in ['completed', 'cancelled', 'expired'] &&
+        'historyExpiresAt' in tripData &&
+        tripData.historyExpiresAt is timestamp &&
+        request.time >= tripData.historyExpiresAt;
+    }
+
+    function isParentScheduledTripCleanupReady(tripId) {
+      let tripPath = /databases/$(database)/documents/scheduledTrips/$(tripId);
+      return !exists(tripPath) || (
+        exists(tripPath) && isParentScheduledTripDataExpiredForCleanup(get(tripPath).data)
+      );
+    }
+
+    function isClosedScheduledChatExpiredForCleanup(chatData) {
+      return chatData.status == 'closed' &&
+        'expiresAt' in chatData &&
+        chatData.expiresAt is timestamp &&
+        request.time >= chatData.expiresAt;
+    }
+
     // --- Collection Rules ---
 
     // Admins registry (read-only from client)
@@ -1558,7 +1616,6 @@ service cloud.firestore {
         incoming().driverId == existing().driverId &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
-          isAdmin() ||
           // Driver manages own trip (edit, start, complete, cancel, expire)
           (
             existing().driverId == request.auth.uid && (
@@ -1614,9 +1671,21 @@ service cloud.firestore {
               )
             )
           ) ||
+          // Passenger atomic booking cancellation (increment 1 seat, tied to booking doc; no restriction read needed to release seat)
+          (
+            existing().driverId != request.auth.uid &&
+            existing().status in ['available', 'partially_reserved', 'full'] &&
+            existing().availableSeats < existing().totalSeats &&
+            existing().departureAt + duration.value(2, 'm') > request.time &&
+            incoming().availableSeats == existing().availableSeats + 1 &&
+            incoming().totalSeats == existing().totalSeats &&
+            ((incoming().availableSeats == existing().totalSeats && incoming().status == 'available') ||
+              (incoming().availableSeats < existing().totalSeats && incoming().status == 'partially_reserved')) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['availableSeats', 'status', 'updatedAt']) &&
+            isPassengerCancellingOwnBookingOnTrip(tripId)
+          ) ||
           // Passenger atomic seat reservation (decrement 1 seat, tied to booking doc)
           (
-            !isCallerRestricted() &&
             existing().driverId != request.auth.uid &&
             existing().status in ['available', 'partially_reserved'] &&
             existing().availableSeats >= 1 &&
@@ -1626,25 +1695,8 @@ service cloud.firestore {
             ((incoming().availableSeats == 0 && incoming().status == 'full') ||
               (incoming().availableSeats > 0 && incoming().status == 'partially_reserved')) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['availableSeats', 'status', 'updatedAt']) &&
-            existsAfter(/databases/$(database)/documents/scheduledTripBookings/$(('bkg_' + tripId + '_' + request.auth.uid))) &&
-            getAfter(/databases/$(database)/documents/scheduledTripBookings/$(('bkg_' + tripId + '_' + request.auth.uid))).data.status == 'confirmed' &&
-            getAfter(/databases/$(database)/documents/scheduledTripBookings/$(('bkg_' + tripId + '_' + request.auth.uid))).data.tripId == tripId &&
-            getAfter(/databases/$(database)/documents/scheduledTripBookings/$(('bkg_' + tripId + '_' + request.auth.uid))).data.passengerId == request.auth.uid
-          ) ||
-          // Passenger atomic booking cancellation (increment 1 seat, tied to booking doc)
-          (
-            existing().driverId != request.auth.uid &&
-            existing().status in ['partially_reserved', 'full'] &&
-            existing().availableSeats < existing().totalSeats &&
-            existing().departureAt > request.time &&
-            incoming().availableSeats == existing().availableSeats + 1 &&
-            incoming().totalSeats == existing().totalSeats &&
-            ((incoming().availableSeats == existing().totalSeats && incoming().status == 'available') ||
-              (incoming().availableSeats < existing().totalSeats && incoming().status == 'partially_reserved')) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['availableSeats', 'status', 'updatedAt']) &&
-            exists(/databases/$(database)/documents/scheduledTripBookings/$(('bkg_' + tripId + '_' + request.auth.uid))) &&
-            get(/databases/$(database)/documents/scheduledTripBookings/$(('bkg_' + tripId + '_' + request.auth.uid))).data.status == 'confirmed' &&
-            getAfter(/databases/$(database)/documents/scheduledTripBookings/$(('bkg_' + tripId + '_' + request.auth.uid))).data.status == 'cancelled'
+            !isCallerRestricted() &&
+            isPassengerReservingOwnBookingOnTrip(tripId)
           ) ||
           // Any signed-in user may mark an already-past unstarted trip expired
           (
@@ -1652,17 +1704,18 @@ service cloud.firestore {
             existing().departureAt <= request.time &&
             incoming().status == 'expired' &&
             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'historyExpiresAt', 'updatedAt'])
-          )
+          ) ||
+          isAdmin()
         );
       allow delete: if isValidId(tripId) && isSignedIn() && (
-        isAdmin() ||
         (
           existing().driverId == request.auth.uid &&
           existing().status in ['completed', 'cancelled', 'expired'] &&
           'historyExpiresAt' in existing() &&
           existing().historyExpiresAt is timestamp &&
           request.time >= existing().historyExpiresAt
-        )
+        ) ||
+        isAdmin()
       );
     }
 
@@ -1670,14 +1723,14 @@ service cloud.firestore {
     match /scheduledTripBookings/{bookingId} {
       allow get: if isValidId(bookingId) && isSignedIn() && (
         resource == null ||
-        isAdmin() ||
         existing().passengerId == request.auth.uid ||
-        existing().driverId == request.auth.uid
+        existing().driverId == request.auth.uid ||
+        isAdmin()
       );
       allow list: if isSignedIn() && (
-        isAdmin() ||
         resource.data.passengerId == request.auth.uid ||
-        resource.data.driverId == request.auth.uid
+        resource.data.driverId == request.auth.uid ||
+        isAdmin()
       );
       allow create: if isSignedIn() &&
         !isCallerRestricted() &&
@@ -1698,7 +1751,26 @@ service cloud.firestore {
         incoming().passengerId == existing().passengerId &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
-          isAdmin() ||
+          // Driver cancels or completes trip -> cascades to active bookings
+          (
+            existing().driverId == request.auth.uid &&
+            existing().status == 'confirmed' && (
+              (
+                incoming().status == 'cancelled' &&
+                incoming().cancelledBy == 'driver' &&
+                incoming().cancelledAt == request.time &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'cancelReason', 'cancelledBy', 'cancelledAt', 'updatedAt'
+                ]) &&
+                isDriverTripAfterStatus(existing().tripId, 'cancelled')
+              ) ||
+              (
+                incoming().status == 'completed' &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+                isDriverTripAfterStatus(existing().tripId, 'completed')
+              )
+            )
+          ) ||
           // Passenger cancels own confirmed booking before trip departure/in_progress
           (
             existing().passengerId == request.auth.uid &&
@@ -1709,16 +1781,10 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly([
               'status', 'cancelReason', 'cancelledBy', 'cancelledAt', 'updatedAt'
             ]) &&
-            exists(/databases/$(database)/documents/scheduledTrips/$(existing().tripId)) &&
-            existsAfter(/databases/$(database)/documents/scheduledTrips/$(existing().tripId)) &&
-            get(/databases/$(database)/documents/scheduledTrips/$(existing().tripId)).data.status in ['available', 'partially_reserved', 'full'] &&
-            get(/databases/$(database)/documents/scheduledTrips/$(existing().tripId)).data.departureAt > request.time &&
-            getAfter(/databases/$(database)/documents/scheduledTrips/$(existing().tripId)).data.availableSeats ==
-              get(/databases/$(database)/documents/scheduledTrips/$(existing().tripId)).data.availableSeats + 1
+            isPassengerCancelBookingTripSync(existing().tripId)
           ) ||
           // Passenger re-books a previously cancelled booking on same trip
           (
-            !isCallerRestricted() &&
             existing().passengerId == request.auth.uid &&
             existing().status == 'cancelled' &&
             incoming().status == 'confirmed' &&
@@ -1730,45 +1796,32 @@ service cloud.firestore {
               'driverName', 'driverPhotoURL', 'driverRating', 'vehicleInfo',
               'cancelReason', 'cancelledBy', 'cancelledAt', 'updatedAt'
             ]) &&
+            !isCallerRestricted() &&
             isBookingMatchingTripDriverAndOpen(incoming())
           ) ||
-          // Driver cancels or completes trip -> cascades to active bookings
-          (
-            existing().driverId == request.auth.uid &&
-            existing().status == 'confirmed' &&
-            existsAfter(/databases/$(database)/documents/scheduledTrips/$(existing().tripId)) && (
-              (
-                incoming().status == 'cancelled' &&
-                incoming().cancelledBy == 'driver' &&
-                incoming().cancelledAt == request.time &&
-                getAfter(/databases/$(database)/documents/scheduledTrips/$(existing().tripId)).data.status == 'cancelled' &&
-                incoming().diff(existing()).affectedKeys().hasOnly([
-                  'status', 'cancelReason', 'cancelledBy', 'cancelledAt', 'updatedAt'
-                ])
-              ) ||
-              (
-                incoming().status == 'completed' &&
-                getAfter(/databases/$(database)/documents/scheduledTrips/$(existing().tripId)).data.status == 'completed' &&
-                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
-              )
-            )
-          )
+          isAdmin()
         );
-      allow delete: if false;
+      allow delete: if isValidId(bookingId) && isSignedIn() && (
+        (
+          existing().driverId == request.auth.uid &&
+          isParentScheduledTripCleanupReady(existing().tripId)
+        ) ||
+        isAdmin()
+      );
     }
 
     // Individual 1-on-1 Temporary Scheduled Trip Chats (Driver <-> 1 Passenger)
     match /scheduledTripChats/{chatId} {
       allow get: if isValidId(chatId) && isSignedIn() && (
         resource == null ||
-        isAdmin() ||
         existing().driverId == request.auth.uid ||
-        existing().passengerId == request.auth.uid
+        existing().passengerId == request.auth.uid ||
+        isAdmin()
       );
       allow list: if isSignedIn() && (
-        isAdmin() ||
         resource.data.driverId == request.auth.uid ||
-        resource.data.passengerId == request.auth.uid
+        resource.data.passengerId == request.auth.uid ||
+        isAdmin()
       );
       allow create: if isSignedIn() &&
         isValidId(chatId) &&
@@ -1788,29 +1841,37 @@ service cloud.firestore {
         incoming().passengerId == existing().passengerId &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
-          isAdmin() ||
           existing().driverId == request.auth.uid ||
-          existing().passengerId == request.auth.uid
+          existing().passengerId == request.auth.uid ||
+          isAdmin()
         ) &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'status', 'lastMessageText', 'lastMessageAt', 'lastMessageSenderId',
           'unreadByDriver', 'unreadByPassenger', 'expiresAt', 'updatedAt'
         ]);
-      allow delete: if isAdmin();
+      allow delete: if isValidId(chatId) && isSignedIn() && (
+        (
+          existing().driverId == request.auth.uid && (
+            isClosedScheduledChatExpiredForCleanup(existing()) ||
+            isParentScheduledTripCleanupReady(existing().tripId)
+          )
+        ) ||
+        isAdmin()
+      );
     }
 
     // Temporary Scheduled Trip Chat Messages (strictly isolated to the 2 chat participants)
     match /scheduledTripMessages/{messageId} {
       allow get: if isValidId(messageId) && isSignedIn() && (
         resource == null ||
-        isAdmin() ||
         existing().driverId == request.auth.uid ||
-        existing().passengerId == request.auth.uid
+        existing().passengerId == request.auth.uid ||
+        isAdmin()
       );
       allow list: if isSignedIn() && (
-        isAdmin() ||
         resource.data.driverId == request.auth.uid ||
-        resource.data.passengerId == request.auth.uid
+        resource.data.passengerId == request.auth.uid ||
+        isAdmin()
       );
       allow create: if isSignedIn() &&
         !isCallerRestricted() &&
@@ -1823,7 +1884,13 @@ service cloud.firestore {
           (incoming().senderRole == 'driver' && incoming().driverId == request.auth.uid)
         );
       allow update: if false;
-      allow delete: if isAdmin();
+      allow delete: if isValidId(messageId) && isSignedIn() && (
+        (
+          existing().driverId == request.auth.uid &&
+          isParentScheduledTripCleanupReady(existing().tripId)
+        ) ||
+        isAdmin()
+      );
     }
   }
 }

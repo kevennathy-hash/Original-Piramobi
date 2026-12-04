@@ -4,6 +4,7 @@ import type {
   ScheduledTrip,
   ScheduledTripBooking,
   ScheduledTripChat,
+  ScheduledTripMessage,
   ScheduledTripStatus,
   VehicleCategory,
 } from '../types';
@@ -378,7 +379,9 @@ export function validateBookingEligibility(params: {
 }
 
 export function canPassengerCancelBooking(
-  booking: Pick<ScheduledTripBooking, 'status' | 'passengerId'>,
+  booking: Pick<ScheduledTripBooking, 'status' | 'passengerId'> & {
+    tripDepartureTimestamp?: number;
+  },
   trip: Pick<
     ScheduledTrip,
     'status' | 'availableSeats' | 'totalSeats' | 'departureTimestamp'
@@ -408,8 +411,117 @@ export function canPassengerCancelBooking(
         reason: 'Não é mais possível cancelar esta reserva após a saída ou encerramento da viagem.',
       };
     }
+  } else if (
+    typeof booking.tripDepartureTimestamp === 'number' &&
+    Number.isFinite(booking.tripDepartureTimestamp) &&
+    nowMs >= booking.tripDepartureTimestamp
+  ) {
+    return {
+      allowed: false,
+      reason: 'Não é mais possível cancelar esta reserva após o horário de saída da viagem.',
+    };
   }
   return { allowed: true };
+}
+
+function extractScheduledErrorText(error: unknown): string {
+  if (!error) return '';
+  if (typeof error === 'string') return error;
+  if (error instanceof Error) {
+    const msg = error.message || '';
+    if (msg.trim().startsWith('{')) {
+      try {
+        const parsed = JSON.parse(msg) as { error?: unknown };
+        if (typeof parsed.error === 'string') {
+          return `${parsed.error} ${msg}`;
+        }
+      } catch {
+        // Ignore invalid JSON wrapper
+      }
+    }
+    const code = (error as Error & { code?: unknown }).code;
+    return typeof code === 'string' ? `${code} ${msg}` : msg;
+  }
+  if (typeof error === 'object' && error !== null) {
+    const obj = error as { code?: unknown; message?: unknown; error?: unknown };
+    return [obj.code, obj.message, obj.error].filter(Boolean).join(' ');
+  }
+  return String(error);
+}
+
+export type ScheduledActionKind =
+  | 'reserve'
+  | 'cancel_booking'
+  | 'cancel_trip'
+  | 'start_trip'
+  | 'complete_trip'
+  | 'chat';
+
+/**
+ * Formats Firestore / permission / network errors from Viagens Agendadas
+ * into clear Brazilian Portuguese messages without ever exposing raw JSON or Firebase errors.
+ */
+export function formatScheduledActionErrorBR(
+  error: unknown,
+  action: ScheduledActionKind = 'cancel_booking'
+): string {
+  const raw = extractScheduledErrorText(error).toLowerCase();
+
+  if (
+    raw.includes('offline') ||
+    raw.includes('unavailable') ||
+    raw.includes('network') ||
+    raw.includes('failed to fetch') ||
+    raw.includes('timeout') ||
+    raw.includes('deadline-exceeded')
+  ) {
+    return 'Sem conexão estável com a internet no momento. Verifique seu sinal e tente novamente.';
+  }
+
+  if (
+    raw.includes('permission-denied') ||
+    raw.includes('permission_denied') ||
+    raw.includes('insufficient permissions')
+  ) {
+    if (action === 'cancel_booking') {
+      return 'Não foi possível cancelar esta reserva agora. Verifique se a viagem já saiu, foi cancelada ou atualize sua sessão e tente novamente.';
+    }
+    if (action === 'cancel_trip') {
+      return 'Não foi possível cancelar esta viagem no servidor. Verifique se você está autenticado como motorista responsável ou atualize a página.';
+    }
+    if (action === 'reserve') {
+      return 'Não foi possível concluir a reserva desta vaga. A viagem pode ter lotado, expirado ou sua conta está temporariamente restrita.';
+    }
+    if (action === 'chat') {
+      return 'Esta conversa foi encerrada ou você não tem permissão para enviar mensagens nela.';
+    }
+    return 'Não foi possível atualizar o status desta viagem no servidor. Atualize a tela e tente novamente.';
+  }
+
+  if (raw.includes('aborted') || raw.includes('failed-precondition')) {
+    if (action === 'cancel_booking') {
+      return 'O status da viagem mudou durante o cancelamento. Atualize e tente novamente.';
+    }
+    return 'Esta viagem foi atualizada recentemente. Recarregue os detalhes e tente novamente.';
+  }
+
+  if (error instanceof Error && error.message && !error.message.trim().startsWith('{')) {
+    return error.message;
+  }
+
+  if (action === 'cancel_booking') {
+    return 'Não foi possível cancelar sua reserva agora. Tente novamente em instantes.';
+  }
+  if (action === 'cancel_trip') {
+    return 'Não foi possível cancelar a viagem agora. Tente novamente em instantes.';
+  }
+  if (action === 'reserve') {
+    return 'Não foi possível confirmar sua reserva agora. Tente novamente.';
+  }
+  if (action === 'chat') {
+    return 'Não foi possível enviar a mensagem no chat.';
+  }
+  return 'Não foi possível atualizar a viagem agendada.';
 }
 
 export interface ScheduledTripSearchFilter {
@@ -538,4 +650,204 @@ export function filterVisibleBookingsForDriver(
   return bookings.filter(
     (b) => b.driverId === driverUid && (!tripId || b.tripId === tripId)
   );
+}
+
+function parseIsoMs(iso?: string | null): number | null {
+  if (!iso) return null;
+  const ms = new Date(iso).getTime();
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Resolves the exact timestamp (ms) at which a terminal/expired scheduled trip
+ * reaches its 24-hour cleanup threshold.
+ * Returns null for active/future trips so they are NEVER deleted prematurely.
+ */
+export function resolveScheduledTripCleanupAtMs(
+  trip: Pick<
+    ScheduledTrip,
+    | 'status'
+    | 'availableSeats'
+    | 'totalSeats'
+    | 'departureTimestamp'
+    | 'cancelledAt'
+    | 'completedAt'
+    | 'updatedAt'
+    | 'historyExpiresAt'
+  >,
+  nowMs = Date.now()
+): number | null {
+  if (trip.status === 'in_progress') {
+    return null;
+  }
+
+  const historyExpMs = parseIsoMs(trip.historyExpiresAt);
+
+  if (trip.status === 'cancelled') {
+    const cancelledMs = parseIsoMs(trip.cancelledAt) ?? parseIsoMs(trip.updatedAt);
+    const derived = cancelledMs !== null ? cancelledMs + SCHEDULED_HISTORY_RETENTION_MS : null;
+    if (historyExpMs !== null && derived !== null) {
+      return Math.min(historyExpMs, derived);
+    }
+    return historyExpMs ?? derived;
+  }
+
+  if (trip.status === 'completed') {
+    const completedMs = parseIsoMs(trip.completedAt) ?? parseIsoMs(trip.updatedAt);
+    const derived = completedMs !== null ? completedMs + SCHEDULED_HISTORY_RETENTION_MS : null;
+    if (historyExpMs !== null && derived !== null) {
+      return Math.min(historyExpMs, derived);
+    }
+    return historyExpMs ?? derived;
+  }
+
+  const effective = resolveEffectiveScheduledTripStatus(trip, nowMs);
+  if (effective !== 'expired') {
+    return null;
+  }
+
+  const departureExpiryMs =
+    Number.isFinite(trip.departureTimestamp) && trip.departureTimestamp > 0
+      ? trip.departureTimestamp + SCHEDULED_HISTORY_RETENTION_MS
+      : null;
+
+  if (historyExpMs !== null && departureExpiryMs !== null) {
+    return Math.min(historyExpMs, departureExpiryMs);
+  }
+  return departureExpiryMs ?? historyExpMs;
+}
+
+/**
+ * Determines whether a scheduled trip is safely eligible for permanent 24h cleanup.
+ * - Never deletes future/available/in_progress trips.
+ * - Never deletes trips expired or cancelled for less than 24h.
+ * - Never deletes a cancelled trip while any booking is still marked 'confirmed'.
+ */
+export function isScheduledTripEligibleFor24hDeletion(
+  trip: Pick<
+    ScheduledTrip,
+    | 'id'
+    | 'status'
+    | 'availableSeats'
+    | 'totalSeats'
+    | 'departureTimestamp'
+    | 'cancelledAt'
+    | 'completedAt'
+    | 'updatedAt'
+    | 'historyExpiresAt'
+  >,
+  bookingsForTrip: Pick<ScheduledTripBooking, 'status'>[] = [],
+  nowMs = Date.now()
+): boolean {
+  if (trip.status === 'in_progress') return false;
+
+  const cleanupAtMs = resolveScheduledTripCleanupAtMs(trip, nowMs);
+  if (cleanupAtMs === null || nowMs < cleanupAtMs) {
+    return false;
+  }
+
+  const hasConfirmedBooking = bookingsForTrip.some((b) => b.status === 'confirmed');
+  if (trip.status === 'cancelled' && hasConfirmedBooking) {
+    // Protect against deleting while a booking cancellation is incomplete/pending
+    return false;
+  }
+
+  return true;
+}
+
+export interface ScheduledCleanupPartitionResult {
+  tripsToDelete: ScheduledTrip[];
+  bookingsToDelete: ScheduledTripBooking[];
+  chatsToDelete: ScheduledTripChat[];
+  messagesToDelete: ScheduledTripMessage[];
+  keptTrips: ScheduledTrip[];
+  keptBookings: ScheduledTripBooking[];
+  keptChats: ScheduledTripChat[];
+  keptMessages: ScheduledTripMessage[];
+  expiredTripIds: Set<string>;
+}
+
+/**
+ * Partitions scheduled trips and all linked child records (bookings, chats, messages)
+ * for automatic 24h post-expiration / post-cancellation cleanup without orphans.
+ * Never affects on-demand `rides` or active/future scheduled trips.
+ */
+export function partitionScheduledDataFor24hCleanup(params: {
+  trips: ScheduledTrip[];
+  bookings: ScheduledTripBooking[];
+  chats: ScheduledTripChat[];
+  messages: ScheduledTripMessage[];
+  nowMs?: number;
+}): ScheduledCleanupPartitionResult {
+  const nowMs = params.nowMs ?? Date.now();
+  const bookingsByTrip = new Map<string, ScheduledTripBooking[]>();
+  for (const b of params.bookings) {
+    const list = bookingsByTrip.get(b.tripId);
+    if (list) list.push(b);
+    else bookingsByTrip.set(b.tripId, [b]);
+  }
+
+  const tripsToDelete: ScheduledTrip[] = [];
+  const keptTrips: ScheduledTrip[] = [];
+  const expiredTripIds = new Set<string>();
+  const activeTripIds = new Set<string>();
+
+  for (const trip of params.trips) {
+    const tripBookings = bookingsByTrip.get(trip.id) || [];
+    if (isScheduledTripEligibleFor24hDeletion(trip, tripBookings, nowMs)) {
+      tripsToDelete.push(trip);
+      expiredTripIds.add(trip.id);
+    } else {
+      keptTrips.push(trip);
+      activeTripIds.add(trip.id);
+    }
+  }
+
+  const bookingsToDelete: ScheduledTripBooking[] = [];
+  const keptBookings: ScheduledTripBooking[] = [];
+  for (const b of params.bookings) {
+    if (expiredTripIds.has(b.tripId)) {
+      bookingsToDelete.push(b);
+    } else {
+      keptBookings.push(b);
+    }
+  }
+
+  const chatsToDelete: ScheduledTripChat[] = [];
+  const keptChats: ScheduledTripChat[] = [];
+  const deletedChatIds = new Set<string>();
+
+  for (const c of params.chats) {
+    const chatExpMs = parseIsoMs(c.expiresAt);
+    const parentTripMissingAndExpiredChat =
+      !activeTripIds.has(c.tripId) && chatExpMs !== null && nowMs >= chatExpMs;
+    if (expiredTripIds.has(c.tripId) || parentTripMissingAndExpiredChat) {
+      chatsToDelete.push(c);
+      deletedChatIds.add(c.id);
+    } else {
+      keptChats.push(c);
+    }
+  }
+
+  const messagesToDelete: ScheduledTripMessage[] = [];
+  const keptMessages: ScheduledTripMessage[] = [];
+  for (const m of params.messages) {
+    if (expiredTripIds.has(m.tripId) || deletedChatIds.has(m.chatId)) {
+      messagesToDelete.push(m);
+    } else {
+      keptMessages.push(m);
+    }
+  }
+
+  return {
+    tripsToDelete,
+    bookingsToDelete,
+    chatsToDelete,
+    messagesToDelete,
+    keptTrips,
+    keptBookings,
+    keptChats,
+    keptMessages,
+    expiredTripIds,
+  };
 }

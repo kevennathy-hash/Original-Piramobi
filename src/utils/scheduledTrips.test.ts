@@ -7,16 +7,25 @@ import {
   filterPublicScheduledTrips,
   filterVisibleBookingsForDriver,
   filterVisibleBookingsForPassenger,
+  formatScheduledActionErrorBR,
   getScheduledBookingId,
   getScheduledChatId,
   isScheduledChatOpenForSending,
+  isScheduledTripEligibleFor24hDeletion,
   MAX_DRIVER_ACTIVE_SCHEDULED_TRIPS,
   parseDepartureDateTimeMs,
+  partitionScheduledDataFor24hCleanup,
   resolveEffectiveScheduledTripStatus,
+  SCHEDULED_HISTORY_RETENTION_MS,
   validateBookingEligibility,
   validateScheduledTripInput,
 } from './scheduledTrips';
-import type { ScheduledTrip, ScheduledTripBooking, ScheduledTripChat } from '../types';
+import type {
+  ScheduledTrip,
+  ScheduledTripBooking,
+  ScheduledTripChat,
+  ScheduledTripMessage,
+} from '../types';
 
 function makeLocalDateAndTime(offsetMs: number): { date: string; time: string; ts: number } {
   const d = new Date(offsetMs);
@@ -305,7 +314,7 @@ describe('Scheduled Trips Pure Business Logic', () => {
     );
   });
 
-  it('controls passenger cancellation and temporary chat closing deterministically', () => {
+  it('controls passenger cancellation, third-party protection, and temporary chat closing deterministically', () => {
     const now = Date.now();
     const trip = makeTrip({ status: 'partially_reserved', availableSeats: 2, totalSeats: 4 });
     const booking = makeBooking({ passengerId: 'pax_1', status: 'confirmed' });
@@ -329,7 +338,20 @@ describe('Scheduled Trips Pure Business Logic', () => {
     };
 
     assert.equal(canPassengerCancelBooking(booking, trip, 'pax_1', now).allowed, true);
+    // Third-party user cannot cancel someone else's booking
+    assert.equal(canPassengerCancelBooking(booking, trip, 'pax_other', now).allowed, false);
     assert.equal(isScheduledChatOpenForSending(chat, trip, booking, now), true);
+
+    // Even when trip hasn't loaded locally, past departure timestamp blocks cancellation
+    assert.equal(
+      canPassengerCancelBooking(
+        { ...booking, tripDepartureTimestamp: now - 5_000 },
+        null,
+        'pax_1',
+        now
+      ).allowed,
+      false
+    );
 
     const startedTrip = { ...trip, status: 'in_progress' as const };
     assert.equal(canPassengerCancelBooking(booking, startedTrip, 'pax_1', now).allowed, false);
@@ -341,5 +363,211 @@ describe('Scheduled Trips Pure Business Logic', () => {
       isScheduledChatOpenForSending({ ...chat, status: 'closed' }, trip, booking, now),
       false
     );
+  });
+
+  it('formats permission and network errors in friendly Portuguese without exposing raw JSON', () => {
+    const rawJsonErr = new Error(
+      JSON.stringify({
+        error: 'Missing or insufficient permissions.',
+        operationType: 'update',
+        path: 'scheduledTripBookings/bkg_sch_1_pax_1',
+      })
+    );
+    const paxMsg = formatScheduledActionErrorBR(rawJsonErr, 'cancel_booking');
+    assert.equal(paxMsg.trim().startsWith('{'), false);
+    assert.match(paxMsg, /Não foi possível cancelar esta reserva/i);
+
+    const drvMsg = formatScheduledActionErrorBR(
+      new Error('FirebaseError: Missing or insufficient permissions.'),
+      'cancel_trip'
+    );
+    assert.match(drvMsg, /Não foi possível cancelar esta viagem/i);
+
+    const offlineMsg = formatScheduledActionErrorBR(
+      new Error('Failed to get document because the client is offline.'),
+      'cancel_trip'
+    );
+    assert.match(offlineMsg, /Sem conexão estável/i);
+  });
+
+  it('handles 24h post-expiration and post-cancellation cleanup cleanly without touching active trips or leaving orphans', () => {
+    const now = new Date('2026-12-03T12:00:00.000Z').getTime();
+
+    // 1) Future active trip -> NEVER deleted
+    const futureTrip = makeTrip({
+      id: 'sch_future',
+      status: 'available',
+      departureTimestamp: now + 6 * 3_600_000,
+    });
+
+    // 2) Trip expired < 24h ago (e.g. departed 10h ago) -> stays expired, NOT deleted
+    const recentExpiredTrip = makeTrip({
+      id: 'sch_exp_recent',
+      status: 'expired',
+      departureTimestamp: now - 10 * 3_600_000,
+      historyExpiresAt: new Date(now + 14 * 3_600_000).toISOString(),
+    });
+    assert.equal(resolveEffectiveScheduledTripStatus(recentExpiredTrip, now), 'expired');
+    assert.equal(isScheduledTripEligibleFor24hDeletion(recentExpiredTrip, [], now), false);
+
+    // 3) Trip expired >= 24h ago (departed 25h ago) -> MUST be deleted with children
+    const oldExpiredTrip = makeTrip({
+      id: 'sch_exp_old',
+      status: 'available', // even if status stayed available on server, departure+24h passed
+      departureTimestamp: now - 25 * 3_600_000,
+    });
+    assert.equal(resolveEffectiveScheduledTripStatus(oldExpiredTrip, now), 'expired');
+    assert.equal(isScheduledTripEligibleFor24hDeletion(oldExpiredTrip, [], now), true);
+
+    // 4) Cancelled trip < 24h ago (cancelled 5h ago) -> NOT deleted
+    const recentCancelledTrip = makeTrip({
+      id: 'sch_can_recent',
+      status: 'cancelled',
+      cancelledAt: new Date(now - 5 * 3_600_000).toISOString(),
+      historyExpiresAt: new Date(now + 19 * 3_600_000).toISOString(),
+    });
+    assert.equal(isScheduledTripEligibleFor24hDeletion(recentCancelledTrip, [], now), false);
+
+    // 5) Cancelled trip >= 24h ago (cancelled 24h + 1min ago) -> MUST be deleted
+    const oldCancelledTrip = makeTrip({
+      id: 'sch_can_old',
+      status: 'cancelled',
+      cancelledAt: new Date(now - (SCHEDULED_HISTORY_RETENTION_MS + 60_000)).toISOString(),
+      historyExpiresAt: new Date(now - 60_000).toISOString(),
+    });
+
+    // 6) In-progress trip (even if departure was >24h ago) -> NEVER deleted while active
+    const inProgressTrip = makeTrip({
+      id: 'sch_in_progress',
+      status: 'in_progress',
+      departureTimestamp: now - 26 * 3_600_000,
+    });
+    assert.equal(isScheduledTripEligibleFor24hDeletion(inProgressTrip, [], now), false);
+
+    // 7) Cancelled trip >=24h ago that STILL has a confirmed booking (incomplete cascade) -> protected
+    const incompleteCancelledTrip = makeTrip({
+      id: 'sch_can_dirty',
+      status: 'cancelled',
+      cancelledAt: new Date(now - 26 * 3_600_000).toISOString(),
+      historyExpiresAt: new Date(now - 2 * 3_600_000).toISOString(),
+    });
+
+    const bookings: ScheduledTripBooking[] = [
+      makeBooking({ id: 'bkg_exp_old', tripId: 'sch_exp_old', status: 'cancelled' }),
+      makeBooking({ id: 'bkg_can_old_1', tripId: 'sch_can_old', status: 'cancelled' }),
+      makeBooking({ id: 'bkg_can_old_2', tripId: 'sch_can_old', passengerId: 'pax_2', status: 'cancelled' }),
+      makeBooking({ id: 'bkg_can_recent', tripId: 'sch_can_recent', status: 'cancelled' }),
+      makeBooking({ id: 'bkg_dirty', tripId: 'sch_can_dirty', status: 'confirmed' }),
+      makeBooking({ id: 'bkg_future', tripId: 'sch_future', status: 'confirmed' }),
+    ];
+
+    const chats: ScheduledTripChat[] = [
+      {
+        id: 'schchat_sch_can_old_pax_1',
+        tripId: 'sch_can_old',
+        bookingId: 'bkg_can_old_1',
+        driverId: 'driver_1',
+        driverName: 'Carlos',
+        passengerId: 'pax_1',
+        passengerName: 'Mariana',
+        tripOriginCity: 'Pirapemas - MA',
+        tripDestinationCity: 'São Luís - MA',
+        tripDepartureDate: '2026-12-01',
+        tripDepartureTime: '08:00',
+        status: 'closed',
+        unreadByDriver: 0,
+        unreadByPassenger: 0,
+        createdAt: new Date(now - 30 * 3_600_000).toISOString(),
+        updatedAt: new Date(now - 25 * 3_600_000).toISOString(),
+        expiresAt: new Date(now - 60_000).toISOString(),
+      },
+      {
+        id: 'schchat_sch_future_pax_1',
+        tripId: 'sch_future',
+        bookingId: 'bkg_future',
+        driverId: 'driver_1',
+        driverName: 'Carlos',
+        passengerId: 'pax_1',
+        passengerName: 'Mariana',
+        tripOriginCity: 'Pirapemas - MA',
+        tripDestinationCity: 'São Luís - MA',
+        tripDepartureDate: '2026-12-04',
+        tripDepartureTime: '08:00',
+        status: 'active',
+        unreadByDriver: 0,
+        unreadByPassenger: 0,
+        createdAt: new Date(now).toISOString(),
+        updatedAt: new Date(now).toISOString(),
+      },
+    ];
+
+    const messages: ScheduledTripMessage[] = [
+      {
+        id: 'smsg_old',
+        chatId: 'schchat_sch_can_old_pax_1',
+        tripId: 'sch_can_old',
+        bookingId: 'bkg_can_old_1',
+        driverId: 'driver_1',
+        passengerId: 'pax_1',
+        senderId: 'pax_1',
+        senderName: 'Mariana',
+        senderRole: 'passenger',
+        text: 'Oi',
+        createdAt: new Date(now - 26 * 3_600_000).toISOString(),
+      },
+      {
+        id: 'smsg_future',
+        chatId: 'schchat_sch_future_pax_1',
+        tripId: 'sch_future',
+        bookingId: 'bkg_future',
+        driverId: 'driver_1',
+        driverName: 'Carlos',
+        passengerId: 'pax_1',
+        senderId: 'pax_1',
+        senderName: 'Mariana',
+        senderRole: 'passenger',
+        text: 'Tudo certo!',
+        createdAt: new Date(now).toISOString(),
+      } as ScheduledTripMessage,
+    ];
+
+    const res = partitionScheduledDataFor24hCleanup({
+      trips: [
+        futureTrip,
+        recentExpiredTrip,
+        oldExpiredTrip,
+        recentCancelledTrip,
+        oldCancelledTrip,
+        inProgressTrip,
+        incompleteCancelledTrip,
+      ],
+      bookings,
+      chats,
+      messages,
+      nowMs: now,
+    });
+
+    assert.deepEqual(
+      res.tripsToDelete.map((t) => t.id).sort(),
+      ['sch_can_old', 'sch_exp_old']
+    );
+    assert.deepEqual(
+      res.bookingsToDelete.map((b) => b.id).sort(),
+      ['bkg_can_old_1', 'bkg_can_old_2', 'bkg_exp_old']
+    );
+    assert.deepEqual(
+      res.chatsToDelete.map((c) => c.id),
+      ['schchat_sch_can_old_pax_1']
+    );
+    assert.deepEqual(
+      res.messagesToDelete.map((m) => m.id),
+      ['smsg_old']
+    );
+
+    assert.equal(res.keptTrips.some((t) => t.id === 'sch_future'), true);
+    assert.equal(res.keptTrips.some((t) => t.id === 'sch_exp_recent'), true);
+    assert.equal(res.keptTrips.some((t) => t.id === 'sch_can_recent'), true);
+    assert.equal(res.keptTrips.some((t) => t.id === 'sch_in_progress'), true);
+    assert.equal(res.keptTrips.some((t) => t.id === 'sch_can_dirty'), true);
   });
 });
