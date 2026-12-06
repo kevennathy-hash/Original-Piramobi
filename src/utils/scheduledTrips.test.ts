@@ -2,8 +2,11 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   canPassengerCancelBooking,
+  computeTripExpirationHistoryMs,
   computeTripStateAfterSeatDelta,
   countDriverActiveScheduledTrips,
+  createScheduledDiagnosticError,
+  extractFirebaseErrorCode,
   filterPublicScheduledTrips,
   filterVisibleBookingsForDriver,
   filterVisibleBookingsForPassenger,
@@ -11,12 +14,16 @@ import {
   getScheduledBookingId,
   getScheduledChatId,
   isScheduledChatOpenForSending,
+  isScheduledDiagnosticError,
   isScheduledTripEligibleFor24hDeletion,
+  isScheduledTripHistoryStaleRepairNeeded,
   MAX_DRIVER_ACTIVE_SCHEDULED_TRIPS,
   parseDepartureDateTimeMs,
   partitionScheduledDataFor24hCleanup,
   resolveEffectiveScheduledTripStatus,
+  resolveScheduledTripCleanupAtMs,
   SCHEDULED_HISTORY_RETENTION_MS,
+  ScheduledDiagnosticError,
   validateBookingEligibility,
   validateScheduledTripInput,
 } from './scheduledTrips';
@@ -570,4 +577,176 @@ describe('Scheduled Trips Pure Business Logic', () => {
     assert.equal(res.keptTrips.some((t) => t.id === 'sch_in_progress'), true);
     assert.equal(res.keptTrips.some((t) => t.id === 'sch_can_dirty'), true);
   });
+
+  it('preserves Firestore error code, stage, and doc path without double-masking across UI boundaries', () => {
+    const firebasePermError = Object.assign(
+      new Error('Missing or insufficient permissions.'),
+      { code: 'permission-denied' }
+    );
+
+    assert.equal(extractFirebaseErrorCode(firebasePermError), 'permission-denied');
+
+    const diagErr = createScheduledDiagnosticError({
+      error: firebasePermError,
+      action: 'cancel_booking',
+      stage: 'tx_commit',
+      path: 'scheduledTrips/sch_1 + scheduledTripBookings/bkg_sch_1_pax_1',
+    });
+
+    assert.equal(diagErr instanceof ScheduledDiagnosticError, true);
+    assert.equal(isScheduledDiagnosticError(diagErr), true);
+    assert.equal(diagErr.code, 'permission-denied');
+    assert.equal(diagErr.stage, 'tx_commit');
+    assert.match(diagErr.message, /código: permission-denied/);
+    assert.match(diagErr.message, /etapa: tx_commit/);
+    assert.match(diagErr.message, /doc: scheduledTrips\/sch_1/);
+
+    // Re-formatting at UI layer MUST preserve exact stage/doc without masking
+    const uiMessage = formatScheduledActionErrorBR(diagErr, 'cancel_booking');
+    assert.equal(uiMessage, diagErr.message);
+
+    // Driver trip cancel stage preservation
+    const driverDiagErr = createScheduledDiagnosticError({
+      error: firebasePermError,
+      action: 'cancel_trip',
+      stage: 'batch_phase1_trip_bookings',
+      path: 'scheduledTrips/sch_99 (+2 reservas)',
+    });
+    assert.equal(
+      formatScheduledActionErrorBR(driverDiagErr, 'cancel_trip'),
+      driverDiagErr.message
+    );
+    assert.match(driverDiagErr.message, /batch_phase1_trip_bookings/);
+    assert.match(driverDiagErr.message, /\(\+2 reservas\)/);
+  });
+
+  it('enforces passenger ownership, repeat-cancel protection, seat restoration, and full->available state transitions', () => {
+    const now = Date.now();
+    const trip1 = makeTrip({ id: 'sch_single', totalSeats: 1, availableSeats: 0, status: 'full' });
+    const bookingA = makeBooking({ id: 'bkg_sch_single_pax_a', tripId: 'sch_single', passengerId: 'pax_a', status: 'confirmed' });
+
+    // Owner A can cancel
+    assert.equal(canPassengerCancelBooking(bookingA, trip1, 'pax_a', now).allowed, true);
+    // Passenger B cannot cancel Passenger A's booking
+    assert.equal(canPassengerCancelBooking(bookingA, trip1, 'pax_b', now).allowed, false);
+    // Driver cannot use passenger cancellation endpoint for Passenger A's booking
+    assert.equal(canPassengerCancelBooking(bookingA, trip1, 'driver_1', now).allowed, false);
+
+    // Releasing seat restores full (0/1) -> available (1/1)
+    const afterFullRelease = computeTripStateAfterSeatDelta(trip1, 1);
+    assert.deepEqual(afterFullRelease, {
+      valid: true,
+      nextAvailableSeats: 1,
+      nextStatus: 'available',
+    });
+
+    // Releasing seat on 4-seat full trip (0/4 -> 1/4) -> partially_reserved
+    const trip4 = makeTrip({ id: 'sch_4', totalSeats: 4, availableSeats: 0, status: 'full' });
+    assert.deepEqual(computeTripStateAfterSeatDelta(trip4, 1), {
+      valid: true,
+      nextAvailableSeats: 1,
+      nextStatus: 'partially_reserved',
+    });
+
+    // Repeat cancel on already-cancelled booking is blocked cleanly
+    const cancelledBooking = { ...bookingA, status: 'cancelled' as const };
+    const repeatCheck = canPassengerCancelBooking(cancelledBooking, trip1, 'pax_a', now);
+    assert.equal(repeatCheck.allowed, false);
+    assert.match(repeatCheck.reason || '', /já foi cancelada/i);
+  });
+
+  it('deletes expired trips >24h after departure even if marked expired late with shifted historyExpiresAt (screenshot regression)', () => {
+    const now = new Date(2026, 11, 4, 11, 53, 0, 0).getTime(); // 04/12/2026 11:53
+    const depDec02 = new Date(2026, 11, 2, 7, 0, 0, 0).getTime(); // 02/12/2026 07:00 (> 52h ago)
+    const depDec04 = new Date(2026, 11, 4, 6, 0, 0, 0).getTime(); // 04/12/2026 06:00 (~6h ago, < 24h)
+    const depDec05 = new Date(2026, 11, 5, 7, 0, 0, 0).getTime(); // 05/12/2026 07:00
+
+    assert.equal(
+      computeTripExpirationHistoryMs(depDec02, now),
+      depDec02 + SCHEDULED_HISTORY_RETENTION_MS
+    );
+
+    // Stuck trip from 02/12 whose historyExpiresAt was erroneously set to 05/12 when marked expired late
+    const stuckExpiredTrip = makeTrip({
+      id: 'sch_dec02',
+      status: 'expired',
+      departureDate: '2026-12-02',
+      departureTime: '07:00',
+      departureTimestamp: depDec02,
+      availableSeats: 3,
+      totalSeats: 4,
+      historyExpiresAt: new Date(now + SCHEDULED_HISTORY_RETENTION_MS).toISOString(),
+    });
+    assert.equal(isScheduledTripHistoryStaleRepairNeeded(stuckExpiredTrip), true);
+    assert.equal(
+      resolveScheduledTripCleanupAtMs(stuckExpiredTrip, now),
+      depDec02 + SCHEDULED_HISTORY_RETENTION_MS
+    );
+    assert.equal(isScheduledTripEligibleFor24hDeletion(stuckExpiredTrip, [], now), true);
+
+    // Recent expired trip from 04/12 06:00 (< 24h) -> MUST remain until 05/12 06:00
+    const recentExpiredTrip = makeTrip({
+      id: 'sch_dec04',
+      status: 'expired',
+      departureDate: '2026-12-04',
+      departureTime: '06:00',
+      departureTimestamp: depDec04,
+      availableSeats: 3,
+      totalSeats: 4,
+      historyExpiresAt: new Date(computeTripExpirationHistoryMs(depDec04, now)).toISOString(),
+      ttlDeleteAt: new Date(computeTripExpirationHistoryMs(depDec04, now)).toISOString(),
+    });
+    assert.equal(isScheduledTripHistoryStaleRepairNeeded(recentExpiredTrip), false);
+    assert.equal(isScheduledTripEligibleFor24hDeletion(recentExpiredTrip, [], now), false);
+
+    // Recently cancelled trip for 05/12 -> MUST remain for 24h after cancellation
+    const recentCancelledTrip = makeTrip({
+      id: 'sch_dec05_can',
+      status: 'cancelled',
+      departureDate: '2026-12-05',
+      departureTime: '07:00',
+      departureTimestamp: depDec05,
+      cancelledAt: new Date(now - 2 * 3_600_000).toISOString(),
+      historyExpiresAt: new Date(now + 22 * 3_600_000).toISOString(),
+      ttlDeleteAt: new Date(now + 22 * 3_600_000).toISOString(),
+    });
+
+    // Expired trip booking left 'confirmed' at departure time MUST also cascade delete with parent trip
+    const staleConfirmedBooking = makeBooking({
+      id: 'bkg_sch_dec02_pax_1',
+      tripId: 'sch_dec02',
+      status: 'confirmed',
+    });
+    const recentBooking = makeBooking({
+      id: 'bkg_sch_dec04_pax_1',
+      tripId: 'sch_dec04',
+      status: 'confirmed',
+    });
+
+    const partition = partitionScheduledDataFor24hCleanup({
+      trips: [stuckExpiredTrip, recentExpiredTrip, recentCancelledTrip],
+      bookings: [staleConfirmedBooking, recentBooking],
+      chats: [],
+      messages: [],
+      nowMs: now,
+    });
+
+    assert.deepEqual(
+      partition.tripsToDelete.map((t) => t.id),
+      ['sch_dec02']
+    );
+    assert.deepEqual(
+      partition.bookingsToDelete.map((b) => b.id),
+      ['bkg_sch_dec02_pax_1']
+    );
+    assert.deepEqual(
+      partition.keptTrips.map((t) => t.id),
+      ['sch_dec04', 'sch_dec05_can']
+    );
+    assert.deepEqual(
+      partition.keptBookings.map((b) => b.id),
+      ['bkg_sch_dec04_pax_1']
+    );
+  });
 });
+

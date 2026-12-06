@@ -311,6 +311,7 @@ export interface ScheduledTrip {
   createdAt: string;
   updatedAt: string;
   historyExpiresAt?: string;
+  ttlDeleteAt?: string;
 }
 
 export interface ScheduledTripBooking {
@@ -342,6 +343,7 @@ export interface ScheduledTripBooking {
   cancelledAt?: string;
   createdAt: string;
   updatedAt: string;
+  ttlDeleteAt?: string;
 }
 
 export interface ScheduledTripChat {
@@ -365,6 +367,7 @@ export interface ScheduledTripChat {
   createdAt: string;
   updatedAt: string;
   expiresAt?: string;
+  ttlDeleteAt?: string;
 }
 
 export interface ScheduledTripMessage {
@@ -379,6 +382,7 @@ export interface ScheduledTripMessage {
   senderRole: 'passenger' | 'driver';
   text: string;
   createdAt: string;
+  ttlDeleteAt?: string;
 }
 
 export interface RideChatMessage {

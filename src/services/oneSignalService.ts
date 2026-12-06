@@ -20,6 +20,10 @@ import {
 } from './medianBridge';
 import type { PushTargetAudience } from './oneSignalTargeting';
 import { lockPushInStorage } from '../utils/pushLock';
+import {
+  buildPushNavigationMetadata,
+  type PushNavigationScreen,
+} from '../utils/pushDeepLink';
 
 export type { PushTargetAudience } from './oneSignalTargeting';
 
@@ -53,6 +57,12 @@ export interface OneSignalDispatchPayload {
   targetRole?: UserRole;
   targetAudience?: PushTargetAudience;
   rideId?: string;
+  tripId?: string;
+  bookingId?: string;
+  chatId?: string;
+  screen?: PushNavigationScreen;
+  targetUrl?: string;
+  userRole?: UserRole;
   idempotencyKey?: string;
 }
 
@@ -79,6 +89,14 @@ interface OneSignalWebSDK {
   Notifications?: {
     permission?: boolean;
     requestPermission?: () => Promise<void>;
+    addEventListener?: (
+      event: 'click',
+      listener: (eventPayload: Record<string, unknown>) => void
+    ) => void;
+    removeEventListener?: (
+      event: 'click',
+      listener: (eventPayload: Record<string, unknown>) => void
+    ) => void;
   };
 }
 
@@ -91,6 +109,30 @@ declare global {
 
 const dispatchedKeys = new Set<string>();
 let webSdkInitPromise: Promise<OneSignalWebSDK | null> | null = null;
+let activeWebClickListener: ((payload: Record<string, unknown>) => void) | null = null;
+const bufferedWebClickEvents: Record<string, unknown>[] = [];
+let webClickListenerAttached = false;
+
+export function registerOneSignalPushClickListener(
+  onClick: (payload: Record<string, unknown>) => void
+): () => void {
+  activeWebClickListener = onClick;
+  while (bufferedWebClickEvents.length > 0) {
+    const ev = bufferedWebClickEvents.shift();
+    if (ev) {
+      try {
+        onClick(ev);
+      } catch {
+        // ignore replay errors
+      }
+    }
+  }
+  return () => {
+    if (activeWebClickListener === onClick) {
+      activeWebClickListener = null;
+    }
+  };
+}
 
 export const PUBLIC_ONESIGNAL_APP_ID = '7297a4aa-e120-4cf3-8a74-3c77376d80b2';
 
@@ -189,6 +231,21 @@ export async function ensureOneSignalWebSdk(): Promise<OneSignalWebSDK | null> {
           serviceWorkerPath: 'push/onesignal/OneSignalSDKWorker.js',
           serviceWorkerParam: { scope: '/push/onesignal/' },
         });
+        if (!webClickListenerAttached && OneSignal.Notifications?.addEventListener) {
+          webClickListenerAttached = true;
+          OneSignal.Notifications.addEventListener('click', (eventPayload) => {
+            const safePayload =
+              eventPayload && typeof eventPayload === 'object' ? eventPayload : {};
+            if (activeWebClickListener) {
+              activeWebClickListener(safePayload);
+            } else {
+              bufferedWebClickEvents.push(safePayload);
+              if (bufferedWebClickEvents.length > 10) {
+                bufferedWebClickEvents.shift();
+              }
+            }
+          });
+        }
         window.clearTimeout(timeout);
         resolve(OneSignal);
       } catch {
@@ -386,13 +443,24 @@ export async function dispatchOneSignalPush(
   payload: OneSignalDispatchPayload
 ): Promise<OneSignalDispatchResult> {
   const isUniqueSend = payload.eventType === 'test' || payload.eventType === 'broadcast';
+  const nav = buildPushNavigationMetadata({
+    eventType: payload.eventType,
+    rideId: payload.rideId,
+    tripId: payload.tripId,
+    bookingId: payload.bookingId,
+    chatId: payload.chatId,
+    screen: payload.screen,
+    targetUrl: payload.targetUrl,
+    userRole: payload.userRole || payload.targetRole,
+  });
+  const entityRef = nav.chatId || nav.bookingId || nav.tripId || nav.rideId;
   const key =
     payload.idempotencyKey ||
     (isUniqueSend
       ? `piramobi_${payload.eventType}_${Date.now()}`
       : buildPushIdempotencyKey(
           payload.eventType,
-          payload.rideId,
+          entityRef,
           payload.externalUserIds?.[0] || payload.targetAudience || payload.targetRole
         ));
 
@@ -407,6 +475,13 @@ export async function dispatchOneSignalPush(
       headers,
       body: JSON.stringify({
         ...payload,
+        screen: nav.screen,
+        targetUrl: nav.targetUrl,
+        ...(nav.tripId ? { tripId: nav.tripId } : {}),
+        ...(nav.bookingId ? { bookingId: nav.bookingId } : {}),
+        ...(nav.rideId ? { rideId: nav.rideId } : {}),
+        ...(nav.chatId ? { chatId: nav.chatId } : {}),
+        ...(nav.userRole ? { userRole: nav.userRole } : {}),
         idempotencyKey: toOneSignalUuid(key),
       }),
     });

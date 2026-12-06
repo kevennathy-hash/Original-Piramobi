@@ -200,7 +200,7 @@ export function formatAutomaticApproachMessage(params: {
     return `Seu motorista está a ${mins} minutos de você.`;
   }
   if (params.status === 'accepted') {
-    return 'Sua corrida foi aceita! Aguardando atualização do deslocamento por GPS.';
+    return 'Sua corrida foi aceita! Seu motorista está a caminho do local de embarque.';
   }
-  return 'Seu motorista está se deslocando até você.';
+  return 'Seu motorista está a caminho do local de embarque.';
 }

@@ -235,6 +235,12 @@ async function startServer() {
       targetRole,
       targetAudience,
       rideId,
+      tripId,
+      bookingId,
+      chatId,
+      screen,
+      targetUrl,
+      userRole,
       idempotencyKey,
     } = (req.body || {}) as {
       eventType?: string;
@@ -244,6 +250,12 @@ async function startServer() {
       targetRole?: 'passenger' | 'driver' | 'admin';
       targetAudience?: 'all' | 'passenger' | 'driver' | 'online_drivers' | 'admin';
       rideId?: string;
+      tripId?: string;
+      bookingId?: string;
+      chatId?: string;
+      screen?: string;
+      targetUrl?: string;
+      userRole?: 'passenger' | 'driver' | 'admin';
       idempotencyKey?: string;
     };
 
@@ -333,6 +345,12 @@ async function startServer() {
       canonicalAppUrl,
       eventType,
       rideId,
+      tripId,
+      bookingId,
+      chatId,
+      screen,
+      targetUrl,
+      userRole: userRole || targetRole,
       idempotencyUuid,
       ttlSeconds: eventType && privilegedEvents.has(eventType) ? 86400 : 300,
     });

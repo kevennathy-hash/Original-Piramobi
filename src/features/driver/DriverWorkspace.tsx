@@ -39,7 +39,6 @@ import type { AppTheme } from '../../utils/theme';
 import {
   BETA_COMPLIANCE_NOTICE,
   DRIVER_CANCEL_REASONS,
-  RIDE_STATUS_DESCRIPTIONS,
   RIDE_STATUS_LABELS,
   VEHICLE_CATEGORY_LABELS,
 } from '../../constants';
@@ -96,10 +95,12 @@ import {
 import { formatCountdownMMSS } from '../../utils/rideTimeout';
 import { calculateDirectDistanceMeters } from '../../utils/rideTracking';
 import {
-  DEFAULT_ARRIVAL_CONSECUTIVE_READINGS,
+  BOARDING_CONFIRMATION_WINDOW_MS,
   evaluateAutomatedRideLifecycle,
   evaluateDestinationProximityAlert,
   evaluateLocationSampleGate,
+  formatDriverStandbyLocationStatus,
+  formatDriverTrackingStatusMessage,
   selectAdaptiveTrackingIntervalMs,
 } from '../../utils/smartRideTracking';
 import {
@@ -306,6 +307,8 @@ interface DriverWorkspaceProps {
   } | null;
   onConsumeScheduledFocus?: () => void;
   onOpenScheduledNotification?: (notif: AppNotification) => void;
+  rideChatFocusSignal?: { rideId: string; seq: number } | null;
+  onConsumeRideChatFocus?: () => void;
   theme?: AppTheme;
   onToggleTheme?: () => void;
   onLogout?: () => Promise<void> | void;
@@ -363,6 +366,8 @@ export function DriverWorkspace({
   scheduledFocusSignal = null,
   onConsumeScheduledFocus,
   onOpenScheduledNotification,
+  rideChatFocusSignal = null,
+  onConsumeRideChatFocus,
   theme,
   onToggleTheme,
   onLogout,
@@ -501,19 +506,7 @@ export function DriverWorkspace({
     intervalCount: number;
   } | null>(null);
 
-  const [telemetrySnapshot, setTelemetrySnapshot] = useState<{
-    updatesCount: number;
-    skippedCount: number;
-    consecutiveArrivalReadings: number;
-    intervalLabel: string;
-    tier: string;
-  }>({
-    updatesCount: 0,
-    skippedCount: 0,
-    consecutiveArrivalReadings: 0,
-    intervalLabel: 'Rastreamento em espera',
-    tier: 'off',
-  });
+  const [boardingClockMs, setBoardingClockMs] = useState<number>(() => Date.now());
 
   useEffect(() => {
     setCarDraft(toDraft(carVehicle));
@@ -647,26 +640,19 @@ export function DriverWorkspace({
     liveTracking,
   };
 
-  const commitTelemetrySnapshot = useCallback(
-    (next: {
-      updatesCount: number;
-      skippedCount: number;
-      consecutiveArrivalReadings: number;
-      intervalLabel: string;
-      tier: string;
-    }) => {
-      setTelemetrySnapshot((prev) =>
-        prev.updatesCount === next.updatesCount &&
-        prev.skippedCount === next.skippedCount &&
-        prev.consecutiveArrivalReadings === next.consecutiveArrivalReadings &&
-        prev.intervalLabel === next.intervalLabel &&
-        prev.tier === next.tier
-          ? prev
-          : next
-      );
-    },
-    []
-  );
+  useEffect(() => {
+    if (activeRide?.status !== 'in_progress' || !activeRide.startedAt) return;
+    const startedMs = new Date(activeRide.startedAt).getTime();
+    if (Number.isNaN(startedMs)) return;
+    const now = Date.now();
+    setBoardingClockMs(now);
+    const remainingMs = startedMs + BOARDING_CONFIRMATION_WINDOW_MS - now;
+    if (remainingMs <= 0) return;
+    const timer = window.setTimeout(() => {
+      setBoardingClockMs(Date.now());
+    }, remainingMs + 100);
+    return () => window.clearTimeout(timer);
+  }, [activeRide?.id, activeRide?.status, activeRide?.startedAt]);
 
   // Adaptive GPS tracking + gatekeeper + automated 6-step lifecycle for active tracked rides
   useEffect(() => {
@@ -752,13 +738,6 @@ export function DriverWorkspace({
     });
 
     if (geo.source !== 'gps' || !isOnline) {
-      commitTelemetrySnapshot({
-        updatesCount: prevState.updatesCount,
-        skippedCount: prevState.skippedStaticCount + prevState.skippedLowAccuracyCount,
-        consecutiveArrivalReadings: prevState.consecutiveArrivalReadings,
-        intervalLabel: intervalDecision.label,
-        tier: intervalDecision.tier,
-      });
       return;
     }
 
@@ -835,13 +814,6 @@ export function DriverWorkspace({
       if (lifecycle.blockedReason === 'low_gps_accuracy') {
         prevState.consecutiveArrivalReadings = 0;
       }
-      commitTelemetrySnapshot({
-        updatesCount: prevState.updatesCount,
-        skippedCount: prevState.skippedStaticCount + prevState.skippedLowAccuracyCount,
-        consecutiveArrivalReadings: prevState.consecutiveArrivalReadings,
-        intervalLabel: intervalDecision.label,
-        tier: intervalDecision.tier,
-      });
       return;
     }
 
@@ -860,14 +832,6 @@ export function DriverWorkspace({
     if (triggerArrivalPush) prevState.arrivalSent = true;
     if (triggerDestinationProximityPush) prevState.destinationProximitySent = true;
     if (nextTransition) prevState.lastStatus = nextTransition;
-
-    commitTelemetrySnapshot({
-      updatesCount: prevState.updatesCount,
-      skippedCount: prevState.skippedStaticCount + prevState.skippedLowAccuracyCount,
-      consecutiveArrivalReadings: prevState.consecutiveArrivalReadings,
-      intervalLabel: intervalDecision.label,
-      tier: intervalDecision.tier,
-    });
 
     const routeState =
       activeRide.status === 'in_progress'
@@ -941,7 +905,6 @@ export function DriverWorkspace({
     geo.failureCount,
     geo.source,
     isOnline,
-    commitTelemetrySnapshot,
   ]);
 
   const eligibleOpenRides = useMemo(
@@ -1075,12 +1038,26 @@ export function DriverWorkspace({
         ? 'road'
         : driverRoadRoute?.source || 'estimate';
 
-  const liveDistanceToPickupMeters = useMemo(() => {
-    if (!activeRide || !isPickupApproachPhase(activeRide.status) || geo.source !== 'gps') {
-      return null;
-    }
-    return calculateDirectDistanceMeters(driverPoint, activeRide.origin);
-  }, [activeRide, geo.source, driverPoint]);
+  const standbyLocationStatus = useMemo(
+    () =>
+      formatDriverStandbyLocationStatus({
+        hasLiveLocation: geo.source === 'gps',
+        backgroundHeadline: gpsNotice.headline,
+        backgroundMessage: gpsNotice.message,
+      }),
+    [geo.source, gpsNotice.headline, gpsNotice.message]
+  );
+
+  const driverTrackingCopy = useMemo(() => {
+    if (!activeRide) return null;
+    return formatDriverTrackingStatusMessage({
+      status: activeRide.status,
+      hasLiveLocation: geo.source === 'gps',
+      isOnline,
+      startedAtIso: activeRide.startedAt,
+      nowMs: boardingClockMs,
+    });
+  }, [activeRide, geo.source, isOnline, boardingClockMs]);
 
   const handleModeSwitch = async (targetType: VehicleCategory) => {
     setActionMsg(null);
@@ -1515,9 +1492,9 @@ export function DriverWorkspace({
                 <Radar className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0 mt-0.5" />
                 <div className="space-y-1">
                   <p className="font-semibold text-[var(--pm-text)]">
-                    GPS {geo.source === 'gps' ? `ativo (precisão ~${geo.accuracy ?? 0} m)` : 'em standby'}
+                    {standbyLocationStatus.headline}
                   </p>
-                  <p>{gpsNotice.message}</p>
+                  <p>{standbyLocationStatus.detail}</p>
                   {isRouteRecalculating && (
                     <p
                       data-testid="driver-route-recalculating-notice"
@@ -1703,30 +1680,27 @@ export function DriverWorkspace({
                     <h3 className="font-display text-xl font-bold mt-0.5">
                       {RIDE_STATUS_LABELS[activeRide.status]}
                     </h3>
-                    <p className="text-xs pm-text-muted mt-1">
-                      {RIDE_STATUS_DESCRIPTIONS[activeRide.status]}
-                    </p>
                   </div>
                   <span className="font-mono text-lg font-bold tabular-nums">
                     {formatBRL(activeRide.estimatedPrice)}
                   </span>
                 </div>
 
-                {/* Automated GPS Approach & Adaptive Economy Telemetry Banner */}
+                {/* Clean Active Ride Guidance Banner */}
                 {(isPickupApproachPhase(activeRide.status) ||
-                  activeRide.status === 'in_progress') && (
-                  <div
-                    data-testid="driver-auto-approach-info"
-                    className={`p-3.5 rounded-xl border text-xs space-y-1.5 ${
-                      !isOnline
-                        ? 'bg-amber-500/12 border-amber-500/35'
-                        : 'bg-[#2563EB]/10 border-[#2563EB]/30'
-                    }`}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
+                  activeRide.status === 'in_progress') &&
+                  driverTrackingCopy && (
+                    <div
+                      data-testid="driver-auto-approach-info"
+                      className={`p-3.5 rounded-xl border text-xs space-y-1 ${
+                        !isOnline || driverTrackingCopy.isWaitingLocation
+                          ? 'bg-amber-500/12 border-amber-500/35'
+                          : 'bg-[#2563EB]/10 border-[#2563EB]/30'
+                      }`}
+                    >
                       <p
                         className={`font-bold flex items-center gap-1.5 ${
-                          !isOnline
+                          !isOnline || driverTrackingCopy.isWaitingLocation
                             ? 'text-amber-600 dark:text-amber-300'
                             : 'text-[#2563EB] dark:text-blue-300'
                         }`}
@@ -1736,33 +1710,11 @@ export function DriverWorkspace({
                         ) : (
                           <Radar className="w-4 h-4 shrink-0" />
                         )}
-                        {!isOnline
-                          ? 'Sem internet · Modo offline de rota ativo'
-                          : activeRide.status === 'in_progress'
-                            ? telemetrySnapshot.tier === 'highway_eco'
-                              ? 'Viagem longa em modo econômico'
-                              : telemetrySnapshot.tier === 'near_destination'
-                                ? 'Chegando ao destino · alertas reativados'
-                                : 'Rastreamento adaptativo em corrida'
-                            : 'Aproximação e chegada automáticas por GPS'}
+                        <span>{driverTrackingCopy.headline}</span>
                       </p>
-                      <span className="text-[11px] font-mono px-2 py-0.5 rounded-md pm-card border">
-                        {telemetrySnapshot.intervalLabel}
-                      </span>
+                      <p className="pm-text-muted">{driverTrackingCopy.detail}</p>
                     </div>
-                    <p className="pm-text-muted">
-                      {!isOnline
-                        ? 'Sua rota já está salva no aparelho e o GPS local continua funcionando na tela até o sinal voltar.'
-                        : activeRide.status === 'in_progress'
-                          ? telemetrySnapshot.tier === 'highway_eco'
-                            ? `Banco atualizado a cada 50s na estrada (${telemetrySnapshot.updatesCount} envio(s)). Ao chegar a 1,5 km do destino, o app reativa os alertas.`
-                            : `Economia ativa: ${telemetrySnapshot.updatesCount} envio(s) reais · ${telemetrySnapshot.skippedCount} leitura(s) redundante(s) filtrada(s).`
-                          : liveDistanceToPickupMeters !== null
-                            ? `Distância atual até o embarque: ~${liveDistanceToPickupMeters} m (precisão ${geo.accuracy ?? 0} m · leituras na chegada: ${telemetrySnapshot.consecutiveArrivalReadings}/${settings.arrivalConsecutiveReadings ?? DEFAULT_ARRIVAL_CONSECUTIVE_READINGS}). Filtradas: ${telemetrySnapshot.skippedCount}.`
-                            : 'Ative o GPS de alta precisão para atualizar automaticamente a aproximação e a chegada ao passageiro.'}
-                    </p>
-                  </div>
-                )}
+                  )}
 
                 <div className="p-4 rounded-xl pm-subcard border space-y-2 text-sm">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1801,6 +1753,8 @@ export function DriverWorkspace({
                     currentUserRole="driver"
                     messages={chatMessages}
                     onSendMessage={onSendChatMessage}
+                    openSignal={rideChatFocusSignal}
+                    onConsumeOpenSignal={onConsumeRideChatFocus}
                   />
                 )}
 
@@ -1854,7 +1808,7 @@ export function DriverWorkspace({
                     </div>
 
                     <p className="text-[11px] pm-text-muted">
-                      Mapa do app em tela cheia usa apenas o GPS local e mapa em cache, sem consumo extra do banco de dados.
+                      Use o mapa do aplicativo em tela cheia ou navegue pelo Google Maps ou Waze.
                     </p>
                   </div>
                 )}
@@ -3024,16 +2978,13 @@ export function DriverWorkspace({
                       ? 'Online · Aguardando corrida'
                       : 'Mapa de navegação'}
                 </span>
-                {isPickupStop && liveDistanceToPickupMeters !== null && (
-                  <span className="font-mono tabular-nums text-[var(--pm-text)]">
-                    · ~{liveDistanceToPickupMeters} m
-                  </span>
-                )}
               </p>
               <p className="text-xs sm:text-sm font-semibold text-[var(--pm-text)] truncate mt-0.5">
                 {navTarget
                   ? navTarget.stopAddress
-                  : 'Pirapemas - MA · GPS local ativo sem gasto extra de banco'}
+                  : geo.source === 'gps'
+                    ? 'Pirapemas - MA · Acompanhamento em tempo real'
+                    : 'Aguardando atualização da localização.'}
               </p>
               {navTarget?.secondaryStop && (
                 <p className="text-[11px] pm-text-muted truncate">
@@ -3062,7 +3013,7 @@ export function DriverWorkspace({
                   className="text-[11px] font-semibold text-amber-600 dark:text-amber-300 flex items-center gap-1 mt-0.5"
                 >
                   <WifiOff className="w-3 h-3 shrink-0" />
-                  <span>Modo offline · rota salva e GPS local ativos</span>
+                  <span>Modo offline · rota salva disponível na tela</span>
                 </p>
               )}
             </div>

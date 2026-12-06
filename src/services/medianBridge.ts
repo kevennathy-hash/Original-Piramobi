@@ -86,20 +86,61 @@ export function getMedianBridge(): MedianGlobal | null {
   return window.median || window.gonative || null;
 }
 
-export function registerMedianPushOpenHandlers(
-  onOpened?: (payload: Record<string, unknown>) => void
-): void {
-  if (typeof window === 'undefined') return;
+let activeMedianPushListener: ((payload: Record<string, unknown>) => void) | null = null;
+const bufferedMedianPushPayloads: Record<string, unknown>[] = [];
+let medianGlobalHookAttached = false;
+
+function ensureMedianPushOpenHooksAttached(): void {
+  if (typeof window === 'undefined' || medianGlobalHookAttached) return;
   const handler = (payload: Record<string, unknown>) => {
     try {
       window.focus?.();
-      onOpened?.(payload || {});
+      const safePayload = payload && typeof payload === 'object' ? payload : {};
+      if (activeMedianPushListener) {
+        activeMedianPushListener(safePayload);
+      } else {
+        bufferedMedianPushPayloads.push(safePayload);
+        if (bufferedMedianPushPayloads.length > 10) {
+          bufferedMedianPushPayloads.shift();
+        }
+      }
     } catch {
       // ignore bridge callback errors
     }
   };
   window.median_onesignal_push_opened = handler;
   window.gonative_onesignal_push_opened = handler;
+  medianGlobalHookAttached = true;
+}
+
+if (typeof window !== 'undefined') {
+  ensureMedianPushOpenHooksAttached();
+}
+
+export function registerMedianPushOpenHandlers(
+  onOpened?: (payload: Record<string, unknown>) => void
+): () => void {
+  if (typeof window === 'undefined') return () => {};
+  ensureMedianPushOpenHooksAttached();
+  if (!onOpened) {
+    return () => {};
+  }
+  activeMedianPushListener = onOpened;
+  while (bufferedMedianPushPayloads.length > 0) {
+    const next = bufferedMedianPushPayloads.shift();
+    if (next) {
+      try {
+        onOpened(next);
+      } catch {
+        // ignore listener replay errors
+      }
+    }
+  }
+  return () => {
+    if (activeMedianPushListener === onOpened) {
+      activeMedianPushListener = null;
+    }
+  };
 }
 
 export function isMedianApp(userAgent?: string): boolean {
@@ -368,6 +409,7 @@ export function getMedianBackgroundGpsStatusNotice(options?: {
 }): {
   isMedianWebView: boolean;
   backgroundPluginAvailable: boolean;
+  headline: string;
   message: string;
 } {
   const insideMedian = isMedianApp();
@@ -378,8 +420,8 @@ export function getMedianBackgroundGpsStatusNotice(options?: {
     return {
       isMedianWebView: false,
       backgroundPluginAvailable: false,
-      message:
-        'Rastreamento GPS ativo no navegador. No aplicativo Android compilado via Median.co, o envio em segundo plano inicia automaticamente ao ficar online e encerra ao ficar offline.',
+      headline: 'Localização ativa',
+      message: 'Sua localização está sendo atualizada automaticamente durante o atendimento.',
     };
   }
 
@@ -387,15 +429,16 @@ export function getMedianBackgroundGpsStatusNotice(options?: {
     return {
       isMedianWebView: true,
       backgroundPluginAvailable: true,
+      headline: 'Localização em segundo plano ativa',
       message:
-        'Localização em segundo plano Median.co ATIVA durante seu turno/corrida (desativada automaticamente ao ficar offline ou sair da conta).',
+        'Sua localização continua sendo atualizada automaticamente durante seu turno ou corrida, mesmo com a tela bloqueada.',
     };
   }
 
   return {
     isMedianWebView: true,
     backgroundPluginAvailable,
-    message:
-      'Executando no app nativo Median.co com suporte a localização em segundo plano integrado durante turnos online e corridas ativas.',
+    headline: 'Localização ativa no aplicativo',
+    message: 'Sua localização será atualizada automaticamente enquanto estiver online ou em corrida.',
   };
 }

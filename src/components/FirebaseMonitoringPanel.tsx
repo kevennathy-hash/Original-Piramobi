@@ -23,6 +23,7 @@ import type {
 } from '../types';
 import {
   computeTrackingConsumptionReport,
+  formatLastGpsUpdateBR,
   TRACKING_ARCHITECTURE_DECISION,
 } from '../utils/smartRideTracking';
 
@@ -532,6 +533,36 @@ export function FirebaseMonitoringPanel({
           <strong className="text-[var(--pm-text)]">Metodologia transparente:</strong>{' '}
           {trackingReport.methodologyNote}
         </p>
+
+        {/* Active Live GPS Diagnostics (Admin Only) */}
+        {liveTrackings.length > 0 && (
+          <div className="p-3.5 rounded-xl pm-card border space-y-2.5">
+            <p className="text-xs font-bold">
+              Diagnóstico GPS ao vivo por corrida (uso interno administrativo)
+            </p>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-[11px]">
+              {liveTrackings.map((lt) => (
+                <div
+                  key={lt.rideId}
+                  className="p-2.5 rounded-lg pm-muted-well border space-y-0.5 font-mono"
+                >
+                  <p className="font-bold text-[var(--pm-text)]">
+                    Corrida #{lt.rideId.slice(-6)} · {lt.status}
+                  </p>
+                  <p className="pm-text-muted">
+                    Precisão: {Math.round(lt.accuracyMeters)} m · Leituras chegada:{' '}
+                    {lt.consecutiveArrivalReadings}
+                  </p>
+                  <p className="pm-text-muted">
+                    Envios: {lt.updatesCount} · Filtradas:{' '}
+                    {lt.skippedStaticCount + lt.skippedLowAccuracyCount} · Último GPS:{' '}
+                    {formatLastGpsUpdateBR(lt.updatedAt)}
+                  </p>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* 5.3 Architecture Decision Summary */}
         <div className="p-3.5 rounded-xl pm-card border space-y-2">

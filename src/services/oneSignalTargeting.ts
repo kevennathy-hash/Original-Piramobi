@@ -1,4 +1,8 @@
 import type { UserRole } from '../types';
+import {
+  buildPushNavigationMetadata,
+  type PushNavigationScreen,
+} from '../utils/pushDeepLink';
 
 export type PushTargetAudience = 'all' | 'passenger' | 'driver' | 'online_drivers' | 'admin';
 
@@ -96,25 +100,49 @@ export function buildOneSignalNotificationPayload(params: {
   canonicalAppUrl: string;
   eventType?: string;
   rideId?: string;
+  tripId?: string;
+  bookingId?: string;
+  chatId?: string;
+  screen?: PushNavigationScreen | string;
+  targetUrl?: string;
+  userRole?: UserRole;
   idempotencyUuid?: string;
   ttlSeconds?: number;
 }): Record<string, unknown> {
   const cleanBase = params.canonicalAppUrl.replace(/\/+$/, '');
+  const nav = buildPushNavigationMetadata({
+    eventType: params.eventType,
+    rideId: params.rideId,
+    tripId: params.tripId,
+    bookingId: params.bookingId,
+    chatId: params.chatId,
+    screen: params.screen,
+    targetUrl: params.targetUrl,
+    userRole: params.userRole,
+  });
+  const fullWebUrl = `${cleanBase}${nav.targetUrl}`;
+
   const payload: Record<string, unknown> = {
     app_id: params.appId,
     target_channel: 'push',
     headings: { pt: params.title, en: params.title },
     contents: { pt: params.body, en: params.body },
-    web_url: params.canonicalAppUrl,
+    web_url: fullWebUrl,
     chrome_web_icon: `${cleanBase}/pwa-192x192.png`,
     chrome_web_badge: `${cleanBase}/pwa-192x192.png`,
     android_accent_color: 'FF2563EB',
     ttl: params.ttlSeconds ?? 300,
     data: {
-      eventType: params.eventType || 'system',
-      rideId: params.rideId || '',
+      type: nav.type,
+      eventType: nav.type,
+      screen: nav.screen,
+      targetUrl: nav.targetUrl,
+      tripId: nav.tripId || '',
+      bookingId: nav.bookingId || '',
+      rideId: nav.rideId || '',
+      chatId: nav.chatId || '',
+      userRole: nav.userRole || '',
       app: 'piramobi-beta',
-      targetUrl: params.canonicalAppUrl,
     },
     priority: 10,
     ...params.targetClause,

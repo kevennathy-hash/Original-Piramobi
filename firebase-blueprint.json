@@ -459,7 +459,8 @@
         "completedAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" },
-        "historyExpiresAt": { "type": "string", "format": "date-time" }
+        "historyExpiresAt": { "type": "string", "format": "date-time" },
+        "ttlDeleteAt": { "type": ["string", "null"], "format": "date-time" }
       },
       "required": [
         "id", "driverId", "driverName", "vehicleType", "originCity", "destinationCity",
@@ -500,7 +501,8 @@
         "cancelledBy": { "type": "string", "enum": ["passenger", "driver", "admin", "system"] },
         "cancelledAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "ttlDeleteAt": { "type": ["string", "null"], "format": "date-time" }
       },
       "required": [
         "id", "tripId", "driverId", "passengerId", "passengerName", "pickupAddress",
@@ -533,7 +535,8 @@
         "unreadByPassenger": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" },
-        "expiresAt": { "type": "string", "format": "date-time" }
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "ttlDeleteAt": { "type": ["string", "null"], "format": "date-time" }
       },
       "required": [
         "id", "tripId", "bookingId", "driverId", "driverName", "passengerId", "passengerName",
@@ -556,7 +559,8 @@
         "senderName": { "type": "string", "minLength": 1, "maxLength": 100 },
         "senderRole": { "type": "string", "enum": ["passenger", "driver"] },
         "text": { "type": "string", "minLength": 1, "maxLength": 400 },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "createdAt": { "type": "string", "format": "date-time" },
+        "ttlDeleteAt": { "type": ["string", "null"], "format": "date-time" }
       },
       "required": [
         "id", "chatId", "tripId", "bookingId", "driverId", "passengerId",

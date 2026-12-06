@@ -98,6 +98,7 @@ import {
   createScheduledTrip,
   expirePastScheduledTrip,
   markScheduledChatRead,
+  purgeExpiredScheduledTripsForAdmin,
   purgeExpiredScheduledTripsForDriver,
   sendScheduledChatMessage,
   startScheduledTrip,
@@ -156,6 +157,7 @@ import { clearRoutingInMemoryCaches } from './services/routingService';
 import {
   configureMedianStatusBar,
   isMedianApp,
+  registerMedianPushOpenHandlers,
   setMedianKeepScreenOn,
   stopMedianBackgroundLocation,
   syncMedianBackgroundLocation,
@@ -163,11 +165,24 @@ import {
 import {
   clearOneSignalUser,
   dispatchOneSignalPush,
+  registerOneSignalPushClickListener,
   requestOneSignalPushPermission,
   syncOneSignalUser,
   updateDriverOnlinePushTag,
   type PushTargetAudience,
 } from './services/oneSignalService';
+import { DEFAULT_PRODUCTION_APP_URL } from './services/oneSignalTargeting';
+import {
+  buildPushDeepLinkFromNotification,
+  clearPendingDeepLink,
+  evaluateDeepLinkAccessAndTarget,
+  parseDeepLinkFromSearchString,
+  parsePushDeepLinkFromEvent,
+  persistPendingDeepLink,
+  readPendingDeepLink,
+  stripPushDeepLinkSearchParams,
+  type PushNavigationPayload,
+} from './utils/pushDeepLink';
 import {
   canDriverOperate,
   DRIVER_APPROVED_PUSH_BODY,
@@ -235,10 +250,12 @@ import {
 } from './utils/securityPrivacy';
 import {
   canPassengerCancelBooking,
+  computeTripExpirationHistoryMs,
   computeTripStateAfterSeatDelta,
   getScheduledBookingId,
   getScheduledChatId,
   isScheduledTripExpiredByTime,
+  isScheduledTripHistoryStaleRepairNeeded,
   partitionScheduledDataFor24hCleanup,
   SCHEDULED_HISTORY_RETENTION_MS,
   validateBookingEligibility,
@@ -324,6 +341,17 @@ export default function App() {
   >([]);
   const [activeScheduledChatId, setActiveScheduledChatId] = useState<string | null>(null);
 
+  // Initial Firestore snapshot hydration flags (prevents false "not found" during cold start)
+  const [fbPassengerRidesLoaded, setFbPassengerRidesLoaded] = useState(false);
+  const [fbDriverRidesLoaded, setFbDriverRidesLoaded] = useState(false);
+  const [fbOpenRidesLoaded, setFbOpenRidesLoaded] = useState(false);
+  const [fbAdminRidesLoaded, setFbAdminRidesLoaded] = useState(false);
+  const [fbScheduledTripsLoaded, setFbScheduledTripsLoaded] = useState(false);
+  const [fbPassengerScheduledBookingsLoaded, setFbPassengerScheduledBookingsLoaded] =
+    useState(false);
+  const [fbDriverScheduledBookingsLoaded, setFbDriverScheduledBookingsLoaded] = useState(false);
+  const [fbScheduledChatsLoaded, setFbScheduledChatsLoaded] = useState(false);
+
   // Theme (Dark default, Light optional) & first-entry Push prompt state
   const [theme, setTheme] = useState<AppTheme>(() => getStoredTheme());
   const [pushPromptDismissed, setPushPromptDismissed] = useState(false);
@@ -347,9 +375,36 @@ export default function App() {
     chatId?: string;
     seq: number;
   } | null>(null);
+  const [passengerRideChatFocus, setPassengerRideChatFocus] = useState<{
+    rideId: string;
+    seq: number;
+  } | null>(null);
+  const [driverRideChatFocus, setDriverRideChatFocus] = useState<{
+    rideId: string;
+    seq: number;
+  } | null>(null);
+  const [pendingDeepLink, setPendingDeepLink] = useState<PushNavigationPayload | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const fromUrl = parseDeepLinkFromSearchString(window.location.search);
+    if (fromUrl) {
+      persistPendingDeepLink(fromUrl);
+      try {
+        const cleaned = stripPushDeepLinkSearchParams(window.location.search);
+        window.history.replaceState({}, '', cleaned);
+      } catch {
+        // ignore history error
+      }
+      return fromUrl;
+    }
+    return readPendingDeepLink();
+  });
 
   // Live in-app Push Toast alert & timers
-  const [pushToast, setPushToast] = useState<{ title: string; body: string } | null>(null);
+  const [pushToast, setPushToast] = useState<{
+    title: string;
+    body: string;
+    deepLink?: PushNavigationPayload;
+  } | null>(null);
   const seenNotifIdsRef = useRef<Set<string> | null>(null);
   const registrationInProgressRef = useRef(false);
   const [retentionNowMs, setRetentionNowMs] = useState<number>(() => Date.now());
@@ -376,6 +431,36 @@ export default function App() {
   const handleToggleTheme = useCallback(() => {
     setTheme((prev) => getNextTheme(prev));
   }, []);
+
+  const enqueueIncomingPushDeepLink = useCallback((raw: unknown) => {
+    if (typeof window === 'undefined') return;
+    const parsed = parsePushDeepLinkFromEvent(raw, [
+      window.location.origin,
+      DEFAULT_PRODUCTION_APP_URL,
+    ]);
+    if (!parsed) return;
+    persistPendingDeepLink(parsed);
+    setPendingDeepLink(parsed);
+  }, []);
+
+  // Register native Median APK & OneSignal Web SDK push-open/click bridges
+  useEffect(() => {
+    const unregisterMedian = registerMedianPushOpenHandlers(enqueueIncomingPushDeepLink);
+    const unregisterOneSignal = registerOneSignalPushClickListener(
+      enqueueIncomingPushDeepLink
+    );
+    return () => {
+      unregisterMedian();
+      unregisterOneSignal();
+    };
+  }, [enqueueIncomingPushDeepLink]);
+
+  // Auto-dismiss live push toast
+  useEffect(() => {
+    if (!pushToast) return;
+    const timer = window.setTimeout(() => setPushToast(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [pushToast]);
 
   // Persist sandbox changes
   useEffect(() => {
@@ -443,6 +528,14 @@ export default function App() {
       setFbScheduledChats([]);
       setFbScheduledChatMessages([]);
       setActiveScheduledChatId(null);
+      setFbPassengerRidesLoaded(false);
+      setFbDriverRidesLoaded(false);
+      setFbOpenRidesLoaded(false);
+      setFbAdminRidesLoaded(false);
+      setFbScheduledTripsLoaded(false);
+      setFbPassengerScheduledBookingsLoaded(false);
+      setFbDriverScheduledBookingsLoaded(false);
+      setFbScheduledChatsLoaded(false);
       expiredScheduledTripIdsRef.current.clear();
       syncedFinanceSigRef.current = '';
       recoveredFinanceRideIdsRef.current.clear();
@@ -564,12 +657,25 @@ export default function App() {
     unsubs.push(subscribeUserNotifications(fbProfile.uid, setFbNotifications));
     unsubs.push(subscribeUserPushTokens(fbProfile.uid, setFbPushTokens));
     unsubs.push(subscribeOnlineDrivers(setFbOnlineDrivers));
-    unsubs.push(subscribeScheduledTrips(setFbScheduledTrips));
+    unsubs.push(
+      subscribeScheduledTrips((items) => {
+        setFbScheduledTrips(items);
+        setFbScheduledTripsLoaded(true);
+      })
+    );
 
     if (fbProfile.role === 'passenger') {
-      unsubs.push(subscribePassengerRides(fbProfile.uid, setFbPassengerRides));
       unsubs.push(
-        subscribePassengerScheduledBookings(fbProfile.uid, setFbPassengerScheduledBookings)
+        subscribePassengerRides(fbProfile.uid, (items) => {
+          setFbPassengerRides(items);
+          setFbPassengerRidesLoaded(true);
+        })
+      );
+      unsubs.push(
+        subscribePassengerScheduledBookings(fbProfile.uid, (items) => {
+          setFbPassengerScheduledBookings(items);
+          setFbPassengerScheduledBookingsLoaded(true);
+        })
       );
       unsubs.push(subscribeUserRatingSummary(fbProfile.uid, setFbPassengerRatingSummary));
       unsubs.push(
@@ -590,9 +696,17 @@ export default function App() {
         })
       );
       unsubs.push(subscribeDriverVehicles(fbProfile.uid, setFbDriverVehicles));
-      unsubs.push(subscribeDriverRides(fbProfile.uid, setFbDriverRides));
       unsubs.push(
-        subscribeDriverScheduledBookings(fbProfile.uid, setFbDriverScheduledBookings)
+        subscribeDriverRides(fbProfile.uid, (items) => {
+          setFbDriverRides(items);
+          setFbDriverRidesLoaded(true);
+        })
+      );
+      unsubs.push(
+        subscribeDriverScheduledBookings(fbProfile.uid, (items) => {
+          setFbDriverScheduledBookings(items);
+          setFbDriverScheduledBookingsLoaded(true);
+        })
       );
       unsubs.push(
         subscribeDriverCommissions(fbProfile.uid, (items) => {
@@ -616,17 +730,26 @@ export default function App() {
       fbAuthUser.emailVerified
     ) {
       unsubs.push(
-        subscribePassengerScheduledBookings(fbProfile.uid, setFbPassengerScheduledBookings)
+        subscribePassengerScheduledBookings(fbProfile.uid, (items) => {
+          setFbPassengerScheduledBookings(items);
+          setFbPassengerScheduledBookingsLoaded(true);
+        })
       );
       unsubs.push(
-        subscribeDriverScheduledBookings(fbProfile.uid, setFbDriverScheduledBookings)
+        subscribeDriverScheduledBookings(fbProfile.uid, (items) => {
+          setFbDriverScheduledBookings(items);
+          setFbDriverScheduledBookingsLoaded(true);
+        })
       );
       unsubs.push(
         subscribeAdminAllCollections({
           onUsers: setFbAdminUsers,
           onDrivers: setFbAdminDrivers,
           onVehicles: setFbAdminVehicles,
-          onRides: setFbAdminRides,
+          onRides: (items) => {
+            setFbAdminRides(items);
+            setFbAdminRidesLoaded(true);
+          },
           onRatings: setFbAdminRatings,
           onReports: setFbAdminReports,
           onAuditLogs: setFbAdminAuditLogs,
@@ -640,13 +763,29 @@ export default function App() {
         })
       );
     } else if (fbProfile.role === 'admin' || fbProfile.email === ADMIN_EMAIL) {
-      unsubs.push(subscribePassengerRides(fbProfile.uid, setFbPassengerRides));
-      unsubs.push(subscribeDriverRides(fbProfile.uid, setFbDriverRides));
       unsubs.push(
-        subscribePassengerScheduledBookings(fbProfile.uid, setFbPassengerScheduledBookings)
+        subscribePassengerRides(fbProfile.uid, (items) => {
+          setFbPassengerRides(items);
+          setFbPassengerRidesLoaded(true);
+        })
       );
       unsubs.push(
-        subscribeDriverScheduledBookings(fbProfile.uid, setFbDriverScheduledBookings)
+        subscribeDriverRides(fbProfile.uid, (items) => {
+          setFbDriverRides(items);
+          setFbDriverRidesLoaded(true);
+        })
+      );
+      unsubs.push(
+        subscribePassengerScheduledBookings(fbProfile.uid, (items) => {
+          setFbPassengerScheduledBookings(items);
+          setFbPassengerScheduledBookingsLoaded(true);
+        })
+      );
+      unsubs.push(
+        subscribeDriverScheduledBookings(fbProfile.uid, (items) => {
+          setFbDriverScheduledBookings(items);
+          setFbDriverScheduledBookingsLoaded(true);
+        })
       );
     }
 
@@ -701,10 +840,14 @@ export default function App() {
 
     if (!isAdminUser && !isApprovedDriver) {
       setFbOpenRides([]);
+      setFbOpenRidesLoaded(true);
       return;
     }
 
-    return subscribeOpenRides(setFbOpenRides);
+    return subscribeOpenRides((items) => {
+      setFbOpenRides(items);
+      setFbOpenRidesLoaded(true);
+    });
   }, [
     envMode,
     fbAuthUser?.uid,
@@ -884,10 +1027,15 @@ export default function App() {
   useEffect(() => {
     if (envMode !== 'firebase' || !fbProfile || activeRole === 'admin') {
       setFbScheduledChats([]);
+      setFbScheduledChatsLoaded(activeRole === 'admin');
       return;
     }
+    setFbScheduledChatsLoaded(false);
     const role: 'passenger' | 'driver' = activeRole === 'driver' ? 'driver' : 'passenger';
-    return subscribeUserScheduledChats(fbProfile.uid, role, setFbScheduledChats);
+    return subscribeUserScheduledChats(fbProfile.uid, role, (items) => {
+      setFbScheduledChats(items);
+      setFbScheduledChatsLoaded(true);
+    });
   }, [envMode, fbProfile?.uid, activeRole]);
 
   // Subscribe to messages of the currently opened scheduled trip chat
@@ -1079,19 +1227,64 @@ export default function App() {
             bookings: fbDriverScheduledBookings,
             chats: fbScheduledChats,
             nowMs: retentionNowMs,
-          }).then((deletedIds) => {
-            if (deletedIds.length === 0) {
+          })
+            .then((deletedIds) => {
+              const deletedSet = new Set(deletedIds);
+              scheduledPartition.tripsToDelete.forEach((t) => {
+                if (!deletedSet.has(t.id)) {
+                  purgedScheduledTripIdsRef.current.delete(t.id);
+                }
+              });
+            })
+            .catch(() => {
               scheduledPartition.tripsToDelete.forEach((t) =>
                 purgedScheduledTripIdsRef.current.delete(t.id)
               );
-            }
-          }).catch(() => {});
+            });
+        }
+      }
+
+      if (isFirebaseAdmin) {
+        const adminScheduledTrips = fbScheduledTrips.filter(
+          (t) => t.driverId !== currentUser.uid && !purgedScheduledTripIdsRef.current.has(t.id)
+        );
+        if (adminScheduledTrips.length > 0) {
+          const adminPartition = partitionScheduledDataFor24hCleanup({
+            trips: adminScheduledTrips,
+            bookings: [],
+            chats: [],
+            messages: [],
+            nowMs: retentionNowMs,
+          });
+          if (adminPartition.tripsToDelete.length > 0) {
+            adminPartition.tripsToDelete.forEach((t) =>
+              purgedScheduledTripIdsRef.current.add(t.id)
+            );
+            purgeExpiredScheduledTripsForAdmin({
+              trips: adminScheduledTrips,
+              nowMs: retentionNowMs,
+            })
+              .then((deletedIds) => {
+                const deletedSet = new Set(deletedIds);
+                adminPartition.tripsToDelete.forEach((t) => {
+                  if (!deletedSet.has(t.id)) {
+                    purgedScheduledTripIdsRef.current.delete(t.id);
+                  }
+                });
+              })
+              .catch(() => {
+                adminPartition.tripsToDelete.forEach((t) =>
+                  purgedScheduledTripIdsRef.current.delete(t.id)
+                );
+              });
+          }
         }
       }
     }
   }, [
     envMode,
     currentUser,
+    isFirebaseAdmin,
     sandbox.rides,
     sandbox.notifications,
     sandbox.scheduledTrips,
@@ -1108,29 +1301,51 @@ export default function App() {
   ]);
 
   // Automatically expire unstarted scheduled trips whose departure time has passed
+  // and repair any previously shifted historyExpiresAt values back to departureTimestamp + 24h
   useEffect(() => {
     const nowMs = Date.now();
     if (envMode === 'sandbox') {
-      const expiredIds = new Set(
-        sandbox.scheduledTrips
-          .filter((t) => t.status !== 'expired' && isScheduledTripExpiredByTime(t, nowMs))
-          .map((t) => t.id)
-      );
-      if (expiredIds.size > 0) {
+      const tripExpiryMap = new Map<string, string>();
+      sandbox.scheduledTrips.forEach((t) => {
+        const needsInitialExpire =
+          t.status !== 'expired' && isScheduledTripExpiredByTime(t, nowMs);
+        const needsRepair = isScheduledTripHistoryStaleRepairNeeded(t);
+        if (needsInitialExpire || needsRepair) {
+          tripExpiryMap.set(
+            t.id,
+            new Date(computeTripExpirationHistoryMs(t.departureTimestamp, nowMs)).toISOString()
+          );
+        }
+      });
+
+      if (tripExpiryMap.size > 0) {
         const nowIso = new Date(nowMs).toISOString();
-        const expiresIso = new Date(nowMs + SCHEDULED_HISTORY_RETENTION_MS).toISOString();
         setSandbox((prev) => ({
           ...prev,
-          scheduledTrips: prev.scheduledTrips.map((t) =>
-            expiredIds.has(t.id)
-              ? { ...t, status: 'expired', historyExpiresAt: expiresIso, updatedAt: nowIso }
-              : t
-          ),
-          scheduledTripChats: prev.scheduledTripChats.map((c) =>
-            expiredIds.has(c.tripId) && c.status === 'active'
-              ? { ...c, status: 'closed', expiresAt: expiresIso, updatedAt: nowIso }
-              : c
-          ),
+          scheduledTrips: prev.scheduledTrips.map((t) => {
+            const expiryIso = tripExpiryMap.get(t.id);
+            return expiryIso
+              ? {
+                  ...t,
+                  status: 'expired',
+                  historyExpiresAt: expiryIso,
+                  ttlDeleteAt: expiryIso,
+                  updatedAt: nowIso,
+                }
+              : t;
+          }),
+          scheduledTripChats: prev.scheduledTripChats.map((c) => {
+            const expiryIso = tripExpiryMap.get(c.tripId);
+            return expiryIso && c.status === 'active'
+              ? {
+                  ...c,
+                  status: 'closed',
+                  expiresAt: expiryIso,
+                  ttlDeleteAt: expiryIso,
+                  updatedAt: nowIso,
+                }
+              : c;
+          }),
         }));
       }
       return;
@@ -1138,19 +1353,41 @@ export default function App() {
 
     if (envMode === 'firebase' && currentUser) {
       fbScheduledTrips
-        .filter(
-          (t) =>
-            t.driverId === currentUser.uid &&
+        .filter((t) => {
+          if (expiredScheduledTripIdsRef.current.has(t.id)) return false;
+          const isOwnerOrAdmin = t.driverId === currentUser.uid || isFirebaseAdmin;
+          const isBookedPassenger = fbPassengerScheduledBookings.some(
+            (b) => b.tripId === t.id && b.status === 'confirmed'
+          );
+          const needsInitialExpire =
             t.status !== 'expired' &&
             isScheduledTripExpiredByTime(t, nowMs) &&
-            !expiredScheduledTripIdsRef.current.has(t.id)
-        )
+            (isOwnerOrAdmin || isBookedPassenger);
+          const needsRepair = isOwnerOrAdmin && isScheduledTripHistoryStaleRepairNeeded(t);
+          return needsInitialExpire || needsRepair;
+        })
         .forEach((trip) => {
           expiredScheduledTripIdsRef.current.add(trip.id);
-          expirePastScheduledTrip(trip.id).catch(() => {});
+          expirePastScheduledTrip(trip, { isAdmin: isFirebaseAdmin })
+            .then((ok) => {
+              if (!ok) {
+                expiredScheduledTripIdsRef.current.delete(trip.id);
+              }
+            })
+            .catch(() => {
+              expiredScheduledTripIdsRef.current.delete(trip.id);
+            });
         });
     }
-  }, [envMode, currentUser?.uid, sandbox.scheduledTrips, fbScheduledTrips, retentionNowMs]);
+  }, [
+    envMode,
+    currentUser?.uid,
+    isFirebaseAdmin,
+    sandbox.scheduledTrips,
+    fbScheduledTrips,
+    fbPassengerScheduledBookings,
+    retentionNowMs,
+  ]);
 
   // Automatically cancel unaccepted ride requests after 2 minutes (or configured timeout)
   useEffect(() => {
@@ -1259,6 +1496,7 @@ export default function App() {
               body: notifBody,
               externalUserIds: [ride.passengerId],
               rideId: ride.id,
+              userRole: 'passenger',
             }).catch(() => {});
           })
           .catch((err) => {
@@ -1315,12 +1553,17 @@ export default function App() {
     );
     activeUserNotifications.forEach((n) => seenNotifIdsRef.current!.add(n.id));
     if (newlyArrived) {
-      setPushToast({ title: newlyArrived.title, body: newlyArrived.body });
+      const notifDeepLink = buildPushDeepLinkFromNotification(newlyArrived, activeRole);
+      setPushToast({
+        title: newlyArrived.title,
+        body: newlyArrived.body,
+        deepLink: notifDeepLink,
+      });
       showBrowserPushNotification(newlyArrived.title, newlyArrived.body);
       const timer = window.setTimeout(() => setPushToast(null), 5500);
       return () => window.clearTimeout(timer);
     }
-  }, [currentUser, activeUserNotifications]);
+  }, [currentUser, activeUserNotifications, activeRole]);
 
   // --- Unified Action Handlers (Firebase Production vs. Isolated Sandbox) ---
   const handleEnterSandbox = (role: UserRole) => {
@@ -1383,6 +1626,16 @@ export default function App() {
     setFbScheduledChats([]);
     setFbScheduledChatMessages([]);
     setActiveScheduledChatId(null);
+    setFbPassengerRidesLoaded(false);
+    setFbDriverRidesLoaded(false);
+    setFbOpenRidesLoaded(false);
+    setFbAdminRidesLoaded(false);
+    setFbScheduledTripsLoaded(false);
+    setFbPassengerScheduledBookingsLoaded(false);
+    setFbDriverScheduledBookingsLoaded(false);
+    setFbScheduledChatsLoaded(false);
+    clearPendingDeepLink();
+    setPendingDeepLink(null);
     expiredScheduledTripIdsRef.current.clear();
     setAdminViewMode('admin');
     setSandboxAdminSession(false);
@@ -1530,6 +1783,7 @@ export default function App() {
         ? { externalUserIds: matchingOnlineDriverIds }
         : { targetAudience: 'online_drivers' as const }),
       rideId: newRideId,
+      userRole: 'driver',
     }).catch(() => {});
   };
 
@@ -1686,6 +1940,7 @@ export default function App() {
           body: `${currentUser.name} (${currentVehicle.brand} ${currentVehicle.model} · ${currentVehicle.plate}) está indo até você.`,
           externalUserIds: [target.passengerId],
           rideId,
+          userRole: 'passenger',
         }).catch(() => {});
       }
     }
@@ -1968,6 +2223,7 @@ export default function App() {
         body: PROXIMITY_PUSH_BODY,
         externalUserIds: [ride.passengerId],
         rideId: ride.id,
+        userRole: 'passenger',
         idempotencyKey: `proximity-${ride.id}`,
       }).catch(() => {});
     }
@@ -1986,13 +2242,14 @@ export default function App() {
         body: ARRIVED_PUSH_BODY,
         externalUserIds: [ride.passengerId],
         rideId: ride.id,
+        userRole: 'passenger',
         idempotencyKey: `arrived-${ride.id}`,
       }).catch(() => {});
     }
 
     if (shouldNotifyDestinationProximity) {
       const destTitle = 'Chegando ao destino';
-      const destBody = `O motorista está a menos de 1,5 km de ${ride.destination.address}. Acompanhamento em alta precisão reativado.`;
+      const destBody = `Você está próximo do destino (${ride.destination.address}).`;
       createNotificationRecord({
         userId: ride.passengerId,
         title: destTitle,
@@ -2006,6 +2263,7 @@ export default function App() {
         body: destBody,
         externalUserIds: [ride.passengerId],
         rideId: ride.id,
+        userRole: 'passenger',
         idempotencyKey: `dest-nearby-${ride.id}`,
       }).catch(() => {});
     }
@@ -2245,6 +2503,7 @@ export default function App() {
         body: fbBody,
         externalUserIds: [ride.passengerId],
         rideId: ride.id,
+        userRole: 'passenger',
         idempotencyKey: `${milestonePushType}-${ride.id}`,
       }).catch(() => {});
     }
@@ -2339,6 +2598,7 @@ export default function App() {
         body: `Motivo informado: ${reason}`,
         externalUserIds: [notifyUid],
         rideId,
+        userRole: cancelledBy === 'passenger' ? 'driver' : 'passenger',
         idempotencyKey: `cancelled-${rideId}`,
       }).catch(() => {});
     }
@@ -2391,6 +2651,7 @@ export default function App() {
       body: validation.sanitized,
       externalUserIds: [recipientId],
       rideId: ride.id,
+      userRole: recipientId === ride.driverId ? 'driver' : 'passenger',
       idempotencyKey: `chat-${ride.id}-${messageId}`,
     }).catch(() => {});
   };
@@ -2463,6 +2724,9 @@ export default function App() {
         description: params.description?.trim() || undefined,
         additionalInfo: params.additionalInfo?.trim() || undefined,
         status: 'available',
+        ttlDeleteAt: new Date(
+          computeTripExpirationHistoryMs(check.departureTimestamp)
+        ).toISOString(),
         createdAt: nowIso,
         updatedAt: nowIso,
       };
@@ -2559,6 +2823,9 @@ export default function App() {
                 status: nextStatus,
                 description: params.description?.trim() || undefined,
                 additionalInfo: params.additionalInfo?.trim() || undefined,
+                ttlDeleteAt: new Date(
+                  computeTripExpirationHistoryMs(check.departureTimestamp!)
+                ).toISOString(),
                 updatedAt: nowIso,
               }
             : t
@@ -2657,7 +2924,9 @@ export default function App() {
         title,
         body,
         externalUserIds: [b.passengerId],
-        rideId: trip.id,
+        tripId: trip.id,
+        bookingId: b.id,
+        userRole: 'passenger',
         idempotencyKey: `sch_start_${trip.id}_${b.passengerId}`,
       }).catch(() => {});
     });
@@ -2696,18 +2965,25 @@ export default function App() {
                   status: 'completed',
                   completedAt: nowIso,
                   historyExpiresAt: expiresIso,
+                  ttlDeleteAt: expiresIso,
                   updatedAt: nowIso,
                 }
               : t
           ),
           scheduledTripBookings: prev.scheduledTripBookings.map((b) =>
             b.tripId === trip.id && b.status === 'confirmed'
-              ? { ...b, status: 'completed', updatedAt: nowIso }
+              ? { ...b, status: 'completed', ttlDeleteAt: expiresIso, updatedAt: nowIso }
               : b
           ),
           scheduledTripChats: prev.scheduledTripChats.map((c) =>
             c.tripId === trip.id && c.status === 'active'
-              ? { ...c, status: 'closed', expiresAt: expiresIso, updatedAt: nowIso }
+              ? {
+                  ...c,
+                  status: 'closed',
+                  expiresAt: expiresIso,
+                  ttlDeleteAt: expiresIso,
+                  updatedAt: nowIso,
+                }
               : c
           ),
           notifications: [...notifs, ...prev.notifications],
@@ -2736,7 +3012,9 @@ export default function App() {
         title,
         body,
         externalUserIds: [b.passengerId],
-        rideId: trip.id,
+        tripId: trip.id,
+        bookingId: b.id,
+        userRole: 'passenger',
         idempotencyKey: `sch_done_${trip.id}_${b.passengerId}`,
       }).catch(() => {});
     });
@@ -2777,6 +3055,7 @@ export default function App() {
                   cancelReason: cleanReason,
                   cancelledAt: nowIso,
                   historyExpiresAt: expiresIso,
+                  ttlDeleteAt: expiresIso,
                   updatedAt: nowIso,
                 }
               : t
@@ -2825,7 +3104,9 @@ export default function App() {
         title,
         body,
         externalUserIds: [b.passengerId],
-        rideId: trip.id,
+        tripId: trip.id,
+        bookingId: b.id,
+        userRole: 'passenger',
         idempotencyKey: `sch_cancel_${trip.id}_${b.passengerId}`,
       }).catch(() => {});
     });
@@ -2989,7 +3270,9 @@ export default function App() {
       title,
       body,
       externalUserIds: [res.trip.driverId],
-      rideId: res.trip.id,
+      tripId: res.trip.id,
+      bookingId: res.bookingId,
+      userRole: 'driver',
       idempotencyKey: `sch_book_${res.bookingId}_${Date.now()}`,
     }).catch(() => {});
 
@@ -3089,7 +3372,9 @@ export default function App() {
       title,
       body,
       externalUserIds: [trip.driverId],
-      rideId: trip.id,
+      tripId: trip.id,
+      bookingId: params.booking.id,
+      userRole: 'driver',
       idempotencyKey: `sch_bkg_cancel_${params.booking.id}_${Date.now()}`,
     }).catch(() => {});
   };
@@ -3185,7 +3470,10 @@ export default function App() {
       title,
       body: check.sanitized,
       externalUserIds: [recipientId],
-      rideId: chat.tripId,
+      tripId: chat.tripId,
+      bookingId: chat.bookingId,
+      chatId: chat.id,
+      userRole: recipientId === chat.driverId ? 'driver' : 'passenger',
       idempotencyKey: `sch_chat_${chat.id}_${msgId}`,
     }).catch(() => {});
   };
@@ -3849,6 +4137,7 @@ export default function App() {
       title: notifTitle,
       body: notifBody,
       externalUserIds: [params.driverId],
+      userRole: 'driver',
     }).catch(() => {});
   };
 
@@ -4576,6 +4865,45 @@ export default function App() {
     [fbAdminRides, retentionNowMs]
   );
 
+  const visibleSandboxScheduled = useMemo(
+    () =>
+      partitionScheduledDataFor24hCleanup({
+        trips: sandbox.scheduledTrips,
+        bookings: sandbox.scheduledTripBookings,
+        chats: sandbox.scheduledTripChats,
+        messages: sandbox.scheduledTripMessages,
+        nowMs: retentionNowMs,
+      }),
+    [
+      sandbox.scheduledTrips,
+      sandbox.scheduledTripBookings,
+      sandbox.scheduledTripChats,
+      sandbox.scheduledTripMessages,
+      retentionNowMs,
+    ]
+  );
+
+  const visibleFbScheduled = useMemo(
+    () =>
+      partitionScheduledDataFor24hCleanup({
+        trips: fbScheduledTrips,
+        bookings:
+          activeRole === 'driver' ? fbDriverScheduledBookings : fbPassengerScheduledBookings,
+        chats: fbScheduledChats,
+        messages: fbScheduledChatMessages,
+        nowMs: retentionNowMs,
+      }),
+    [
+      fbScheduledTrips,
+      activeRole,
+      fbDriverScheduledBookings,
+      fbPassengerScheduledBookings,
+      fbScheduledChats,
+      fbScheduledChatMessages,
+      retentionNowMs,
+    ]
+  );
+
   const passengerRidesList = useMemo(() => {
     const uid = currentUser?.uid;
     if (!uid) return [];
@@ -4650,6 +4978,209 @@ export default function App() {
         };
       });
   }, [envMode, fbOnlineDrivers, sandbox.drivers, sandbox.vehicles]);
+
+  // Evaluate pending deep link (cold start, background, or foreground push click)
+  // only after auth, profile, role, security gates, and initial Firestore snapshots are ready.
+  useEffect(() => {
+    if (!pendingDeepLink) return;
+    const gate = resolveAppBootstrapGate({
+      envMode,
+      authSettled: authSettled && firebaseReady,
+      hasAuthUser: Boolean(fbAuthUser),
+      profileChecked: fbProfileChecked,
+      profileFetchError: fbProfileFetchError,
+      user: currentUser,
+      driverProfileChecked: fbDriverProfileChecked,
+      driver: envMode === 'sandbox' ? currentDriver : fbDriverProfile,
+    });
+    if (gate !== 'workspace' || !currentUser || !envMode) return;
+
+    const restricted =
+      isUserCurrentlyRestricted(currentUser) && activeRole !== 'admin' && !canSwitchMode;
+    const pendingDriver =
+      activeRole === 'driver' && !canSwitchMode && !canDriverOperate(currentDriver, currentUser);
+    const maintenance = shouldShowMaintenanceScreen({
+      maintenanceMode: currentSettings.maintenanceMode,
+      viewedRole: activeRole,
+    });
+    if (restricted || pendingDriver || maintenance) return;
+
+    const isSandbox = envMode === 'sandbox';
+    const ridesForAccess =
+      activeRole === 'driver'
+        ? driverRidesList
+        : activeRole === 'passenger'
+          ? passengerRidesList
+          : isSandbox
+            ? visibleSandboxRides
+            : visibleFbAdminRides;
+    const scheduledTripsForAccess = isSandbox
+      ? visibleSandboxScheduled.keptTrips
+      : visibleFbScheduled.keptTrips;
+    const scheduledBookingsForAccess = isSandbox
+      ? visibleSandboxScheduled.keptBookings
+      : visibleFbScheduled.keptBookings;
+    const scheduledChatsForAccess = isSandbox
+      ? visibleSandboxScheduled.keptChats
+      : visibleFbScheduled.keptChats;
+
+    const hydration = {
+      ridesLoaded:
+        isSandbox ||
+        (activeRole === 'driver'
+          ? fbDriverRidesLoaded
+          : activeRole === 'admin'
+            ? fbAdminRidesLoaded
+            : fbPassengerRidesLoaded),
+      openRidesLoaded: isSandbox || isFirebaseAdmin || fbOpenRidesLoaded,
+      scheduledTripsLoaded: isSandbox || fbScheduledTripsLoaded,
+      scheduledBookingsLoaded:
+        isSandbox ||
+        (activeRole === 'driver'
+          ? fbDriverScheduledBookingsLoaded
+          : fbPassengerScheduledBookingsLoaded),
+      scheduledChatsLoaded: isSandbox || fbScheduledChatsLoaded,
+    };
+
+    const decision = evaluateDeepLinkAccessAndTarget({
+      payload: pendingDeepLink,
+      uid: currentUser.uid,
+      activeRole,
+      canSwitchMode,
+      hydration,
+      rides: ridesForAccess,
+      openRides: driverOpenRidesList,
+      scheduledTrips: scheduledTripsForAccess,
+      scheduledBookings: scheduledBookingsForAccess,
+      scheduledChats: scheduledChatsForAccess,
+    });
+
+    if (decision.status === 'wait_for_hydration') {
+      return;
+    }
+
+    if (decision.status === 'switch_role') {
+      if (envMode === 'sandbox') {
+        setSandboxRole(decision.nextRole);
+      } else {
+        setAdminViewMode(decision.nextRole);
+      }
+      return;
+    }
+
+    const currentDeepLink = pendingDeepLink;
+    clearPendingDeepLink();
+    setPendingDeepLink(null);
+
+    if (decision.status === 'denied') {
+      if (decision.passengerTab) {
+        const pTab = decision.passengerTab;
+        setPassengerTabSignal((prev) => ({ tab: pTab, seq: (prev?.seq ?? 0) + 1 }));
+      }
+      if (decision.driverTab) {
+        const dTab = decision.driverTab;
+        setDriverTabSignal((prev) => ({ tab: dTab, seq: (prev?.seq ?? 0) + 1 }));
+      }
+      setPushToast({
+        title: 'Acesso não permitido',
+        body: decision.fallbackNotice,
+      });
+      return;
+    }
+
+    if (decision.passengerTab) {
+      const pTab = decision.passengerTab;
+      setPassengerTabSignal((prev) => ({ tab: pTab, seq: (prev?.seq ?? 0) + 1 }));
+    }
+    if (decision.driverTab) {
+      const dTab = decision.driverTab;
+      setDriverTabSignal((prev) => ({ tab: dTab, seq: (prev?.seq ?? 0) + 1 }));
+    }
+
+    const targetFocus =
+      decision.focusScheduled ||
+      (decision.fallbackNotice && currentDeepLink.screen.startsWith('scheduled_')
+        ? {
+            tripId: currentDeepLink.tripId,
+            bookingId: currentDeepLink.bookingId,
+            chatId: currentDeepLink.chatId,
+          }
+        : undefined);
+
+    if (targetFocus) {
+      if (activeRole === 'passenger') {
+        setPassengerScheduledFocus((prev) => ({
+          ...targetFocus,
+          seq: (prev?.seq ?? 0) + 1,
+        }));
+      } else if (activeRole === 'driver') {
+        setDriverScheduledFocus((prev) => ({
+          ...targetFocus,
+          seq: (prev?.seq ?? 0) + 1,
+        }));
+      }
+    }
+
+    if (decision.focusRideChatRideId) {
+      const rideIdToFocus = decision.focusRideChatRideId;
+      if (activeRole === 'passenger') {
+        setPassengerRideChatFocus((prev) => ({
+          rideId: rideIdToFocus,
+          seq: (prev?.seq ?? 0) + 1,
+        }));
+      } else if (activeRole === 'driver') {
+        setDriverRideChatFocus((prev) => ({
+          rideId: rideIdToFocus,
+          seq: (prev?.seq ?? 0) + 1,
+        }));
+      }
+    }
+
+    if (decision.fallbackNotice) {
+      setPushToast({
+        title: 'Aviso de navegação',
+        body: decision.fallbackNotice,
+      });
+    }
+  }, [
+    pendingDeepLink,
+    envMode,
+    authSettled,
+    firebaseReady,
+    fbAuthUser,
+    fbProfileChecked,
+    fbProfileFetchError,
+    currentUser,
+    fbDriverProfileChecked,
+    fbDriverProfile,
+    activeRole,
+    canSwitchMode,
+    currentDriver,
+    currentSettings.maintenanceMode,
+    isFirebaseAdmin,
+    driverRidesList,
+    passengerRidesList,
+    visibleSandboxRides,
+    visibleFbAdminRides,
+    driverOpenRidesList,
+    sandbox.scheduledTrips,
+    sandbox.scheduledTripBookings,
+    sandbox.scheduledTripChats,
+    visibleSandboxScheduled,
+    visibleFbScheduled,
+    fbScheduledTrips,
+    fbDriverScheduledBookings,
+    fbPassengerScheduledBookings,
+    fbScheduledChats,
+    fbPassengerRidesLoaded,
+    fbDriverRidesLoaded,
+    fbAdminRidesLoaded,
+    fbOpenRidesLoaded,
+    fbScheduledTripsLoaded,
+    fbDriverScheduledBookingsLoaded,
+    fbPassengerScheduledBookingsLoaded,
+    fbScheduledChatsLoaded,
+  ]);
 
   // --- Direct Public Legal Routes (/privacidade and /termos) ---
   if (typeof window !== 'undefined') {
@@ -4935,12 +5466,30 @@ export default function App() {
         <div
           role="status"
           aria-live="polite"
+          data-testid="live-push-toast"
           className="fixed top-4 right-4 z-50 max-w-sm w-[calc(100%-2rem)] bg-[#0F172A] text-white rounded-2xl p-4 shadow-xl border border-slate-700 flex items-start gap-3"
         >
           <BellRing className="w-5 h-5 text-blue-400 shrink-0 mt-0.5" />
           <div className="flex-1 min-w-0">
             <p className="text-xs font-bold text-white">{pushToast.title}</p>
             <p className="text-xs text-slate-300 mt-0.5 leading-relaxed">{pushToast.body}</p>
+            {pushToast.deepLink && (
+              <button
+                type="button"
+                data-testid="live-push-toast-open"
+                onClick={() => {
+                  const link = pushToast.deepLink;
+                  setPushToast(null);
+                  if (link) {
+                    persistPendingDeepLink(link);
+                    setPendingDeepLink(link);
+                  }
+                }}
+                className="mt-2 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-[11px] font-semibold text-white transition-colors"
+              >
+                Abrir
+              </button>
+            )}
           </div>
           <button
             type="button"
@@ -5045,11 +5594,25 @@ export default function App() {
                         tab: notif.rideId ? 'home' : 'notifications',
                         seq: (prev?.seq ?? 0) + 1,
                       }));
+                      if (notif.type === 'ride_chat' && notif.rideId) {
+                        const targetRideId = notif.rideId;
+                        setPassengerRideChatFocus((prev) => ({
+                          rideId: targetRideId,
+                          seq: (prev?.seq ?? 0) + 1,
+                        }));
+                      }
                     } else if (activeRole === 'driver') {
                       setDriverTabSignal((prev) => ({
                         tab: notif.rideId ? 'operation' : 'notifications',
                         seq: (prev?.seq ?? 0) + 1,
                       }));
+                      if (notif.type === 'ride_chat' && notif.rideId) {
+                        const targetRideId = notif.rideId;
+                        setDriverRideChatFocus((prev) => ({
+                          rideId: targetRideId,
+                          seq: (prev?.seq ?? 0) + 1,
+                        }));
+                      }
                     }
                   }}
                 />
@@ -5240,26 +5803,22 @@ export default function App() {
                   }
                   onSendChatMessage={handleSendChatMessage}
                   scheduledTrips={
-                    envMode === 'sandbox' ? sandbox.scheduledTrips : fbScheduledTrips
-                  }
-                  scheduledBookings={
                     envMode === 'sandbox'
-                      ? sandbox.scheduledTripBookings.filter(
-                          (b) => b.passengerId === currentUser.uid
-                        )
-                      : fbPassengerScheduledBookings
+                      ? visibleSandboxScheduled.keptTrips
+                      : visibleFbScheduled.keptTrips
                   }
-                  scheduledChats={
-                    envMode === 'sandbox'
-                      ? sandbox.scheduledTripChats.filter(
-                          (c) => c.passengerId === currentUser.uid
-                        )
-                      : fbScheduledChats.filter((c) => c.passengerId === currentUser.uid)
-                  }
+                  scheduledBookings={(envMode === 'sandbox'
+                    ? visibleSandboxScheduled.keptBookings
+                    : visibleFbScheduled.keptBookings
+                  ).filter((b) => b.passengerId === currentUser.uid)}
+                  scheduledChats={(envMode === 'sandbox'
+                    ? visibleSandboxScheduled.keptChats
+                    : visibleFbScheduled.keptChats
+                  ).filter((c) => c.passengerId === currentUser.uid)}
                   scheduledMessages={
                     envMode === 'sandbox'
-                      ? sandbox.scheduledTripMessages
-                      : fbScheduledChatMessages
+                      ? visibleSandboxScheduled.keptMessages
+                      : visibleFbScheduled.keptMessages
                   }
                   onReserveScheduledSeat={handleReserveScheduledSeat}
                   onCancelScheduledBooking={handleCancelScheduledBooking}
@@ -5268,6 +5827,8 @@ export default function App() {
                   onScheduledChatTargetChange={setActiveScheduledChatId}
                   scheduledFocusSignal={passengerScheduledFocus}
                   onConsumeScheduledFocus={() => setPassengerScheduledFocus(null)}
+                  rideChatFocusSignal={passengerRideChatFocus}
+                  onConsumeRideChatFocus={() => setPassengerRideChatFocus(null)}
                   onOpenScheduledNotification={handleOpenScheduledNotification}
                   theme={theme}
                   onToggleTheme={handleToggleTheme}
@@ -5342,29 +5903,22 @@ export default function App() {
                       : fbDriverStatements
                   }
                   onReportCommissionPayment={handleReportCommissionPayment}
-                  scheduledTrips={
-                    envMode === 'sandbox'
-                      ? sandbox.scheduledTrips.filter((t) => t.driverId === currentUser.uid)
-                      : fbScheduledTrips.filter((t) => t.driverId === currentUser.uid)
-                  }
-                  scheduledBookings={
-                    envMode === 'sandbox'
-                      ? sandbox.scheduledTripBookings.filter(
-                          (b) => b.driverId === currentUser.uid
-                        )
-                      : fbDriverScheduledBookings
-                  }
-                  scheduledChats={
-                    envMode === 'sandbox'
-                      ? sandbox.scheduledTripChats.filter(
-                          (c) => c.driverId === currentUser.uid
-                        )
-                      : fbScheduledChats.filter((c) => c.driverId === currentUser.uid)
-                  }
+                  scheduledTrips={(envMode === 'sandbox'
+                    ? visibleSandboxScheduled.keptTrips
+                    : visibleFbScheduled.keptTrips
+                  ).filter((t) => t.driverId === currentUser.uid)}
+                  scheduledBookings={(envMode === 'sandbox'
+                    ? visibleSandboxScheduled.keptBookings
+                    : visibleFbScheduled.keptBookings
+                  ).filter((b) => b.driverId === currentUser.uid)}
+                  scheduledChats={(envMode === 'sandbox'
+                    ? visibleSandboxScheduled.keptChats
+                    : visibleFbScheduled.keptChats
+                  ).filter((c) => c.driverId === currentUser.uid)}
                   scheduledMessages={
                     envMode === 'sandbox'
-                      ? sandbox.scheduledTripMessages
-                      : fbScheduledChatMessages
+                      ? visibleSandboxScheduled.keptMessages
+                      : visibleFbScheduled.keptMessages
                   }
                   onCreateScheduledTrip={handleCreateScheduledTrip}
                   onUpdateScheduledTrip={handleUpdateScheduledTrip}
@@ -5376,6 +5930,8 @@ export default function App() {
                   onScheduledChatTargetChange={setActiveScheduledChatId}
                   scheduledFocusSignal={driverScheduledFocus}
                   onConsumeScheduledFocus={() => setDriverScheduledFocus(null)}
+                  rideChatFocusSignal={driverRideChatFocus}
+                  onConsumeRideChatFocus={() => setDriverRideChatFocus(null)}
                   onOpenScheduledNotification={handleOpenScheduledNotification}
                   theme={theme}
                   onToggleTheme={handleToggleTheme}

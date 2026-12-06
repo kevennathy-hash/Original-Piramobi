@@ -114,6 +114,7 @@ export function PassengerScheduledView({
   const [cancelBusy, setCancelBusy] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
+  const [deepLinkNotice, setDeepLinkNotice] = useState<string | null>(null);
 
   useEffect(() => {
     setBookingPhone(user.phone || '');
@@ -141,21 +142,38 @@ export function PassengerScheduledView({
     [chats, user.uid]
   );
 
-  // Deep-link from notification click
+  // Deep-link from notification / push click
   useEffect(() => {
     if (!focusSignal) return;
+    setDeepLinkNotice(null);
     if (focusSignal.chatId) {
+      const targetChat = chats.find(
+        (c) => c.id === focusSignal.chatId && c.passengerId === user.uid
+      );
       setSubTab('bookings');
-      setActiveChatId(focusSignal.chatId);
-      if (focusSignal.bookingId) {
-        setSelectedBookingId(focusSignal.bookingId);
+      if (targetChat) {
+        setSelectedBookingId(targetChat.bookingId);
+        setActiveChatId(targetChat.id);
+      } else {
+        setActiveChatId(null);
+        setDeepLinkNotice(
+          'Esta conversa ou viagem agendada já foi encerrada ou removida após 24 horas.'
+        );
       }
       onConsumeFocusSignal?.();
       return;
     }
     if (focusSignal.bookingId) {
+      const targetBkg = myBookings.find((b) => b.id === focusSignal.bookingId);
       setSubTab('bookings');
-      setSelectedBookingId(focusSignal.bookingId);
+      if (targetBkg) {
+        setSelectedBookingId(targetBkg.id);
+      } else {
+        setSelectedBookingId(null);
+        setDeepLinkNotice(
+          'Esta reserva ou viagem agendada já foi encerrada ou removida após 24 horas.'
+        );
+      }
       onConsumeFocusSignal?.();
       return;
     }
@@ -165,9 +183,17 @@ export function PassengerScheduledView({
         setSubTab('bookings');
         setSelectedBookingId(myBkg.id);
       } else {
+        const targetTrip = trips.find((t) => t.id === focusSignal.tripId);
         setSubTab('search');
-        setSelectedTripId(focusSignal.tripId);
-        setBookingStep('details');
+        if (targetTrip) {
+          setSelectedTripId(targetTrip.id);
+          setBookingStep('details');
+        } else {
+          setSelectedTripId(null);
+          setDeepLinkNotice(
+            'Esta viagem agendada não está mais disponível ou foi removida após 24 horas.'
+          );
+        }
       }
     }
     onConsumeFocusSignal?.();
@@ -289,7 +315,9 @@ export function PassengerScheduledView({
         `Vaga reservada para ${rawTrip.originCity} → ${rawTrip.destinationCity}. Use o chat privado se precisar combinar detalhes com o motorista.`
       );
     } catch (err) {
-      setBookingError(formatScheduledActionErrorBR(err, 'reserve'));
+      const msg = formatScheduledActionErrorBR(err, 'reserve');
+      console.error('[PassengerScheduledView] reserve failed:', { tripId: rawTrip.id, message: msg, err });
+      setBookingError(msg);
     } finally {
       setBookingBusy(false);
     }
@@ -306,7 +334,14 @@ export function PassengerScheduledView({
         'Reserva cancelada com sucesso. Sua vaga foi liberada e o chat privado foi encerrado.'
       );
     } catch (err) {
-      setCancelError(formatScheduledActionErrorBR(err, 'cancel_booking'));
+      const msg = formatScheduledActionErrorBR(err, 'cancel_booking');
+      console.error('[PassengerScheduledView] cancel_booking failed:', {
+        bookingId: cancellingBooking.id,
+        tripId: cancellingBooking.tripId,
+        message: msg,
+        err,
+      });
+      setCancelError(msg);
     } finally {
       setCancelBusy(false);
     }
@@ -368,6 +403,24 @@ export function PassengerScheduledView({
           </button>
         </div>
       </section>
+
+      {deepLinkNotice && (
+        <div
+          role="status"
+          data-testid="passenger-sch-deeplink-notice"
+          className="p-4 rounded-2xl bg-amber-500/12 border border-amber-500/35 text-xs sm:text-sm text-amber-800 dark:text-amber-200 flex items-center justify-between gap-3"
+        >
+          <span className="font-medium">{deepLinkNotice}</span>
+          <button
+            type="button"
+            onClick={() => setDeepLinkNotice(null)}
+            aria-label="Fechar aviso"
+            className="p-1 rounded-lg hover:bg-amber-500/15"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {bookingSuccessBanner && (
         <div

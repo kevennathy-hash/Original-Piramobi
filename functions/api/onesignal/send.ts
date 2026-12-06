@@ -32,6 +32,12 @@ interface OneSignalRequestBody {
   targetRole?: 'passenger' | 'driver' | 'admin';
   targetAudience?: 'all' | 'passenger' | 'driver' | 'online_drivers' | 'admin';
   rideId?: string;
+  tripId?: string;
+  bookingId?: string;
+  chatId?: string;
+  screen?: string;
+  targetUrl?: string;
+  userRole?: 'passenger' | 'driver' | 'admin';
   idempotencyKey?: string;
 }
 
@@ -145,6 +151,12 @@ export const onRequestPost = async (context: {
     canonicalAppUrl,
     eventType: payload.eventType,
     rideId: payload.rideId,
+    tripId: payload.tripId,
+    bookingId: payload.bookingId,
+    chatId: payload.chatId,
+    screen: payload.screen,
+    targetUrl: payload.targetUrl,
+    userRole: payload.userRole || payload.targetRole,
     idempotencyUuid:
       payload.idempotencyKey && typeof payload.idempotencyKey === 'string'
         ? toOneSignalUuid(payload.idempotencyKey)

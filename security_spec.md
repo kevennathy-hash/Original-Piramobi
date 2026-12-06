@@ -13,6 +13,7 @@
 10. **24-Hour Ride History & Notification Retention**: Terminal rides and notifications retain 24h TTL cleanup behavior without affecting report/audit preservation.
 11. **Reports & Immutable Audit Trail**: Reports (`/reports/{reportId}`) must come from an authenticated ride participant (`reporterId == request.auth.uid`) linked to an existing ride, cannot be anonymous, cannot be modified/deleted by non-admins, and never trigger automatic account bans without admin decision. `/adminAuditLogs/{logId}` is append-only by verified admins (`update: false, delete: false`).
 12. **Independent Car & Moto Vehicles**: Drivers can store separate Car and Moto documents under `/vehicles/{vehicleId}` and track `carVehicleId`, `motoVehicleId`, and `activeVehicleType` on `/drivers/{driverId}`.
+13. **Scheduled Trips 24-Hour Expiration & Cleanup Integrity**: Expired scheduled trips anchor `historyExpiresAt` and `ttlDeleteAt` to `departureTimestamp + 24h` (never shifting to `Date.now() + 24h`). Deletion of `/scheduledTrips`, `/scheduledTripBookings`, `/scheduledTripChats`, and `/scheduledTripMessages` is strictly gated to the trip owner driver (or verified admin) only when `request.time >= historyExpiresAt` (for terminal statuses) or `request.time >= departureAt + 24h` (for unstarted/expired trips, never `in_progress` or future trips).
 
 ## 2. Adversarial Scenarios Blocked (`PERMISSION_DENIED`)
 1. Self-promotion to `role: "admin"` or `active: true` override on `/users/{uid}`.
@@ -22,3 +23,5 @@
 5. Duplicate rating submission for the same ride (`rat_p_<rideId>` or `rat_d_<rideId>`) or rating by an uninvolved user or non-completed ride.
 6. Self-approval or tampering with `/reports/{reportId}` status or deleting `/adminAuditLogs/{logId}`.
 7. Unverified admin email or spoofed passenger/driver identity on chat, reports, or settings.
+8. Non-admin deleting future, `in_progress`, or `< 24h` expired/cancelled `/scheduledTrips` or child `/scheduledTripBookings`, `/scheduledTripChats`, `/scheduledTripMessages`.
+9. Passenger cancelling or hijacking another user's `/scheduledTripBookings` or mutating `driverId` / `passengerId` / seat math on `/scheduledTrips`.

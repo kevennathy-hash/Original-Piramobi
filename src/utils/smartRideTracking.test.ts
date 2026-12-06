@@ -1,20 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  BOARDING_CONFIRMATION_WINDOW_MS,
   DEFAULT_DISTANT_INTERVAL_SEC,
   DEFAULT_IN_PROGRESS_INTERVAL_SEC,
   DEFAULT_NEAR_INTERVAL_SEC,
+  DRIVER_WAITING_LOCATION_MESSAGE,
+  PASSENGER_LOCATION_UNAVAILABLE_MESSAGE,
   TRACKING_ARCHITECTURE_DECISION,
   computeTrackingConsumptionReport,
   evaluateAutomatedRideLifecycle,
   evaluateDestinationProximityAlert,
   evaluateLocationSampleGate,
+  formatDriverStandbyLocationStatus,
+  formatDriverTrackingStatusMessage,
   formatLastGpsUpdateBR,
   formatPassengerTrackingStatusMessage,
   isTrackingLocationStale,
   selectAdaptiveTrackingIntervalMs,
   shouldRefreshRoadRouteEstimate,
 } from './smartRideTracking';
+import { getMedianBackgroundGpsStatusNotice } from '../services/medianBridge';
 import { canTransitionRideStatus } from './rideEngine';
 import { RIDE_HISTORY_RETENTION_MS } from './rideHistoryRetention';
 import type { RideLiveTracking } from '../types';
@@ -354,12 +360,13 @@ test('5.12.8 tracking suspends cleanly on completion or cancellation', () => {
   assert.equal(blockedGate.acceptForTrackingWrite, false);
 });
 
-test('5.12.9 stale GPS timestamp detection alerts passengers accurately when location is old or absent', () => {
+test('5.12.9 stale GPS timestamp detection alerts passengers cleanly without technical counters when location is old or absent', () => {
   const nowMs = Date.UTC(2026, 10, 22, 12, 5, 0);
 
   const missing = isTrackingLocationStale(undefined, nowMs);
   assert.equal(missing.stale, true);
   assert.equal(missing.ageSeconds, null);
+  assert.equal(missing.message, PASSENGER_LOCATION_UNAVAILABLE_MESSAGE);
 
   const freshIso = new Date(nowMs - 20_000).toISOString();
   const fresh = isTrackingLocationStale(freshIso, nowMs, 45);
@@ -371,7 +378,9 @@ test('5.12.9 stale GPS timestamp detection alerts passengers accurately when loc
   const stale = isTrackingLocationStale(staleIso, nowMs, 45);
   assert.equal(stale.stale, true);
   assert.equal(stale.ageSeconds, 75);
-  assert.ok(stale.message?.includes('75s'));
+  assert.equal(stale.message, PASSENGER_LOCATION_UNAVAILABLE_MESSAGE);
+  assert.ok(!stale.message?.includes('75s'));
+  assert.ok(!stale.message?.includes('GPS'));
 });
 
 test('5.12.10 OSRM route caching throttles small moves and avoids invented fallback ETAs when route is unavailable', () => {
@@ -431,19 +440,20 @@ test('5.12.10 OSRM route caching throttles small moves and avoids invented fallb
     true
   );
 
-  // Honest ETA formatting when OSRM is unavailable (never invents minutes)
+  // Honest ETA formatting when OSRM is unavailable (never invents minutes or exposes straight-line GPS debug distances)
   const noEtaMsg = formatPassengerTrackingStatusMessage({
     status: 'driver_en_route',
     etaMinutes: 99,
     etaAvailable: false,
     distanceMeters: 1600,
   });
-  assert.equal(noEtaMsg.headline, 'Seu motorista está a caminho.');
+  assert.equal(noEtaMsg.headline, 'Seu motorista está a caminho do local de embarque.');
   assert.ok(!noEtaMsg.detail.includes('99 min'));
-  assert.ok(noEtaMsg.detail.includes('1.6 km'));
+  assert.ok(!noEtaMsg.detail.includes('linha reta'));
+  assert.equal(noEtaMsg.detail, 'Acompanhe o trajeto pelo mapa.');
 });
 
-test('5.12.11 status messages, Brazilian timestamp formatting, 24h TTL, and architecture decision metadata stay consistent', () => {
+test('5.12.11 status messages, Admin BR timestamp helper, 24h TTL, and architecture decision metadata stay consistent', () => {
   assert.equal(RIDE_HISTORY_RETENTION_MS, 24 * 60 * 60 * 1000);
   assert.equal(formatLastGpsUpdateBR(undefined), 'Aguardando GPS');
   assert.match(formatLastGpsUpdateBR('2026-11-22T15:04:09.000Z'), /\d{2}:\d{2}:\d{2}/);
@@ -453,15 +463,15 @@ test('5.12.11 status messages, Brazilian timestamp formatting, 24h TTL, and arch
 
   assert.equal(
     formatPassengerTrackingStatusMessage({ status: 'driver_nearby', distanceMeters: 280 }).headline,
-    'Seu motorista está próximo!'
+    'Seu motorista está chegando. Fique atento ao local de embarque.'
   );
   assert.equal(
     formatPassengerTrackingStatusMessage({ status: 'driver_arrived' }).headline,
-    'Seu motorista chegou ao local.'
+    'Seu motorista chegou ao local de embarque.'
   );
   assert.equal(
     formatPassengerTrackingStatusMessage({ status: 'in_progress', etaAvailable: true, etaMinutes: 7 }).detail,
-    'Chegada estimada ao destino em ~7 min'
+    'Chegada prevista ao destino em ~7 min.'
   );
 });
 
@@ -555,4 +565,132 @@ test('evaluateDestinationProximityAlert fires once within 1.5km when GPS is vali
     alreadyNotified: true,
   });
   assert.equal(repeat.triggerDestinationAlert, false);
+});
+
+test('7-scenario centralized tracking copy covers passenger and driver cleanly with zero technical GPS jargon', () => {
+  const forbiddenTerms = [
+    'Alta precisão',
+    'Econômico',
+    'Leituras',
+    'Filtradas',
+    'Última atualização GPS',
+    'recebida há',
+    'precisão',
+    'GPS',
+    'Median.co',
+    'banco',
+    'linha reta',
+  ];
+  const assertNoJargon = (text: string) => {
+    for (const term of forbiddenTerms) {
+      assert.ok(!text.includes(term), `Unexpected technical term "${term}" in: ${text}`);
+    }
+  };
+
+  // 1. Motorista a caminho
+  const pEnRoute = formatPassengerTrackingStatusMessage({
+    status: 'driver_en_route',
+    etaAvailable: true,
+    etaMinutes: 5,
+  });
+  const dEnRoute = formatDriverTrackingStatusMessage({
+    status: 'driver_en_route',
+    hasLiveLocation: true,
+    isOnline: true,
+  });
+  assert.equal(pEnRoute.headline, 'Seu motorista está a caminho do local de embarque.');
+  assert.equal(dEnRoute.headline, 'Navegue até o endereço de embarque do passageiro.');
+  assertNoJargon(`${pEnRoute.headline} ${pEnRoute.detail} ${dEnRoute.headline} ${dEnRoute.detail}`);
+
+  // 2. Motorista próximo do embarque
+  const pNearby = formatPassengerTrackingStatusMessage({ status: 'driver_nearby' });
+  const dNearby = formatDriverTrackingStatusMessage({
+    status: 'driver_nearby',
+    hasLiveLocation: true,
+    isOnline: true,
+  });
+  assert.equal(pNearby.headline, 'Seu motorista está chegando. Fique atento ao local de embarque.');
+  assert.equal(dNearby.headline, 'Você está próximo do passageiro.');
+  assertNoJargon(`${pNearby.headline} ${pNearby.detail} ${dNearby.headline} ${dNearby.detail}`);
+
+  // 3. Motorista chegou
+  const pArrived = formatPassengerTrackingStatusMessage({ status: 'driver_arrived' });
+  const dArrived = formatDriverTrackingStatusMessage({
+    status: 'driver_arrived',
+    hasLiveLocation: true,
+    isOnline: true,
+  });
+  assert.equal(pArrived.headline, 'Seu motorista chegou ao local de embarque.');
+  assert.equal(dArrived.headline, 'Você chegou ao local de embarque.');
+  assertNoJargon(`${pArrived.headline} ${pArrived.detail} ${dArrived.headline} ${dArrived.detail}`);
+
+  // 4. Passageiro embarcou
+  const startedAtMs = Date.UTC(2026, 10, 22, 12, 0, 0);
+  const dBoarded = formatDriverTrackingStatusMessage({
+    status: 'in_progress',
+    hasLiveLocation: true,
+    isOnline: true,
+    startedAtIso: new Date(startedAtMs).toISOString(),
+    nowMs: startedAtMs + 15_000,
+  });
+  assert.equal(dBoarded.headline, 'Embarque confirmado. Siga para o destino.');
+  assert.equal(dBoarded.detail, 'Viagem em andamento.');
+  assertNoJargon(`${dBoarded.headline} ${dBoarded.detail}`);
+
+  // 5. Viagem em andamento
+  const pInProgress = formatPassengerTrackingStatusMessage({
+    status: 'in_progress',
+    etaAvailable: false,
+  });
+  const dOngoing = formatDriverTrackingStatusMessage({
+    status: 'in_progress',
+    hasLiveLocation: true,
+    isOnline: true,
+    startedAtIso: new Date(startedAtMs).toISOString(),
+    nowMs: startedAtMs + BOARDING_CONFIRMATION_WINDOW_MS + 10_000,
+  });
+  assert.equal(pInProgress.headline, 'Boa viagem! Você está a caminho do seu destino.');
+  assert.equal(dOngoing.headline, 'Viagem em andamento.');
+  assertNoJargon(`${pInProgress.headline} ${pInProgress.detail} ${dOngoing.headline} ${dOngoing.detail}`);
+
+  // 6. GPS temporariamente indisponível
+  const pUnavailable = formatPassengerTrackingStatusMessage({
+    status: 'driver_en_route',
+    isLocationUnavailable: true,
+  });
+  const dWaiting = formatDriverTrackingStatusMessage({
+    status: 'driver_en_route',
+    hasLiveLocation: false,
+    isOnline: true,
+  });
+  const dStandbyOff = formatDriverStandbyLocationStatus({
+    hasLiveLocation: false,
+    backgroundMessage: '',
+  });
+  assert.equal(pUnavailable.detail, PASSENGER_LOCATION_UNAVAILABLE_MESSAGE);
+  assert.equal(dWaiting.detail, DRIVER_WAITING_LOCATION_MESSAGE);
+  assert.equal(dStandbyOff.headline, DRIVER_WAITING_LOCATION_MESSAGE);
+  assertNoJargon(
+    `${pUnavailable.headline} ${pUnavailable.detail} ${dWaiting.detail} ${dStandbyOff.headline} ${dStandbyOff.detail}`
+  );
+
+  // 7. GPS funcionando normalmente em segundo plano (inclusive WebView nativo simulado)
+  const originalWindow = (globalThis as Record<string, unknown>).window;
+  (globalThis as Record<string, unknown>).window = {
+    median: { backgroundLocation: { start: () => {}, stop: () => {} } },
+  };
+  try {
+    const bgNotice = getMedianBackgroundGpsStatusNotice({ backgroundTrackingActive: true });
+    const dStandbyActive = formatDriverStandbyLocationStatus({
+      hasLiveLocation: true,
+      backgroundHeadline: bgNotice.headline,
+      backgroundMessage: bgNotice.message,
+    });
+    assert.equal(bgNotice.isMedianWebView, true);
+    assert.equal(bgNotice.backgroundPluginAvailable, true);
+    assert.equal(dStandbyActive.headline, 'Localização em segundo plano ativa');
+    assertNoJargon(`${dStandbyActive.headline} ${dStandbyActive.detail}`);
+  } finally {
+    (globalThis as Record<string, unknown>).window = originalWindow;
+  }
 });

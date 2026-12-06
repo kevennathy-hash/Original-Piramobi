@@ -39,7 +39,7 @@ export function useGeolocation(watch = false) {
   const requestLocation = useCallback((): Promise<RequestLocationResult> => {
     if (typeof navigator === 'undefined' || !navigator.geolocation) {
       const error =
-        'GPS indisponível neste navegador. Verifique a permissão de localização do aparelho.';
+        'Localização indisponível neste navegador. Verifique a permissão de localização do aparelho.';
       setGeo((prev) => ({
         ...prev,
         source: 'default',
@@ -106,8 +106,8 @@ export function useGeolocation(watch = false) {
         cleanup();
         const error =
           err?.code === 1
-            ? 'Permissão de localização negada. Ative o GPS nas configurações do celular ou navegador.'
-            : 'Não foi possível obter sua localização exata agora. Verifique se o GPS está ligado.';
+            ? 'Permissão de localização negada. Ative a localização nas configurações do aparelho.'
+            : 'Não foi possível obter sua localização agora. Verifique se a localização do aparelho está ativada.';
         setGeo((prev) => ({
           ...prev,
           loading: false,
@@ -196,8 +196,8 @@ export function useGeolocation(watch = false) {
           failureCount: prev.failureCount + 1,
           error:
             err?.code === 1
-              ? 'Permissão GPS negada pelo dispositivo.'
-              : 'Sinal GPS temporariamente instável.',
+              ? 'Permissão de localização negada pelo dispositivo.'
+              : 'Aguardando atualização da localização.',
         }));
       },
       { enableHighAccuracy: true, maximumAge: 8000, timeout: 15000 }

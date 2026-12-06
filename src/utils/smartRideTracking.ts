@@ -513,8 +513,16 @@ export interface StaleLocationState {
   message: string | null;
 }
 
+export const PASSENGER_LOCATION_UNAVAILABLE_MESSAGE =
+  'A localização do motorista está temporariamente indisponível. Aguarde enquanto atualizamos as informações.';
+
+export const DRIVER_WAITING_LOCATION_MESSAGE = 'Aguardando atualização da localização.';
+
+export const BOARDING_CONFIRMATION_WINDOW_MS = 90_000;
+
 /**
- * 5.8 Detects outdated or missing GPS timestamps so passengers never see stale positions as live.
+ * 5.8 Detects outdated or missing location timestamps so passengers never see stale positions as live.
+ * Technical ageSeconds stays available internally/Admin; user-facing copy stays neutral and non-technical.
  */
 export function isTrackingLocationStale(
   updatedAtIso?: string | null,
@@ -525,7 +533,7 @@ export function isTrackingLocationStale(
     return {
       stale: true,
       ageSeconds: null,
-      message: 'Sinal GPS do motorista aguardando primeira atualização.',
+      message: PASSENGER_LOCATION_UNAVAILABLE_MESSAGE,
     };
   }
   const parsed = new Date(updatedAtIso).getTime();
@@ -533,7 +541,7 @@ export function isTrackingLocationStale(
     return {
       stale: true,
       ageSeconds: null,
-      message: 'Horário da última posição GPS indisponível.',
+      message: PASSENGER_LOCATION_UNAVAILABLE_MESSAGE,
     };
   }
   const ageSeconds = Math.max(0, Math.round((nowMs - parsed) / 1000));
@@ -541,7 +549,7 @@ export function isTrackingLocationStale(
     return {
       stale: true,
       ageSeconds,
-      message: `Última localização recebida há ${ageSeconds}s (sinal desatualizado — aguardando nova leitura do GPS).`,
+      message: PASSENGER_LOCATION_UNAVAILABLE_MESSAGE,
     };
   }
   return {
@@ -551,6 +559,9 @@ export function isTrackingLocationStale(
   };
 }
 
+/**
+ * Technical BR timestamp helper used strictly in Admin diagnostics.
+ */
 export function formatLastGpsUpdateBR(iso?: string | null): string {
   if (!iso) return 'Aguardando GPS';
   const d = new Date(iso);
@@ -563,53 +574,61 @@ export function formatLastGpsUpdateBR(iso?: string | null): string {
 }
 
 /**
- * 5.8 Exact suggested status messages for the Passenger live tracking card.
+ * Centralized professional, non-technical status messages for the Passenger live tracking card.
  */
 export function formatPassengerTrackingStatusMessage(params: {
   status: RideStatus;
   etaMinutes?: number | null;
   etaAvailable?: boolean;
   distanceMeters?: number | null;
+  isLocationUnavailable?: boolean;
 }): { headline: string; detail: string } {
-  const { status, etaMinutes = null, etaAvailable = false, distanceMeters = null } = params;
+  const {
+    status,
+    etaMinutes = null,
+    etaAvailable = false,
+    isLocationUnavailable = false,
+  } = params;
+
+  const validEta =
+    etaAvailable && typeof etaMinutes === 'number' && Number.isFinite(etaMinutes) && etaMinutes > 0
+      ? Math.max(1, Math.round(etaMinutes))
+      : null;
 
   switch (status) {
     case 'accepted':
-      return {
-        headline: 'Sua corrida foi aceita!',
-        detail: 'O motorista está iniciando o deslocamento até o ponto de embarque.',
-      };
     case 'driver_en_route':
     case 'driver_arriving':
       return {
-        headline: 'Seu motorista está a caminho.',
-        detail:
-          etaAvailable && typeof etaMinutes === 'number' && etaMinutes > 0
-            ? `Previsão real por rota: ~${Math.max(1, Math.round(etaMinutes))} min`
-            : typeof distanceMeters === 'number'
-              ? `Distância aproximada em linha reta: ${distanceMeters >= 1000 ? `${(distanceMeters / 1000).toFixed(1)} km` : `${distanceMeters} m`}`
-              : 'Tempo estimado indisponível no momento; acompanhando deslocamento por GPS.',
+        headline: 'Seu motorista está a caminho do local de embarque.',
+        detail: isLocationUnavailable
+          ? PASSENGER_LOCATION_UNAVAILABLE_MESSAGE
+          : validEta !== null
+            ? `Previsão de chegada: ~${validEta} min.`
+            : 'Acompanhe o trajeto pelo mapa.',
       };
     case 'driver_nearby':
       return {
-        headline: 'Seu motorista está próximo!',
-        detail:
-          typeof distanceMeters === 'number'
-            ? `A aproximadamente ${distanceMeters} m do ponto de embarque.`
+        headline: 'Seu motorista está chegando. Fique atento ao local de embarque.',
+        detail: isLocationUnavailable
+          ? PASSENGER_LOCATION_UNAVAILABLE_MESSAGE
+          : validEta !== null
+            ? `Previsão de chegada: ~${validEta} min.`
             : 'Prepare-se para o embarque.',
       };
     case 'driver_arrived':
       return {
-        headline: 'Seu motorista chegou ao local.',
+        headline: 'Seu motorista chegou ao local de embarque.',
         detail: 'Encontre o motorista no ponto de embarque informado.',
       };
     case 'in_progress':
       return {
-        headline: 'Sua corrida está em andamento.',
-        detail:
-          etaAvailable && typeof etaMinutes === 'number' && etaMinutes > 0
-            ? `Chegada estimada ao destino em ~${Math.max(1, Math.round(etaMinutes))} min`
-            : 'Seguindo para o destino informado.',
+        headline: 'Boa viagem! Você está a caminho do seu destino.',
+        detail: isLocationUnavailable
+          ? PASSENGER_LOCATION_UNAVAILABLE_MESSAGE
+          : validEta !== null
+            ? `Chegada prevista ao destino em ~${validEta} min.`
+            : 'Aproveite sua viagem com o PiraMobi.',
       };
     case 'completed':
       return {
@@ -618,10 +637,114 @@ export function formatPassengerTrackingStatusMessage(params: {
       };
     default:
       return {
-        headline: 'Acompanhando solicitação',
-        detail: 'Procurando motorista disponível próximo a você.',
+        headline: 'Procurando motorista disponível.',
+        detail: 'Aguarde enquanto conectamos você a um motorista próximo.',
       };
   }
+}
+
+/**
+ * Centralized professional, non-technical status messages for the Driver active ride card.
+ */
+export function formatDriverTrackingStatusMessage(params: {
+  status: RideStatus;
+  hasLiveLocation?: boolean;
+  isOnline?: boolean;
+  startedAtIso?: string | null;
+  nowMs?: number;
+  justBoarded?: boolean;
+}): { headline: string; detail: string; isWaitingLocation: boolean } {
+  const {
+    status,
+    hasLiveLocation = true,
+    isOnline = true,
+    startedAtIso = null,
+    nowMs = Date.now(),
+    justBoarded,
+  } = params;
+
+  const isWaitingLocation = !hasLiveLocation;
+
+  switch (status) {
+    case 'accepted':
+    case 'driver_en_route':
+    case 'driver_arriving':
+      return {
+        headline: 'Navegue até o endereço de embarque do passageiro.',
+        detail: !isOnline
+          ? 'Modo offline ativo. A rota salva continua disponível na tela.'
+          : isWaitingLocation
+            ? DRIVER_WAITING_LOCATION_MESSAGE
+            : 'Siga o trajeto indicado no mapa até o ponto de encontro.',
+        isWaitingLocation,
+      };
+    case 'driver_nearby':
+      return {
+        headline: 'Você está próximo do passageiro.',
+        detail: !isOnline
+          ? 'Modo offline ativo. A rota salva continua disponível na tela.'
+          : isWaitingLocation
+            ? DRIVER_WAITING_LOCATION_MESSAGE
+            : 'Aproxime-se do ponto de embarque informado.',
+        isWaitingLocation,
+      };
+    case 'driver_arrived':
+      return {
+        headline: 'Você chegou ao local de embarque.',
+        detail: 'Aguarde o passageiro e confirme o embarque ao iniciar a viagem.',
+        isWaitingLocation: false,
+      };
+    case 'in_progress': {
+      const startedMs = startedAtIso ? new Date(startedAtIso).getTime() : NaN;
+      const withinBoardingWindow =
+        typeof justBoarded === 'boolean'
+          ? justBoarded
+          : Number.isNaN(startedMs) || Math.max(0, nowMs - startedMs) <= BOARDING_CONFIRMATION_WINDOW_MS;
+
+      return {
+        headline: withinBoardingWindow
+          ? 'Embarque confirmado. Siga para o destino.'
+          : 'Viagem em andamento.',
+        detail: !isOnline
+          ? 'Modo offline ativo. Siga a rota salva até o destino.'
+          : isWaitingLocation
+            ? DRIVER_WAITING_LOCATION_MESSAGE
+            : withinBoardingWindow
+              ? 'Viagem em andamento.'
+              : 'Siga a rota até o endereço de destino.',
+        isWaitingLocation,
+      };
+    }
+    case 'completed':
+      return {
+        headline: 'Corrida concluída.',
+        detail: 'A viagem foi finalizada com sucesso.',
+        isWaitingLocation: false,
+      };
+    default:
+      return {
+        headline: DRIVER_WAITING_LOCATION_MESSAGE,
+        detail: 'Acompanhando informações da corrida.',
+        isWaitingLocation: true,
+      };
+  }
+}
+
+export function formatDriverStandbyLocationStatus(params: {
+  hasLiveLocation: boolean;
+  backgroundHeadline?: string;
+  backgroundMessage: string;
+}): { headline: string; detail: string } {
+  if (!params.hasLiveLocation) {
+    return {
+      headline: DRIVER_WAITING_LOCATION_MESSAGE,
+      detail: 'Ative a localização do dispositivo para acompanhar sua posição no mapa.',
+    };
+  }
+  return {
+    headline: params.backgroundHeadline || 'Localização ativa',
+    detail: params.backgroundMessage,
+  };
 }
 
 export interface TrackingConsumptionReport {

@@ -424,7 +424,45 @@ export function canPassengerCancelBooking(
   return { allowed: true };
 }
 
-function extractScheduledErrorText(error: unknown): string {
+export interface ScheduledDiagnosticMeta {
+  action: ScheduledActionKind;
+  stage: string;
+  code?: string;
+  path?: string;
+  originalMessage?: string;
+}
+
+export class ScheduledDiagnosticError extends Error {
+  readonly code?: string;
+  readonly stage: string;
+  readonly path?: string;
+  readonly action: ScheduledActionKind;
+  readonly originalMessage?: string;
+  readonly alreadyFormatted = true;
+
+  constructor(message: string, meta: ScheduledDiagnosticMeta) {
+    super(message);
+    this.name = 'ScheduledDiagnosticError';
+    this.code = meta.code;
+    this.stage = meta.stage;
+    this.path = meta.path;
+    this.action = meta.action;
+    this.originalMessage = meta.originalMessage;
+  }
+}
+
+export function isScheduledDiagnosticError(error: unknown): error is ScheduledDiagnosticError {
+  return (
+    error instanceof ScheduledDiagnosticError ||
+    (typeof error === 'object' &&
+      error !== null &&
+      'alreadyFormatted' in error &&
+      (error as { alreadyFormatted?: unknown }).alreadyFormatted === true &&
+      error instanceof Error)
+  );
+}
+
+function extractScheduledRawMessage(error: unknown): string {
   if (!error) return '';
   if (typeof error === 'string') return error;
   if (error instanceof Error) {
@@ -433,39 +471,65 @@ function extractScheduledErrorText(error: unknown): string {
       try {
         const parsed = JSON.parse(msg) as { error?: unknown };
         if (typeof parsed.error === 'string') {
-          return `${parsed.error} ${msg}`;
+          return parsed.error;
         }
       } catch {
         // Ignore invalid JSON wrapper
       }
     }
-    const code = (error as Error & { code?: unknown }).code;
-    return typeof code === 'string' ? `${code} ${msg}` : msg;
+    return msg;
   }
   if (typeof error === 'object' && error !== null) {
-    const obj = error as { code?: unknown; message?: unknown; error?: unknown };
-    return [obj.code, obj.message, obj.error].filter(Boolean).join(' ');
+    const obj = error as { message?: unknown; error?: unknown };
+    return String(obj.message || obj.error || '');
   }
   return String(error);
 }
 
-export type ScheduledActionKind =
-  | 'reserve'
-  | 'cancel_booking'
-  | 'cancel_trip'
-  | 'start_trip'
-  | 'complete_trip'
-  | 'chat';
+export function extractFirebaseErrorCode(error: unknown): string | undefined {
+  if (!error) return undefined;
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    const rawCode = (error as { code?: unknown }).code;
+    if (typeof rawCode === 'string' && rawCode.trim()) {
+      return rawCode.trim();
+    }
+  }
+  const msg = extractScheduledRawMessage(error);
+  const codeMatch = /\((?:firestore\/|auth\/)?([a-z0-9-]+)\)/i.exec(msg);
+  if (codeMatch?.[1]) {
+    return codeMatch[1].toLowerCase();
+  }
+  const lower = msg.toLowerCase();
+  if (lower.includes('missing or insufficient permissions') || lower.includes('permission-denied') || lower.includes('permission_denied')) {
+    return 'permission-denied';
+  }
+  if (lower.includes('unauthenticated')) return 'unauthenticated';
+  if (lower.includes('failed-precondition')) return 'failed-precondition';
+  if (lower.includes('aborted')) return 'aborted';
+  if (lower.includes('not-found')) return 'not-found';
+  if (lower.includes('unavailable') || lower.includes('offline')) return 'unavailable';
+  if (lower.includes('deadline-exceeded') || lower.includes('timeout')) return 'deadline-exceeded';
+  return undefined;
+}
 
-/**
- * Formats Firestore / permission / network errors from Viagens Agendadas
- * into clear Brazilian Portuguese messages without ever exposing raw JSON or Firebase errors.
- */
-export function formatScheduledActionErrorBR(
+export function buildScheduledDiagnosticTag(meta: {
+  code?: string;
+  stage?: string;
+  path?: string;
+}): string {
+  const parts: string[] = [];
+  if (meta.code) parts.push(`código: ${meta.code}`);
+  if (meta.stage) parts.push(`etapa: ${meta.stage}`);
+  if (meta.path) parts.push(`doc: ${meta.path}`);
+  return parts.length > 0 ? `[${parts.join(' | ')}]` : '';
+}
+
+function resolveBaseScheduledActionErrorBR(
   error: unknown,
-  action: ScheduledActionKind = 'cancel_booking'
+  action: ScheduledActionKind,
+  code?: string
 ): string {
-  const raw = extractScheduledErrorText(error).toLowerCase();
+  const raw = `${code || ''} ${extractScheduledRawMessage(error)}`.toLowerCase();
 
   if (
     raw.includes('offline') ||
@@ -478,13 +542,17 @@ export function formatScheduledActionErrorBR(
     return 'Sem conexão estável com a internet no momento. Verifique seu sinal e tente novamente.';
   }
 
+  if (raw.includes('unauthenticated')) {
+    return 'Sua sessão expirou no servidor. Faça login novamente e tente de novo.';
+  }
+
   if (
     raw.includes('permission-denied') ||
     raw.includes('permission_denied') ||
     raw.includes('insufficient permissions')
   ) {
     if (action === 'cancel_booking') {
-      return 'Não foi possível cancelar esta reserva agora. Verifique se a viagem já saiu, foi cancelada ou atualize sua sessão e tente novamente.';
+      return 'Não foi possível cancelar esta reserva no servidor. Verifique se a viagem já saiu, foi cancelada ou atualize sua sessão e tente novamente.';
     }
     if (action === 'cancel_trip') {
       return 'Não foi possível cancelar esta viagem no servidor. Verifique se você está autenticado como motorista responsável ou atualize a página.';
@@ -505,8 +573,9 @@ export function formatScheduledActionErrorBR(
     return 'Esta viagem foi atualizada recentemente. Recarregue os detalhes e tente novamente.';
   }
 
-  if (error instanceof Error && error.message && !error.message.trim().startsWith('{')) {
-    return error.message;
+  const rawMsg = extractScheduledRawMessage(error).trim();
+  if (rawMsg && !rawMsg.startsWith('{') && !rawMsg.toLowerCase().includes('firebaseerror:')) {
+    return rawMsg;
   }
 
   if (action === 'cancel_booking') {
@@ -522,6 +591,77 @@ export function formatScheduledActionErrorBR(
     return 'Não foi possível enviar a mensagem no chat.';
   }
   return 'Não foi possível atualizar a viagem agendada.';
+}
+
+export function createScheduledDiagnosticError(params: {
+  error: unknown;
+  action: ScheduledActionKind;
+  stage: string;
+  path?: string;
+  userMessageOverride?: string;
+}): ScheduledDiagnosticError {
+  if (isScheduledDiagnosticError(params.error)) {
+    return params.error;
+  }
+  const code = extractFirebaseErrorCode(params.error);
+  const originalMessage = extractScheduledRawMessage(params.error) || undefined;
+  const baseMessage =
+    params.userMessageOverride ||
+    resolveBaseScheduledActionErrorBR(params.error, params.action, code);
+  const tag = buildScheduledDiagnosticTag({
+    code,
+    stage: params.stage,
+    path: params.path,
+  });
+  const finalMessage =
+    tag && !baseMessage.includes('[código:') && !baseMessage.includes('[etapa:')
+      ? `${baseMessage} ${tag}`
+      : baseMessage;
+
+  return new ScheduledDiagnosticError(finalMessage, {
+    action: params.action,
+    stage: params.stage,
+    code,
+    path: params.path,
+    originalMessage,
+  });
+}
+
+export type ScheduledActionKind =
+  | 'reserve'
+  | 'cancel_booking'
+  | 'cancel_trip'
+  | 'start_trip'
+  | 'complete_trip'
+  | 'chat';
+
+/**
+ * Formats Firestore / permission / network errors from Viagens Agendadas
+ * into clear Brazilian Portuguese messages while preserving non-PII diagnostic metadata
+ * (code, stage, path) and preventing double-masking of already-classified errors.
+ */
+export function formatScheduledActionErrorBR(
+  error: unknown,
+  action: ScheduledActionKind = 'cancel_booking'
+): string {
+  if (isScheduledDiagnosticError(error)) {
+    return error.message;
+  }
+
+  const rawMsg = extractScheduledRawMessage(error).trim();
+  if (rawMsg && (rawMsg.includes('[código:') || rawMsg.includes('[etapa:'))) {
+    return rawMsg;
+  }
+
+  const code = extractFirebaseErrorCode(error);
+  const baseMessage = resolveBaseScheduledActionErrorBR(error, action, code);
+
+  if (code && !baseMessage.includes(code)) {
+    const tag = buildScheduledDiagnosticTag({ code });
+    return tag ? `${baseMessage} ${tag}` : baseMessage;
+  }
+
+  return baseMessage;
 }
 
 export interface ScheduledTripSearchFilter {
@@ -659,6 +799,45 @@ function parseIsoMs(iso?: string | null): number | null {
 }
 
 /**
+ * Computes the exact 24h retention expiration timestamp (ms) when a scheduled trip
+ * transitions to `expired`. Always anchors to `departureTimestamp + 24h` so opening
+ * the app days later NEVER postpones deletion by another 24 hours.
+ */
+export function computeTripExpirationHistoryMs(
+  departureTimestamp?: number | null,
+  nowMs = Date.now()
+): number {
+  if (typeof departureTimestamp === 'number' && Number.isFinite(departureTimestamp) && departureTimestamp > 0) {
+    return departureTimestamp + SCHEDULED_HISTORY_RETENTION_MS;
+  }
+  return nowMs + SCHEDULED_HISTORY_RETENTION_MS;
+}
+
+/**
+ * Returns true if an `expired` trip is missing `historyExpiresAt`/`ttlDeleteAt` or carries a
+ * stale future timestamp shifted beyond `departureTimestamp + 24h` (caused by earlier Date.now()+24h writes).
+ */
+export function isScheduledTripHistoryStaleRepairNeeded(
+  trip: Pick<
+    ScheduledTrip,
+    'status' | 'departureTimestamp' | 'historyExpiresAt' | 'ttlDeleteAt'
+  >
+): boolean {
+  if (trip.status !== 'expired') return false;
+  if (!Number.isFinite(trip.departureTimestamp) || trip.departureTimestamp <= 0) return false;
+  const expectedMs = computeTripExpirationHistoryMs(trip.departureTimestamp);
+  const storedHistoryMs = parseIsoMs(trip.historyExpiresAt);
+  const storedTtlMs = parseIsoMs(trip.ttlDeleteAt);
+  if (storedHistoryMs === null || storedHistoryMs > expectedMs + 60_000) {
+    return true;
+  }
+  if (storedTtlMs === null || storedTtlMs > expectedMs + 60_000) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * Resolves the exact timestamp (ms) at which a terminal/expired scheduled trip
  * reaches its 24-hour cleanup threshold.
  * Returns null for active/future trips so they are NEVER deleted prematurely.
@@ -674,6 +853,7 @@ export function resolveScheduledTripCleanupAtMs(
     | 'completedAt'
     | 'updatedAt'
     | 'historyExpiresAt'
+    | 'ttlDeleteAt'
   >,
   nowMs = Date.now()
 ): number | null {
@@ -682,23 +862,28 @@ export function resolveScheduledTripCleanupAtMs(
   }
 
   const historyExpMs = parseIsoMs(trip.historyExpiresAt);
+  const ttlMs = parseIsoMs(trip.ttlDeleteAt);
+  const minStoredExpiryMs =
+    historyExpMs !== null && ttlMs !== null
+      ? Math.min(historyExpMs, ttlMs)
+      : historyExpMs ?? ttlMs;
 
   if (trip.status === 'cancelled') {
     const cancelledMs = parseIsoMs(trip.cancelledAt) ?? parseIsoMs(trip.updatedAt);
     const derived = cancelledMs !== null ? cancelledMs + SCHEDULED_HISTORY_RETENTION_MS : null;
-    if (historyExpMs !== null && derived !== null) {
-      return Math.min(historyExpMs, derived);
+    if (minStoredExpiryMs !== null && derived !== null) {
+      return Math.min(minStoredExpiryMs, derived);
     }
-    return historyExpMs ?? derived;
+    return minStoredExpiryMs ?? derived;
   }
 
   if (trip.status === 'completed') {
     const completedMs = parseIsoMs(trip.completedAt) ?? parseIsoMs(trip.updatedAt);
     const derived = completedMs !== null ? completedMs + SCHEDULED_HISTORY_RETENTION_MS : null;
-    if (historyExpMs !== null && derived !== null) {
-      return Math.min(historyExpMs, derived);
+    if (minStoredExpiryMs !== null && derived !== null) {
+      return Math.min(minStoredExpiryMs, derived);
     }
-    return historyExpMs ?? derived;
+    return minStoredExpiryMs ?? derived;
   }
 
   const effective = resolveEffectiveScheduledTripStatus(trip, nowMs);
@@ -711,10 +896,10 @@ export function resolveScheduledTripCleanupAtMs(
       ? trip.departureTimestamp + SCHEDULED_HISTORY_RETENTION_MS
       : null;
 
-  if (historyExpMs !== null && departureExpiryMs !== null) {
-    return Math.min(historyExpMs, departureExpiryMs);
+  if (minStoredExpiryMs !== null && departureExpiryMs !== null) {
+    return Math.min(minStoredExpiryMs, departureExpiryMs);
   }
-  return departureExpiryMs ?? historyExpMs;
+  return departureExpiryMs ?? minStoredExpiryMs;
 }
 
 /**
@@ -735,6 +920,7 @@ export function isScheduledTripEligibleFor24hDeletion(
     | 'completedAt'
     | 'updatedAt'
     | 'historyExpiresAt'
+    | 'ttlDeleteAt'
   >,
   bookingsForTrip: Pick<ScheduledTripBooking, 'status'>[] = [],
   nowMs = Date.now()

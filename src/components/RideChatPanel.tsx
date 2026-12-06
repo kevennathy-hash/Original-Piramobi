@@ -18,6 +18,8 @@ interface RideChatPanelProps {
   currentUserRole: 'passenger' | 'driver';
   messages: RideChatMessage[];
   onSendMessage: (ride: Ride, text: string) => Promise<void>;
+  openSignal?: { rideId: string; seq: number } | null;
+  onConsumeOpenSignal?: () => void;
 }
 
 export function RideChatPanel({
@@ -26,6 +28,8 @@ export function RideChatPanel({
   currentUserRole,
   messages,
   onSendMessage,
+  openSignal = null,
+  onConsumeOpenSignal,
 }: RideChatPanelProps) {
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState('');
@@ -58,6 +62,14 @@ export function RideChatPanel({
   }, [open, rideMessages, currentUserId, lastReadAtMs]);
 
   const lastMessage = rideMessages[rideMessages.length - 1] || null;
+
+  useEffect(() => {
+    if (!openSignal) return;
+    if (openSignal.rideId === ride.id && chatAvailable) {
+      setOpen(true);
+    }
+    onConsumeOpenSignal?.();
+  }, [openSignal?.seq, openSignal?.rideId, ride.id, chatAvailable]);
 
   // Mark messages as read whenever modal is open or new messages arrive while open
   useEffect(() => {

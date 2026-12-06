@@ -104,7 +104,6 @@ import {
   isCompletionSummaryVisibleOnHome,
 } from '../../utils/rideTracking';
 import {
-  formatLastGpsUpdateBR,
   formatPassengerTrackingStatusMessage,
   isTrackingLocationStale,
 } from '../../utils/smartRideTracking';
@@ -196,6 +195,8 @@ interface PassengerWorkspaceProps {
   } | null;
   onConsumeScheduledFocus?: () => void;
   onOpenScheduledNotification?: (notif: AppNotification) => void;
+  rideChatFocusSignal?: { rideId: string; seq: number } | null;
+  onConsumeRideChatFocus?: () => void;
   theme?: AppTheme;
   onToggleTheme?: () => void;
   onLogout?: () => Promise<void> | void;
@@ -430,6 +431,8 @@ export function PassengerWorkspace({
   scheduledFocusSignal = null,
   onConsumeScheduledFocus,
   onOpenScheduledNotification,
+  rideChatFocusSignal = null,
+  onConsumeRideChatFocus,
   theme,
   onToggleTheme,
   onLogout,
@@ -874,6 +877,12 @@ export function PassengerWorkspace({
     matchedLiveTracking,
   ]);
 
+  const isLocationUnavailableForRide = Boolean(
+    isTrackedActiveRide &&
+      staleGpsState.stale &&
+      activeRide?.status !== 'driver_arrived'
+  );
+
   const trackingStatusCopy = useMemo(() => {
     if (!activeRide) {
       return { headline: '', detail: '' };
@@ -883,8 +892,9 @@ export function PassengerWorkspace({
       etaMinutes: realTrackingEtaMinutes,
       etaAvailable: Boolean(realTrackingEtaMinutes !== null && realTrackingEtaMinutes > 0),
       distanceMeters: liveApproachDistanceMeters,
+      isLocationUnavailable: isLocationUnavailableForRide,
     });
-  }, [activeRide, realTrackingEtaMinutes, liveApproachDistanceMeters]);
+  }, [activeRide, realTrackingEtaMinutes, liveApproachDistanceMeters, isLocationUnavailableForRide]);
 
   const estimatedDistanceKm = useMemo(() => {
     if (!destCoords) return null;
@@ -1247,16 +1257,18 @@ export function PassengerWorkspace({
                     <h2 className="font-display text-xl font-bold mt-0.5">
                       {RIDE_STATUS_LABELS[activeRide.status]}
                     </h2>
-                    <p className="text-sm pm-text-muted mt-1">
-                      {RIDE_STATUS_DESCRIPTIONS[activeRide.status]}
-                    </p>
+                    {!isTrackedActiveRide && (
+                      <p className="text-sm pm-text-muted mt-1">
+                        {RIDE_STATUS_DESCRIPTIONS[activeRide.status]}
+                      </p>
+                    )}
                   </div>
                   <span className="font-mono text-base font-bold tabular-nums whitespace-nowrap">
                     {formatBRL(activeRide.finalPrice ?? activeRide.estimatedPrice)}
                   </span>
                 </div>
 
-                {/* Automated Live GPS Tracking Banner with Timestamp & Stale Warning */}
+                {/* Live Ride Status Banner (Non-Technical Passenger Copy) */}
                 <div
                   data-testid="passenger-auto-approach-banner"
                   className="p-3.5 rounded-xl bg-[#2563EB]/10 border border-[#2563EB]/30 space-y-2 text-xs"
@@ -1267,25 +1279,15 @@ export function PassengerWorkspace({
                       <p className="font-bold text-[#2563EB] dark:text-blue-300">
                         {trackingStatusCopy.headline}
                       </p>
-                      <p className="text-[var(--pm-text)] font-medium leading-relaxed">
-                        {trackingStatusCopy.detail}
-                      </p>
-                      {isTrackedActiveRide && (
-                        <p className="text-[11px] pm-text-muted pt-0.5 tabular-nums">
-                          Última atualização GPS:{' '}
-                          <strong className="text-[var(--pm-text)]">
-                            {formatLastGpsUpdateBR(lastGpsUpdatedAtIso)}
-                          </strong>
-                          {realTrackingEtaMinutes === null &&
-                            activeRide.status !== 'driver_arrived' && (
-                              <> · Previsão de rota indisponível no momento</>
-                            )}
+                      {!isLocationUnavailableForRide && (
+                        <p className="text-[var(--pm-text)] font-medium leading-relaxed">
+                          {trackingStatusCopy.detail}
                         </p>
                       )}
                     </div>
                   </div>
 
-                  {isTrackedActiveRide && staleGpsState.stale && staleGpsState.message && (
+                  {isLocationUnavailableForRide && staleGpsState.message && (
                     <div
                       data-testid="passenger-stale-gps-warning"
                       role="status"
@@ -1431,6 +1433,8 @@ export function PassengerWorkspace({
                     currentUserRole="passenger"
                     messages={chatMessages}
                     onSendMessage={onSendChatMessage}
+                    openSignal={rideChatFocusSignal}
+                    onConsumeOpenSignal={onConsumeRideChatFocus}
                   />
                 )}
 
@@ -1574,7 +1578,7 @@ export function PassengerWorkspace({
                         onClick={handleUseCurrentGpsAsOrigin}
                         className="text-xs font-semibold text-[#2563EB] dark:text-blue-400 hover:underline disabled:opacity-60"
                       >
-                        {geo.loading ? 'Buscando GPS...' : 'Usar meu GPS'}
+                        {geo.loading ? 'Localizando...' : 'Usar localização atual'}
                       </button>
                     </div>
                     <div className="grid grid-cols-12 gap-2">

@@ -1277,11 +1277,11 @@ export function OpenStreetMapView({
             <button
               type="button"
               onClick={onRequestGps}
-              aria-label="Centralizar na minha localização GPS"
+              aria-label="Centralizar na minha localização"
               className="min-h-[40px] px-3 rounded-xl bg-white/95 dark:bg-[#0F172A]/92 backdrop-blur-md border border-slate-900/12 dark:border-slate-700 text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5 shadow-md hover:bg-slate-100 dark:hover:bg-[#162133] transition-colors whitespace-nowrap"
             >
               <Crosshair className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0" />
-              <span>{gpsSource === 'gps' ? 'GPS ativo' : 'Usar GPS'}</span>
+              <span>{gpsSource === 'gps' ? 'Minha localização' : 'Localizar'}</span>
             </button>
           )
         )}

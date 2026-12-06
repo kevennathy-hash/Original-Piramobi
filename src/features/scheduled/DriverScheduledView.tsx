@@ -174,19 +174,38 @@ export function DriverScheduledView({
     [chats, user.uid]
   );
 
-  // Deep-link from header notification bell
+  // Deep-link from header notification bell or push click
   useEffect(() => {
     if (!focusSignal) return;
+    setActionError(null);
     if (focusSignal.chatId) {
       setSubTab('trips');
-      if (focusSignal.tripId) setSelectedTripId(focusSignal.tripId);
-      setActiveChatId(focusSignal.chatId);
+      const targetChat = chats.find(
+        (c) => c.id === focusSignal.chatId && c.driverId === user.uid
+      );
+      if (targetChat) {
+        setSelectedTripId(targetChat.tripId);
+        setActiveChatId(targetChat.id);
+      } else {
+        setActiveChatId(null);
+        setActionError(
+          'Esta conversa ou viagem agendada já foi encerrada ou removida após 24 horas.'
+        );
+      }
       onConsumeFocusSignal?.();
       return;
     }
     if (focusSignal.tripId) {
       setSubTab('trips');
-      setSelectedTripId(focusSignal.tripId);
+      const targetTrip = myTrips.find((t) => t.id === focusSignal.tripId);
+      if (targetTrip) {
+        setSelectedTripId(targetTrip.id);
+      } else {
+        setSelectedTripId(null);
+        setActionError(
+          'Esta viagem agendada já foi encerrada ou removida após 24 horas.'
+        );
+      }
     }
     onConsumeFocusSignal?.();
   }, [focusSignal?.seq]);
@@ -317,7 +336,9 @@ export function DriverScheduledView({
         'Viagem cancelada. Todos os passageiros com vaga reservada foram notificados.'
       );
     } catch (err) {
-      setCancelError(formatScheduledActionErrorBR(err, 'cancel_trip'));
+      const msg = formatScheduledActionErrorBR(err, 'cancel_trip');
+      console.error('[DriverScheduledView] cancel_trip failed:', { tripId: targetTrip.id, message: msg, err });
+      setCancelError(msg);
     } finally {
       setCancelBusy(false);
     }
@@ -913,7 +934,9 @@ export function DriverScheduledView({
                               await onStartTrip(selectedTrip);
                               setActionFeedback('Viagem iniciada! Passageiros notificados.');
                             } catch (err) {
-                              setActionError(formatScheduledActionErrorBR(err, 'start_trip'));
+                              const msg = formatScheduledActionErrorBR(err, 'start_trip');
+                              console.error('[DriverScheduledView] start_trip failed:', { tripId: selectedTrip.id, message: msg, err });
+                              setActionError(msg);
                             } finally {
                               setLifecycleBusyId(null);
                             }
@@ -941,7 +964,9 @@ export function DriverScheduledView({
                               'Viagem encerrada e reservas marcadas como concluídas.'
                             );
                           } catch (err) {
-                            setActionError(formatScheduledActionErrorBR(err, 'complete_trip'));
+                            const msg = formatScheduledActionErrorBR(err, 'complete_trip');
+                            console.error('[DriverScheduledView] complete_trip failed:', { tripId: selectedTrip.id, message: msg, err });
+                            setActionError(msg);
                           } finally {
                             setLifecycleBusyId(null);
                           }

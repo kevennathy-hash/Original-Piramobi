@@ -84,7 +84,7 @@ test('resolveCanonicalAppUrl falls back to canonical production workers.dev doma
   );
 });
 
-test('buildOneSignalNotificationPayload sets web_url ONLY and omits top-level url for Median.co in-app launch', () => {
+test('buildOneSignalNotificationPayload sets web_url with deep link ONLY and omits top-level url for Median.co in-app launch', () => {
   const payload = buildOneSignalNotificationPayload({
     appId: 'test-app-id',
     title: 'Nova corrida',
@@ -96,7 +96,37 @@ test('buildOneSignalNotificationPayload sets web_url ONLY and omits top-level ur
   });
 
   assert.equal('url' in payload, false);
-  assert.equal(payload.web_url, DEFAULT_PRODUCTION_APP_URL);
-  assert.equal((payload.data as Record<string, unknown>).targetUrl, DEFAULT_PRODUCTION_APP_URL);
+  assert.ok(String(payload.web_url).startsWith(DEFAULT_PRODUCTION_APP_URL));
+  assert.ok(String(payload.web_url).includes('pm_screen=driver_operation'));
+  assert.ok(String(payload.web_url).includes('rideId=ride_1'));
+
+  const data = payload.data as Record<string, unknown>;
+  assert.equal(data.screen, 'driver_operation');
+  assert.equal(data.userRole, 'driver');
+  assert.equal(data.rideId, 'ride_1');
+  assert.ok(String(data.targetUrl).includes('pm_screen=driver_operation'));
+});
+
+test('buildOneSignalNotificationPayload encodes scheduled trip, booking, and chat IDs into push payload', () => {
+  const payload = buildOneSignalNotificationPayload({
+    appId: 'test-app-id',
+    title: 'Nova mensagem agendada',
+    body: 'Estou no ponto de encontro',
+    targetClause: { include_aliases: { external_id: ['pax_1'] } },
+    canonicalAppUrl: DEFAULT_PRODUCTION_APP_URL,
+    eventType: 'scheduled_trip_chat',
+    tripId: 'sch_55',
+    bookingId: 'sch_55__pax_1',
+    chatId: 'schc_55__pax_1',
+    userRole: 'passenger',
+  });
+
+  const data = payload.data as Record<string, unknown>;
+  assert.equal(data.screen, 'scheduled_chat');
+  assert.equal(data.tripId, 'sch_55');
+  assert.equal(data.bookingId, 'sch_55__pax_1');
+  assert.equal(data.chatId, 'schc_55__pax_1');
+  assert.equal(data.userRole, 'passenger');
+  assert.ok(String(payload.web_url).includes('chatId=schc_55__pax_1'));
 });
 
