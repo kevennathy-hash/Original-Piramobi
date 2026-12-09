@@ -13,6 +13,10 @@ import {
   type ServerMonitoringEnv,
 } from '../src/services/cloudMonitoringServer';
 import {
+  runScheduledTripReconciliation,
+  type ScheduledAutomationEnv,
+} from '../src/services/scheduledAutomationServer';
+import {
   buildExpoPushMessages,
   EXPO_PUSH_API_URL,
   parseExpoPushTickets,
@@ -30,7 +34,7 @@ import {
 } from '../src/utils/driverFinance';
 import { evaluateOneSignalPushAuthPolicy } from '../src/utils/securityPrivacy';
 
-interface WorkerEnv extends ServerMonitoringEnv {
+interface WorkerEnv extends ServerMonitoringEnv, ScheduledAutomationEnv {
   ASSETS: {
     fetch(request: Request): Promise<Response>;
   };
@@ -407,10 +411,28 @@ export default {
       return handleExpoPushSend(request, env);
     }
 
+    if (url.pathname === '/api/scheduled-trips/reconcile' && request.method === 'POST') {
+      const authResult = await verifyFirebaseUserBearer(
+        request.headers.get('Authorization'),
+        env.FIREBASE_WEB_API_KEY
+      );
+      if (!authResult.ok) {
+        return jsonResponse({ ok: false, error: authResult.error }, authResult.status);
+      }
+      const summary = await runScheduledTripReconciliation(env);
+      return jsonResponse(summary as unknown as Record<string, unknown>, 200);
+    }
+
     if (url.pathname === '/api/onesignal/send' && request.method === 'POST') {
       return handleOneSignalSend(request, env);
     }
 
     return env.ASSETS.fetch(request);
+  },
+
+  async scheduled(_controller: unknown, env: WorkerEnv): Promise<void> {
+    await runScheduledTripReconciliation(env).catch((err) => {
+      console.error('[PiraMobi Worker Cron Scheduled Error]', err);
+    });
   },
 };

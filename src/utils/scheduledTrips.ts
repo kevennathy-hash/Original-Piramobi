@@ -14,12 +14,24 @@ export const MAX_SCHEDULE_HORIZON_DAYS = 7;
 export const MAX_SCHEDULE_HORIZON_MS = MAX_SCHEDULE_HORIZON_DAYS * 24 * 60 * 60 * 1000;
 export const SCHEDULED_HISTORY_RETENTION_MS = 24 * 60 * 60 * 1000;
 
+export const AMERICA_FORTALEZA_TIMEZONE = 'America/Fortaleza';
+// Brazil ended DST in 2019; America/Fortaleza is permanently UTC-03:00.
+export const AMERICA_FORTALEZA_OFFSET_HOURS = -3;
+export const AMERICA_FORTALEZA_OFFSET_MS = AMERICA_FORTALEZA_OFFSET_HOURS * 60 * 60 * 1000;
+
+export const MANDATORY_BOOKING_CUTOFF_NOTICE =
+  'IMPORTANTE: As reservas desta viagem podem ser realizadas somente até o horário de partida. Após esse horário, as reservas serão encerradas automaticamente.';
+
+export const DRIVER_COMPLETE_TRIP_CONFIRM_TEXT =
+  'Deseja realmente finalizar esta viagem? Confirme somente se o percurso já foi concluído.';
+
 export const SCHEDULED_TRIP_STATUS_LABELS: Record<ScheduledTripStatus, string> = {
-  available: 'Disponível',
-  partially_reserved: 'Parcialmente reservada',
-  full: 'Lotada',
+  available: 'Publicada · Disponível',
+  partially_reserved: 'Publicada · Parcialmente reservada',
+  full: 'Publicada · Lotada',
+  reservations_closed: 'Reservas encerradas',
   in_progress: 'Em andamento',
-  completed: 'Encerrada',
+  completed: 'Finalizada',
   cancelled: 'Cancelada',
   expired: 'Expirada',
 };
@@ -67,12 +79,46 @@ export function formatScheduledDateBR(dateStr: string): string {
   return `${match[3]}/${match[2]}/${match[1]}`;
 }
 
+export function toFortalezaDateParts(nowMs = Date.now()): {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+  dateStr: string;
+  timeStr: string;
+} {
+  const shifted = new Date(nowMs + AMERICA_FORTALEZA_OFFSET_MS);
+  const year = shifted.getUTCFullYear();
+  const month = shifted.getUTCMonth() + 1;
+  const day = shifted.getUTCDate();
+  const hour = shifted.getUTCHours();
+  const minute = shifted.getUTCMinutes();
+  const second = shifted.getUTCSeconds();
+  const mm = String(month).padStart(2, '0');
+  const dd = String(day).padStart(2, '0');
+  const hh = String(hour).padStart(2, '0');
+  const mi = String(minute).padStart(2, '0');
+  return {
+    year,
+    month,
+    day,
+    hour,
+    minute,
+    second,
+    dateStr: `${year}-${mm}-${dd}`,
+    timeStr: `${hh}:${mi}`,
+  };
+}
+
 export function toLocalDateInputValue(nowMs = Date.now()): string {
-  const d = new Date(nowMs);
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
+  return toFortalezaDateParts(nowMs).dateStr;
+}
+
+export function formatFortalezaDateTimeBR(ms = Date.now()): string {
+  const parts = toFortalezaDateParts(ms);
+  return `${formatScheduledDateBR(parts.dateStr)} às ${parts.timeStr}`;
 }
 
 export function parseDepartureDateTimeMs(dateStr: string, timeStr: string): number | null {
@@ -86,18 +132,19 @@ export function parseDepartureDateTimeMs(dateStr: string, timeStr: string): numb
   const hour = Number(tMatch[1]);
   const minute = Number(tMatch[2]);
 
-  const parsed = new Date(year, month - 1, day, hour, minute, 0, 0);
+  // Validate calendar boundaries strictly in UTC before offsetting UTC-03:00 -> UTC
+  const calendarCheck = new Date(Date.UTC(year, month - 1, day, hour, minute, 0, 0));
   if (
-    parsed.getFullYear() !== year ||
-    parsed.getMonth() !== month - 1 ||
-    parsed.getDate() !== day ||
-    parsed.getHours() !== hour ||
-    parsed.getMinutes() !== minute
+    calendarCheck.getUTCFullYear() !== year ||
+    calendarCheck.getUTCMonth() !== month - 1 ||
+    calendarCheck.getUTCDate() !== day ||
+    calendarCheck.getUTCHours() !== hour ||
+    calendarCheck.getUTCMinutes() !== minute
   ) {
     return null;
   }
 
-  return parsed.getTime();
+  return Date.UTC(year, month - 1, day, hour - AMERICA_FORTALEZA_OFFSET_HOURS, minute, 0, 0);
 }
 
 export function isScheduledTripActiveStatus(status: ScheduledTripStatus): boolean {
@@ -105,27 +152,80 @@ export function isScheduledTripActiveStatus(status: ScheduledTripStatus): boolea
     status === 'available' ||
     status === 'partially_reserved' ||
     status === 'full' ||
+    status === 'reservations_closed' ||
     status === 'in_progress'
   );
 }
 
-export function isScheduledTripExpiredByTime(
+export function isScheduledTripDepartureReached(
   trip: Pick<ScheduledTrip, 'departureTimestamp' | 'status'>,
   nowMs = Date.now()
 ): boolean {
-  if (trip.status === 'expired') return true;
-  if (
-    trip.status === 'in_progress' ||
-    trip.status === 'completed' ||
-    trip.status === 'cancelled'
-  ) {
+  if (trip.status === 'completed' || trip.status === 'cancelled' || trip.status === 'expired') {
     return false;
   }
   return Number.isFinite(trip.departureTimestamp) && nowMs >= trip.departureTimestamp;
 }
 
+export function isScheduledTripReservationsClosed(
+  trip: Pick<ScheduledTrip, 'departureTimestamp' | 'status' | 'reservationsClosed'>,
+  nowMs = Date.now()
+): boolean {
+  if (
+    trip.reservationsClosed === true ||
+    trip.status === 'reservations_closed' ||
+    trip.status === 'in_progress' ||
+    trip.status === 'completed' ||
+    trip.status === 'cancelled' ||
+    trip.status === 'expired'
+  ) {
+    return true;
+  }
+  return Number.isFinite(trip.departureTimestamp) && nowMs >= trip.departureTimestamp;
+}
+
+export function isScheduledTripExpiredByTime(
+  trip: Pick<ScheduledTrip, 'departureTimestamp' | 'status'>,
+  _nowMs = Date.now()
+): boolean {
+  return trip.status === 'expired';
+}
+
+export function deriveScheduledTripStatusFromSeats(params: {
+  availableSeats: number;
+  totalSeats: number;
+  seatStatuses?: Record<string, import('../types').SeatStatus>;
+}): ScheduledTripStatus {
+  if (params.availableSeats <= 0) {
+    return 'full';
+  }
+  if (params.seatStatuses && Object.keys(params.seatStatuses).length > 0) {
+    let hasPassengerOccupancy = false;
+    for (let s = 1; s <= params.totalSeats; s += 1) {
+      const st = params.seatStatuses[String(s)];
+      if (st === 'reserved' || st === 'validated') {
+        hasPassengerOccupancy = true;
+        break;
+      }
+    }
+    return hasPassengerOccupancy ? 'partially_reserved' : 'available';
+  }
+  if (params.availableSeats < params.totalSeats) {
+    return 'partially_reserved';
+  }
+  return 'available';
+}
+
 export function resolveEffectiveScheduledTripStatus(
-  trip: Pick<ScheduledTrip, 'status' | 'availableSeats' | 'totalSeats' | 'departureTimestamp'>,
+  trip: Pick<
+    ScheduledTrip,
+    | 'status'
+    | 'availableSeats'
+    | 'totalSeats'
+    | 'departureTimestamp'
+    | 'seatStatuses'
+    | 'reservationsClosed'
+  >,
   nowMs = Date.now()
 ): ScheduledTripStatus {
   if (
@@ -137,19 +237,217 @@ export function resolveEffectiveScheduledTripStatus(
     return trip.status;
   }
 
-  if (isScheduledTripExpiredByTime(trip, nowMs)) {
-    return 'expired';
+  if (isScheduledTripDepartureReached(trip, nowMs)) {
+    return 'in_progress';
   }
 
-  if (trip.availableSeats <= 0) {
-    return 'full';
+  if (trip.status === 'reservations_closed' || trip.reservationsClosed === true) {
+    return 'reservations_closed';
   }
 
-  if (trip.availableSeats < trip.totalSeats) {
-    return 'partially_reserved';
+  return deriveScheduledTripStatusFromSeats({
+    availableSeats: trip.availableSeats,
+    totalSeats: trip.totalSeats,
+    seatStatuses: trip.seatStatuses,
+  });
+}
+
+export interface ScheduledTripDisplayBadge {
+  primaryLabel:
+    | 'PUBLICADA'
+    | 'RESERVAS ENCERRADAS'
+    | 'EM ANDAMENTO'
+    | 'FINALIZADA'
+    | 'CANCELADA'
+    | 'EXPIRADA';
+  detailLabel: string;
+  isReservationsClosed: boolean;
+  isInProgress: boolean;
+  isTerminal: boolean;
+}
+
+export function getScheduledTripDisplayBadge(
+  trip: Pick<
+    ScheduledTrip,
+    | 'status'
+    | 'availableSeats'
+    | 'totalSeats'
+    | 'departureTimestamp'
+    | 'seatStatuses'
+    | 'reservationsClosed'
+  >,
+  nowMs = Date.now()
+): ScheduledTripDisplayBadge {
+  const effective = resolveEffectiveScheduledTripStatus(trip, nowMs);
+  const closed = isScheduledTripReservationsClosed(trip, nowMs);
+
+  if (effective === 'completed') {
+    return {
+      primaryLabel: 'FINALIZADA',
+      detailLabel: 'Viagem concluída',
+      isReservationsClosed: true,
+      isInProgress: false,
+      isTerminal: true,
+    };
+  }
+  if (effective === 'cancelled') {
+    return {
+      primaryLabel: 'CANCELADA',
+      detailLabel: 'Viagem cancelada',
+      isReservationsClosed: true,
+      isInProgress: false,
+      isTerminal: true,
+    };
+  }
+  if (effective === 'expired') {
+    return {
+      primaryLabel: 'EXPIRADA',
+      detailLabel: 'Horário encerrado',
+      isReservationsClosed: true,
+      isInProgress: false,
+      isTerminal: true,
+    };
+  }
+  if (effective === 'in_progress') {
+    return {
+      primaryLabel: 'EM ANDAMENTO',
+      detailLabel: 'RESERVAS ENCERRADAS',
+      isReservationsClosed: true,
+      isInProgress: true,
+      isTerminal: false,
+    };
+  }
+  if (effective === 'reservations_closed' || closed) {
+    return {
+      primaryLabel: 'RESERVAS ENCERRADAS',
+      detailLabel: 'Sem novas reservas',
+      isReservationsClosed: true,
+      isInProgress: false,
+      isTerminal: false,
+    };
   }
 
-  return 'available';
+  const seatDetail =
+    effective === 'full'
+      ? 'Lotada'
+      : effective === 'partially_reserved'
+        ? 'Parcialmente reservada'
+        : 'Disponível para reservas';
+
+  return {
+    primaryLabel: 'PUBLICADA',
+    detailLabel: seatDetail,
+    isReservationsClosed: false,
+    isInProgress: false,
+    isTerminal: false,
+  };
+}
+
+export function canDriverFinalizeScheduledTrip(
+  trip: Pick<
+    ScheduledTrip,
+    | 'driverId'
+    | 'status'
+    | 'departureDate'
+    | 'departureTimestamp'
+    | 'availableSeats'
+    | 'totalSeats'
+    | 'seatStatuses'
+    | 'reservationsClosed'
+  >,
+  driverId: string,
+  nowMs = Date.now()
+): boolean {
+  if (!driverId || trip.driverId !== driverId) return false;
+  const effective = resolveEffectiveScheduledTripStatus(trip, nowMs);
+  if (effective === 'completed' || effective === 'cancelled' || effective === 'expired') {
+    return false;
+  }
+  if (effective === 'in_progress') {
+    return true;
+  }
+  const todayFortaleza = toLocalDateInputValue(nowMs);
+  return trip.departureDate <= todayFortaleza || isScheduledTripDepartureReached(trip, nowMs);
+}
+
+export function getScheduledTripRelativeDayLabel(
+  departureDate: string,
+  nowMs = Date.now()
+): string {
+  const todayStr = toLocalDateInputValue(nowMs);
+  if (departureDate === todayStr) return 'HOJE';
+  const tomorrowStr = toLocalDateInputValue(nowMs + 24 * 60 * 60 * 1000);
+  if (departureDate === tomorrowStr) return 'AMANHÃ';
+  return formatScheduledDateBR(departureDate);
+}
+
+export function sortScheduledTripsChronologically<
+  T extends { id: string; departureTimestamp: number; createdAt?: string },
+>(trips: T[], _nowMs = Date.now()): T[] {
+  return [...trips].sort((a, b) => {
+    const depDiff = (a.departureTimestamp || 0) - (b.departureTimestamp || 0);
+    if (depDiff !== 0) return depDiff;
+    const createdA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+    const createdB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+    if (createdA !== createdB) return createdA - createdB;
+    return String(a.id).localeCompare(String(b.id));
+  });
+}
+
+export interface DriverScheduledTripSections<T extends ScheduledTrip = ScheduledTrip> {
+  hoje: T[];
+  proximas: T[];
+  emAndamento: T[];
+  finalizadas: T[];
+  canceladas: T[];
+  expiradas: T[];
+}
+
+export function groupDriverScheduledTripsIntoSections<T extends ScheduledTrip>(
+  trips: T[],
+  nowMs = Date.now()
+): DriverScheduledTripSections<T> {
+  const todayStr = toLocalDateInputValue(nowMs);
+  const hoje: T[] = [];
+  const proximas: T[] = [];
+  const emAndamento: T[] = [];
+  const finalizadas: T[] = [];
+  const canceladas: T[] = [];
+  const expiradas: T[] = [];
+
+  for (const trip of trips) {
+    const effective = resolveEffectiveScheduledTripStatus(trip, nowMs);
+    if (effective === 'in_progress') {
+      emAndamento.push(trip);
+    } else if (effective === 'completed') {
+      finalizadas.push(trip);
+    } else if (effective === 'cancelled') {
+      canceladas.push(trip);
+    } else if (effective === 'expired') {
+      expiradas.push(trip);
+    } else if (trip.departureDate <= todayStr) {
+      hoje.push(trip);
+    } else {
+      proximas.push(trip);
+    }
+  }
+
+  return {
+    hoje: sortScheduledTripsChronologically(hoje, nowMs),
+    proximas: sortScheduledTripsChronologically(proximas, nowMs),
+    emAndamento: sortScheduledTripsChronologically(emAndamento, nowMs),
+    finalizadas: [...finalizadas].sort((a, b) => {
+      const finA = a.completedAt ? new Date(a.completedAt).getTime() : a.departureTimestamp;
+      const finB = b.completedAt ? new Date(b.completedAt).getTime() : b.departureTimestamp;
+      return finB - finA;
+    }),
+    canceladas: [...canceladas].sort((a, b) => {
+      const canA = a.cancelledAt ? new Date(a.cancelledAt).getTime() : a.departureTimestamp;
+      const canB = b.cancelledAt ? new Date(b.cancelledAt).getTime() : b.departureTimestamp;
+      return canB - canA;
+    }),
+    expiradas: [...expiradas].sort((a, b) => b.departureTimestamp - a.departureTimestamp),
+  };
 }
 
 export function countDriverActiveScheduledTrips(
@@ -171,6 +469,34 @@ export function countDriverActiveScheduledTrips(
   return count;
 }
 
+export interface ScheduledTripFormValues {
+  vehicleType: '' | 'car' | 'van';
+  originCity: string;
+  destinationCity: string;
+  departureDate: string;
+  departureTime: string;
+  totalSeats: string;
+  pricePerSeat: string;
+  departureLocation: string;
+  description: string;
+  additionalInfo: string;
+}
+
+export function createEmptyScheduledTripFormValues(): ScheduledTripFormValues {
+  return {
+    vehicleType: '',
+    originCity: '',
+    destinationCity: '',
+    departureDate: '',
+    departureTime: '',
+    totalSeats: '',
+    pricePerSeat: '',
+    departureLocation: '',
+    description: '',
+    additionalInfo: '',
+  };
+}
+
 export interface CreateScheduledTripValidationInput {
   driverId: string;
   existingDriverTrips: Pick<
@@ -182,9 +508,11 @@ export interface CreateScheduledTripValidationInput {
   departureDate: string;
   departureTime: string;
   totalSeats: number;
+  availableSeats?: number;
   pricePerSeat: number;
   departureLocation: string;
-  vehicleType?: VehicleCategory;
+  vehicleType?: VehicleCategory | '';
+  requireVehicleSelection?: boolean;
   editingTripId?: string;
   alreadyBookedSeats?: number;
   nowMs?: number;
@@ -253,15 +581,40 @@ export function validateScheduledTripInput(
     };
   }
 
-  const maxSeats = input.vehicleType === 'moto' ? 1 : 8;
+  if (input.requireVehicleSelection && !input.vehicleType) {
+    return {
+      valid: false,
+      error: 'Selecione o tipo de veículo (Carro de passeio ou Van) para configurar os assentos.',
+    };
+  }
+
+  const maxSeats =
+    input.vehicleType === 'moto' ? 1 : input.vehicleType === 'van' ? 15 : 4;
   if (!Number.isInteger(input.totalSeats) || input.totalSeats < 1 || input.totalSeats > maxSeats) {
     return {
       valid: false,
       error:
         input.vehicleType === 'moto'
           ? 'Para viagens de moto, o máximo permitido é 1 vaga.'
-          : 'Informe entre 1 e 8 vagas disponíveis.',
+          : input.vehicleType === 'van'
+            ? 'Para viagens de van, a capacidade configurável é de até 15 assentos.'
+            : 'Para viagens de carro, a capacidade configurável é de até 4 assentos.',
     };
+  }
+
+  if (typeof input.availableSeats === 'number') {
+    if (!Number.isInteger(input.availableSeats) || input.availableSeats < 1) {
+      return {
+        valid: false,
+        error: 'Deixe pelo menos 1 assento disponível para reservas no aplicativo.',
+      };
+    }
+    if (input.availableSeats > input.totalSeats) {
+      return {
+        valid: false,
+        error: 'A quantidade de vagas disponíveis não pode exceder a capacidade do veículo.',
+      };
+    }
   }
 
   if (
@@ -295,24 +648,40 @@ export function validateScheduledTripInput(
 }
 
 export function computeTripStateAfterSeatDelta(
-  trip: Pick<ScheduledTrip, 'availableSeats' | 'totalSeats'>,
-  delta: -1 | 1
+  trip: Pick<ScheduledTrip, 'availableSeats' | 'totalSeats' | 'seatStatuses'>,
+  delta: number,
+  nextSeatStatusesOverride?: Record<string, import('../types').SeatStatus>
 ): { valid: boolean; nextAvailableSeats: number; nextStatus: ScheduledTripStatus } {
+  const effectiveStatuses = nextSeatStatusesOverride ?? trip.seatStatuses;
+  if (!Number.isInteger(delta) || delta === 0) {
+    return {
+      valid: false,
+      nextAvailableSeats: trip.availableSeats,
+      nextStatus: deriveScheduledTripStatusFromSeats({
+        availableSeats: trip.availableSeats,
+        totalSeats: trip.totalSeats,
+        seatStatuses: effectiveStatuses,
+      }),
+    };
+  }
   const nextAvailableSeats = trip.availableSeats + delta;
   if (nextAvailableSeats < 0 || nextAvailableSeats > trip.totalSeats) {
     return {
       valid: false,
       nextAvailableSeats: trip.availableSeats,
-      nextStatus: trip.availableSeats <= 0 ? 'full' : 'partially_reserved',
+      nextStatus: deriveScheduledTripStatusFromSeats({
+        availableSeats: trip.availableSeats,
+        totalSeats: trip.totalSeats,
+        seatStatuses: effectiveStatuses,
+      }),
     };
   }
 
-  const nextStatus: ScheduledTripStatus =
-    nextAvailableSeats === 0
-      ? 'full'
-      : nextAvailableSeats < trip.totalSeats
-        ? 'partially_reserved'
-        : 'available';
+  const nextStatus = deriveScheduledTripStatusFromSeats({
+    availableSeats: nextAvailableSeats,
+    totalSeats: trip.totalSeats,
+    seatStatuses: effectiveStatuses,
+  });
 
   return {
     valid: true,
@@ -324,7 +693,13 @@ export function computeTripStateAfterSeatDelta(
 export function validateBookingEligibility(params: {
   trip: Pick<
     ScheduledTrip,
-    'id' | 'driverId' | 'status' | 'availableSeats' | 'totalSeats' | 'departureTimestamp'
+    | 'id'
+    | 'driverId'
+    | 'status'
+    | 'availableSeats'
+    | 'totalSeats'
+    | 'departureTimestamp'
+    | 'reservationsClosed'
   >;
   callerUid: string;
   existingBooking?: Pick<ScheduledTripBooking, 'status'> | null;
@@ -352,17 +727,25 @@ export function validateBookingEligibility(params: {
   if (effectiveStatus === 'expired') {
     return {
       allowed: false,
-      reason: 'Esta viagem já atingiu o horário de saída e foi encerrada automaticamente.',
+      reason: 'Esta viagem atingiu o horário de partida e teve suas reservas encerradas.',
     };
   }
   if (effectiveStatus === 'cancelled') {
     return { allowed: false, reason: 'Esta viagem foi cancelada pelo motorista.' };
   }
   if (effectiveStatus === 'completed') {
-    return { allowed: false, reason: 'Esta viagem já foi encerrada.' };
+    return { allowed: false, reason: 'Esta viagem já foi finalizada.' };
   }
-  if (effectiveStatus === 'in_progress') {
-    return { allowed: false, reason: 'Esta viagem já foi iniciada.' };
+  if (
+    effectiveStatus === 'in_progress' ||
+    effectiveStatus === 'reservations_closed' ||
+    isScheduledTripReservationsClosed(params.trip, nowMs)
+  ) {
+    return {
+      allowed: false,
+      reason:
+        'As reservas desta viagem foram encerradas automaticamente no horário de partida.',
+    };
   }
   if (effectiveStatus === 'full' || params.trip.availableSeats <= 0) {
     return { allowed: false, reason: 'Não há mais vagas disponíveis nesta viagem.' };
@@ -633,6 +1016,7 @@ export type ScheduledActionKind =
   | 'cancel_trip'
   | 'start_trip'
   | 'complete_trip'
+  | 'validate_ticket'
   | 'chat';
 
 /**
@@ -687,6 +1071,11 @@ export interface PublicScheduledTripSummary {
   pricePerSeat: number;
   totalSeats: number;
   availableSeats: number;
+  seatNumbers?: number[];
+  availableSeatNumbers?: number[];
+  blockedSeatNumbers?: number[];
+  seatStatuses?: ScheduledTrip['seatStatuses'];
+  reservationsClosed?: boolean;
   description?: string;
   additionalInfo?: string;
   status: ScheduledTripStatus;
@@ -717,6 +1106,11 @@ export function toPublicScheduledTripSummary(
     pricePerSeat: trip.pricePerSeat,
     totalSeats: trip.totalSeats,
     availableSeats: trip.availableSeats,
+    ...(trip.seatNumbers ? { seatNumbers: trip.seatNumbers } : {}),
+    ...(trip.availableSeatNumbers ? { availableSeatNumbers: trip.availableSeatNumbers } : {}),
+    ...(trip.blockedSeatNumbers ? { blockedSeatNumbers: trip.blockedSeatNumbers } : {}),
+    ...(trip.seatStatuses ? { seatStatuses: trip.seatStatuses } : {}),
+    ...(trip.reservationsClosed ? { reservationsClosed: true } : {}),
     description: trip.description,
     additionalInfo: trip.additionalInfo,
     status: resolveEffectiveScheduledTripStatus(trip, nowMs),
@@ -732,7 +1126,8 @@ export function filterPublicScheduledTrips(
   const normDest = normalizeCitySearchText(filter.destinationQuery);
   const dateFilter = (filter.dateFilter || '').trim();
 
-  return trips
+  const visible = trips
+    .filter((trip) => !isScheduledTripReservationsClosed(trip, nowMs))
     .map((trip) => toPublicScheduledTripSummary(trip, nowMs))
     .filter((summary) => {
       if (summary.status !== 'available' && summary.status !== 'partially_reserved') {
@@ -751,8 +1146,9 @@ export function filterPublicScheduledTrips(
         return false;
       }
       return true;
-    })
-    .sort((a, b) => a.departureTimestamp - b.departureTimestamp);
+    });
+
+  return sortScheduledTripsChronologically(visible, nowMs);
 }
 
 export function isScheduledChatOpenForSending(
@@ -886,8 +1282,9 @@ export function resolveScheduledTripCleanupAtMs(
     return minStoredExpiryMs ?? derived;
   }
 
-  const effective = resolveEffectiveScheduledTripStatus(trip, nowMs);
-  if (effective !== 'expired') {
+  // Only explicit terminal 'expired' trips clean up automatically; active or overdue trips stay
+  // in 'in_progress' indefinitely until the driver or admin manually finalizes them.
+  if (trip.status !== 'expired') {
     return null;
   }
 

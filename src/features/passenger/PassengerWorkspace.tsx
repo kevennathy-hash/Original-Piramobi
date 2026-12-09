@@ -11,12 +11,15 @@ import {
   Clock,
   Copy,
   CreditCard,
+  Crosshair,
   ExternalLink,
+  Flag,
   HelpCircle,
   History,
   Home,
   LogOut,
   MapPin,
+  Minimize2,
   Navigation,
   Phone,
   Radar,
@@ -50,10 +53,10 @@ import {
   formatFullAddressBR,
   geocodeMaranhaoAddress,
   geocodeStructuredMaranhaoAddress,
-  normalizeSearchText,
 } from '../../services/routingService';
 import type {
   AppNotification,
+  BoardingModality,
   GeoPointData,
   OnlineDriverPresence,
   PaymentMethod,
@@ -68,6 +71,7 @@ import type {
   ScheduledTripBooking,
   ScheduledTripChat,
   ScheduledTripMessage,
+  ScheduledTripTicket,
   TariffSettings,
   UserProfile,
   UserRatingSummary,
@@ -171,6 +175,7 @@ interface PassengerWorkspaceProps {
   onSendChatMessage?: (ride: Ride, text: string) => Promise<void>;
   scheduledTrips?: ScheduledTrip[];
   scheduledBookings?: ScheduledTripBooking[];
+  scheduledTickets?: ScheduledTripTicket[];
   scheduledChats?: ScheduledTripChat[];
   scheduledMessages?: ScheduledTripMessage[];
   onReserveScheduledSeat?: (params: {
@@ -179,7 +184,10 @@ interface PassengerWorkspaceProps {
     pickupReference?: string;
     pickupNotes?: string;
     passengerPhone?: string;
-  }) => Promise<{ bookingId: string; chatId: string }>;
+    boardingModality: BoardingModality;
+    dropoffLocation?: string;
+    seatNumbers: number[];
+  }) => Promise<{ bookingId: string; chatId: string; tickets: ScheduledTripTicket[] }>;
   onCancelScheduledBooking?: (params: {
     booking: ScheduledTripBooking;
     reason: string;
@@ -421,6 +429,7 @@ export function PassengerWorkspace({
   onSendChatMessage,
   scheduledTrips = [],
   scheduledBookings = [],
+  scheduledTickets = [],
   scheduledChats = [],
   scheduledMessages = [],
   onReserveScheduledSeat,
@@ -440,6 +449,7 @@ export function PassengerWorkspace({
 }: PassengerWorkspaceProps) {
   const [tab, setTab] = useState<PassengerTab>('home');
   const [openLegalDoc, setOpenLegalDoc] = useState<LegalDocType | null>(null);
+  const [fullScreenMapOpen, setFullScreenMapOpen] = useState(false);
   const geo = useGeolocation(false);
 
   const scheduledUnreadChatsCount = useMemo(
@@ -532,15 +542,6 @@ export function PassengerWorkspace({
       }),
     [destStreet, destNumber, destNeighborhood, destCity]
   );
-
-  const filteredMaranhaoCities = useMemo(() => {
-    const q = normalizeSearchText(destCity);
-    if (!q || q.length < 2) return MARANHAO_DESTINATIONS.slice(0, 8);
-    const matches = MARANHAO_DESTINATIONS.filter((c) =>
-      normalizeSearchText(c.address).includes(q)
-    );
-    return (matches.length > 0 ? matches : MARANHAO_DESTINATIONS).slice(0, 8);
-  }, [destCity]);
 
   // Automatically geocode Origin street/number/neighborhood in Pirapemas - MA
   useEffect(() => {
@@ -1055,11 +1056,11 @@ export function PassengerWorkspace({
   return (
     <div className="pb-24 lg:pb-10">
       {/* Desktop Sub-Nav Tabs */}
-      <div className="hidden lg:flex items-center gap-2 mb-6 border-b pm-divider pb-3">
+      <div className="hidden lg:flex items-center gap-2 mb-6 border-b border-slate-200 dark:border-slate-800/80 pb-3">
         {[
           { id: 'home' as const, label: 'Início', icon: Home },
           { id: 'scheduled' as const, label: 'Agendamentos', icon: CalendarClock },
-          { id: 'history' as const, label: `Histórico (${rides.length})`, icon: History },
+          { id: 'history' as const, label: `Corridas (${rides.length})`, icon: History },
           {
             id: 'notifications' as const,
             label: 'Notificações',
@@ -1075,10 +1076,10 @@ export function PassengerWorkspace({
               type="button"
               data-testid={`passenger-tab-${item.id}`}
               onClick={() => setTab(item.id)}
-              className={`min-h-[40px] px-4 rounded-xl text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap ${
+              className={`min-h-[42px] px-4 rounded-xl text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 ${
                 active
-                  ? 'bg-[#2563EB] text-white shadow-xs'
-                  : 'pm-text-muted hover:opacity-90 pm-card border border-transparent hover:border-[var(--pm-border)]'
+                  ? 'bg-[#1D63FF] text-white shadow-sm shadow-blue-600/25'
+                  : 'pm-text-muted hover:text-[var(--pm-text)] bg-transparent hover:bg-slate-200/60 dark:hover:bg-[#111C31]'
               }`}
             >
               <span className="relative inline-flex items-center justify-center">
@@ -1112,6 +1113,7 @@ export function PassengerWorkspace({
           user={user}
           trips={scheduledTrips}
           bookings={scheduledBookings}
+          tickets={scheduledTickets}
           chats={scheduledChats}
           messages={scheduledMessages}
           onReserveSeat={
@@ -1144,39 +1146,41 @@ export function PassengerWorkspace({
         <div
           className={
             activeRide
-              ? 'grid grid-cols-1 lg:grid-cols-12 gap-6 items-start'
-              : 'max-w-2xl mx-auto space-y-5'
+              ? 'grid grid-cols-1 lg:grid-cols-12 gap-5 lg:gap-6 items-start'
+              : 'max-w-2xl mx-auto space-y-4'
           }
         >
-          {/* Map Column — shown only after the passenger requests a ride */}
-          {activeRide && (
-            <div data-testid="passenger-map-container" className="lg:col-span-7 space-y-4">
-              <OpenStreetMapView
-                center={mapCenter}
-                origin={mapOrigin}
-                destination={mapDestination}
-                driverLocation={activeRideLiveLocation}
-                assignedDriverId={activeRide.driverId || null}
-                assignedVehicleType={
-                  activeRide.vehicleInfo?.vehicleType || activeRide.vehicleType || 'car'
-                }
-                onlineDrivers={onlineDrivers}
-                rideStatus={activeRide.status}
-                routeGeometry={roadRoute?.coordinates || null}
-                approachRouteGeometry={approachRoadRoute?.coordinates || null}
-                routeSource={roadRoute?.source || 'estimate'}
-                onRequestGps={handleUseCurrentGpsAsOrigin}
-                gpsSource={geo.source}
-              />
+          {/* Control / Request / Active Ride Column */}
+          <div
+            className={
+              activeRide
+                ? 'lg:col-span-5 order-2 lg:order-1 space-y-4'
+                : 'space-y-4'
+            }
+          >
+            {/* Hero Highlight Card (when requesting a new ride) */}
+            {!activeRide && (
+              <section
+                aria-label="Solicitar corrida"
+                data-testid="passenger-hero-card"
+                className="relative overflow-hidden rounded-2xl border border-blue-500/25 bg-gradient-to-r from-[#0B1733] via-[#0F2454] to-[#133172] p-4 sm:p-5 shadow-lg shadow-blue-950/25"
+              >
+                <div className="flex items-center gap-3.5">
+                  <div className="w-12 h-12 rounded-xl bg-[#2563EB]/25 border border-blue-400/30 flex items-center justify-center shrink-0">
+                    <Car className="w-6 h-6 text-[#60A5FA]" />
+                  </div>
+                  <div className="min-w-0">
+                    <h1 className="font-display text-lg sm:text-xl font-bold text-white tracking-tight text-balance">
+                      Para onde você quer ir?
+                    </h1>
+                    <p className="text-xs sm:text-sm text-blue-100/80 mt-0.5 leading-snug">
+                      Solicite uma corrida de forma rápida e segura.
+                    </p>
+                  </div>
+                </div>
+              </section>
+            )}
 
-              {geo.error && (
-                <p className="text-xs pm-text-muted px-1">{geo.error}</p>
-              )}
-            </div>
-          )}
-
-          {/* Control / Active Ride Column */}
-          <div className={activeRide ? 'lg:col-span-5 space-y-5' : 'space-y-5'}>
             {reportFeedback && (
               <div
                 role="status"
@@ -1201,7 +1205,7 @@ export function PassengerWorkspace({
             {!activeRide && recentAutoCancelledRide && (
               <div
                 data-testid="passenger-auto-cancelled-banner"
-                className="pm-card border border-amber-500/40 bg-amber-500/10 rounded-2xl p-5 space-y-3"
+                className="pm-card border border-amber-500/40 bg-amber-500/10 rounded-2xl p-4 sm:p-5 space-y-3"
               >
                 <div className="flex items-start justify-between gap-3">
                   <div className="space-y-1">
@@ -1247,7 +1251,7 @@ export function PassengerWorkspace({
             {activeRide ? (
               <section
                 aria-label="Acompanhamento da corrida ativa"
-                className="pm-card border rounded-2xl p-5 sm:p-6 space-y-5"
+                className="rounded-2xl border border-slate-200 dark:border-[#192844] bg-[var(--pm-surface)] dark:bg-[#0B1322] p-5 sm:p-6 space-y-5 shadow-sm"
               >
                 <div className="flex items-start justify-between gap-3">
                   <div>
@@ -1545,17 +1549,9 @@ export function PassengerWorkspace({
             ) : (
               <form
                 onSubmit={handleCreateRide}
-                className="pm-card border rounded-2xl p-5 sm:p-6 space-y-5"
+                data-testid="passenger-request-form"
+                className="rounded-2xl border border-slate-200 dark:border-[#192844] bg-[var(--pm-surface)] dark:bg-[#0B1322] p-4 sm:p-5 space-y-4 shadow-sm"
               >
-                <div>
-                  <h2 className="font-display text-xl font-bold">
-                    Para qual cidade do Maranhão?
-                  </h2>
-                  <p className="text-xs pm-text-muted mt-0.5">
-                    Motoristas de Pirapemas - MA para corridas locais e todas as cidades do MA.
-                  </p>
-                </div>
-
                 {formError && (
                   <div
                     role="alert"
@@ -1565,32 +1561,57 @@ export function PassengerWorkspace({
                   </div>
                 )}
 
-                <div className="space-y-4">
+                {/* Stacked Origin & Destination Address Block */}
+                <div className="rounded-xl border border-slate-200 dark:border-[#1B2B49] bg-white/85 dark:bg-[#080E1A] divide-y divide-slate-200 dark:divide-[#17243D]">
                   {/* ORIGEM: Pirapemas - MA (Rua, Número, Bairro) */}
-                  <div className="space-y-2 p-3.5 rounded-xl pm-subcard border">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold">
+                  <div className="p-3 sm:p-3.5 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <label
+                        htmlFor="origin-street"
+                        className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 whitespace-nowrap"
+                      >
                         Origem · Pirapemas - MA
-                      </span>
+                      </label>
                       <button
                         type="button"
                         disabled={geo.loading}
                         onClick={handleUseCurrentGpsAsOrigin}
-                        className="text-xs font-semibold text-[#2563EB] dark:text-blue-400 hover:underline disabled:opacity-60"
+                        className="text-[11px] font-semibold text-[#2563EB] dark:text-[#60A5FA] hover:underline disabled:opacity-60 whitespace-nowrap shrink-0"
                       >
                         {geo.loading ? 'Localizando...' : 'Usar localização atual'}
                       </button>
                     </div>
-                    <div className="grid grid-cols-12 gap-2">
+
+                    <div className="flex items-center gap-2.5">
+                      <span
+                        aria-hidden="true"
+                        className="w-8 h-8 rounded-full bg-[#2563EB]/12 flex items-center justify-center shrink-0"
+                      >
+                        <MapPin className="w-4 h-4 text-[#2563EB] dark:text-[#3B82F6]" />
+                      </span>
                       <input
                         id="origin-street"
                         aria-label="Rua de origem em Pirapemas"
                         type="text"
                         value={originStreet}
                         onChange={(e) => setOriginStreet(e.target.value)}
-                        placeholder="Nome da rua / avenida"
-                        className="col-span-8 min-h-[42px] px-3 rounded-xl border pm-input text-sm focus:outline-none focus:border-[#2563EB]"
+                        placeholder="Digite o seu local de partida"
+                        className="flex-1 min-w-0 min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-[#1E2E4D] bg-slate-50 dark:bg-[#0D1729] text-sm text-[var(--pm-text)] placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#2563EB]"
                       />
+                      <button
+                        type="button"
+                        disabled={geo.loading}
+                        onClick={handleUseCurrentGpsAsOrigin}
+                        aria-label="Usar localização atual pelo GPS"
+                        title="Usar localização atual"
+                        data-testid="passenger-use-gps-btn"
+                        className="min-h-[44px] min-w-[44px] rounded-full border border-slate-200 dark:border-[#233659] bg-slate-100 dark:bg-[#131F36] text-[#2563EB] dark:text-[#60A5FA] hover:bg-[#2563EB]/15 flex items-center justify-center transition-colors shrink-0 disabled:opacity-60"
+                      >
+                        <Crosshair className={`w-4 h-4 ${geo.loading ? 'animate-spin' : ''}`} />
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-12 gap-2 sm:pl-10.5">
                       <input
                         id="origin-number"
                         aria-label="Número da casa de origem"
@@ -1598,49 +1619,62 @@ export function PassengerWorkspace({
                         value={originNumber}
                         onChange={(e) => setOriginNumber(e.target.value)}
                         placeholder="Nº"
-                        className="col-span-4 min-h-[42px] px-3 rounded-xl border pm-input text-sm focus:outline-none focus:border-[#2563EB]"
+                        className="col-span-3 min-h-[38px] px-2.5 rounded-lg border border-slate-200 dark:border-[#1E2E4D] bg-slate-50 dark:bg-[#0D1729] text-xs sm:text-sm text-[var(--pm-text)] placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#2563EB]"
+                      />
+                      <input
+                        id="origin-neighborhood"
+                        aria-label="Bairro de origem em Pirapemas"
+                        type="text"
+                        value={originNeighborhood}
+                        onChange={(e) => setOriginNeighborhood(e.target.value)}
+                        placeholder="Bairro (ex: Centro, Alto da Bela Vista)"
+                        className="col-span-9 min-h-[38px] px-2.5 rounded-lg border border-slate-200 dark:border-[#1E2E4D] bg-slate-50 dark:bg-[#0D1729] text-xs sm:text-sm text-[var(--pm-text)] placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#2563EB]"
                       />
                     </div>
-                    <input
-                      id="origin-neighborhood"
-                      aria-label="Bairro de origem em Pirapemas"
-                      type="text"
-                      value={originNeighborhood}
-                      onChange={(e) => setOriginNeighborhood(e.target.value)}
-                      placeholder="Bairro (ex: Centro, Alto da Bela Vista...)"
-                      className="w-full min-h-[42px] px-3 rounded-xl border pm-input text-sm focus:outline-none focus:border-[#2563EB]"
-                    />
                   </div>
 
                   {/* DESTINO: Cidade do Maranhão + Rua, Número, Bairro */}
-                  <div className="space-y-2 p-3.5 rounded-xl pm-subcard border">
-                    <div className="flex items-center justify-between">
-                      <label htmlFor="ride-destination" className="text-xs font-bold">
+                  <div className="p-3 sm:p-3.5 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <label
+                        htmlFor="ride-destination"
+                        className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 whitespace-nowrap"
+                      >
                         Destino · Maranhão (MA)
                       </label>
                       {geocodingDest && (
-                        <span className="text-[11px] font-medium text-[#2563EB] dark:text-blue-400">
+                        <span className="text-[11px] font-medium text-[#2563EB] dark:text-blue-400 whitespace-nowrap">
                           Localizando endereço...
                         </span>
                       )}
                     </div>
-                    <input
-                      id="ride-destination"
-                      type="text"
-                      value={destCity}
-                      onChange={(e) => setDestCity(e.target.value)}
-                      placeholder="Cidade do Maranhão (ex: São Luís, Cantanhede, Codó...)"
-                      className="w-full min-h-[42px] px-3 rounded-xl border pm-input text-sm focus:outline-none focus:border-[#2563EB]"
-                    />
-                    <div className="grid grid-cols-12 gap-2">
+
+                    <div className="flex items-center gap-2.5">
+                      <span
+                        aria-hidden="true"
+                        className="w-8 h-8 rounded-full bg-[#2563EB]/12 flex items-center justify-center shrink-0"
+                      >
+                        <Flag className="w-4 h-4 text-[#2563EB] dark:text-[#3B82F6]" />
+                      </span>
+                      <input
+                        id="ride-destination"
+                        type="text"
+                        value={destCity}
+                        onChange={(e) => setDestCity(e.target.value)}
+                        placeholder="Digite o seu destino (ex: São Luís, Codó...)"
+                        className="flex-1 min-w-0 min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-[#1E2E4D] bg-slate-50 dark:bg-[#0D1729] text-sm text-[var(--pm-text)] placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#2563EB]"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-12 gap-2 sm:pl-10.5">
                       <input
                         id="dest-street"
                         aria-label="Rua de destino"
                         type="text"
                         value={destStreet}
                         onChange={(e) => setDestStreet(e.target.value)}
-                        placeholder="Nome da rua / avenida (opcional)"
-                        className="col-span-8 min-h-[42px] px-3 rounded-xl border pm-input text-sm focus:outline-none focus:border-[#2563EB]"
+                        placeholder="Rua / avenida (opcional)"
+                        className="col-span-9 min-h-[38px] px-2.5 rounded-lg border border-slate-200 dark:border-[#1E2E4D] bg-slate-50 dark:bg-[#0D1729] text-xs sm:text-sm text-[var(--pm-text)] placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#2563EB]"
                       />
                       <input
                         id="dest-number"
@@ -1649,46 +1683,17 @@ export function PassengerWorkspace({
                         value={destNumber}
                         onChange={(e) => setDestNumber(e.target.value)}
                         placeholder="Nº"
-                        className="col-span-4 min-h-[42px] px-3 rounded-xl border pm-input text-sm focus:outline-none focus:border-[#2563EB]"
+                        className="col-span-3 min-h-[38px] px-2.5 rounded-lg border border-slate-200 dark:border-[#1E2E4D] bg-slate-50 dark:bg-[#0D1729] text-xs sm:text-sm text-[var(--pm-text)] placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#2563EB]"
                       />
-                    </div>
-                    <input
-                      id="dest-neighborhood"
-                      aria-label="Bairro de destino"
-                      type="text"
-                      value={destNeighborhood}
-                      onChange={(e) => setDestNeighborhood(e.target.value)}
-                      placeholder="Bairro de destino (opcional)"
-                      className="w-full min-h-[42px] px-3 rounded-xl border pm-input text-sm focus:outline-none focus:border-[#2563EB]"
-                    />
-                  </div>
-
-                  {/* Quick-select Maranhão Cities (filtered live by Destino city) */}
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <p className="text-[11px] font-semibold pm-text-muted">
-                        Cidades do Maranhão (MA)
-                      </p>
-                      <span className="text-[11px] pm-text-muted">Atualiza rota automaticamente</span>
-                    </div>
-                    <div className="grid grid-cols-2 gap-1.5 max-h-32 overflow-y-auto pr-0.5">
-                      {filteredMaranhaoCities.map((loc) => (
-                        <button
-                          key={loc.address}
-                          type="button"
-                          onClick={() => {
-                            setDestCity(loc.address);
-                            setDestCoords({ lat: loc.lat, lng: loc.lng });
-                          }}
-                          className={`text-left px-2.5 py-2 rounded-lg border text-xs truncate transition-colors ${
-                            destCity === loc.address
-                              ? 'border-[#2563EB] bg-[#2563EB]/15 text-[#2563EB] dark:text-blue-300 font-semibold'
-                              : 'pm-subcard hover:border-[#2563EB] pm-text-muted'
-                          }`}
-                        >
-                          {loc.address}
-                        </button>
-                      ))}
+                      <input
+                        id="dest-neighborhood"
+                        aria-label="Bairro de destino"
+                        type="text"
+                        value={destNeighborhood}
+                        onChange={(e) => setDestNeighborhood(e.target.value)}
+                        placeholder="Bairro de destino (opcional)"
+                        className="col-span-12 min-h-[38px] px-2.5 rounded-lg border border-slate-200 dark:border-[#1E2E4D] bg-slate-50 dark:bg-[#0D1729] text-xs sm:text-sm text-[var(--pm-text)] placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#2563EB]"
+                      />
                     </div>
                   </div>
                 </div>
@@ -1696,11 +1701,9 @@ export function PassengerWorkspace({
                 {/* Category Selector: Carro vs Moto (Mototáxi) */}
                 <div className="space-y-2">
                   <div className="flex items-center justify-between gap-2">
-                    <p className="text-xs font-semibold pm-text-muted">
-                      Escolha a categoria do transporte
-                    </p>
+                    <p className="text-xs font-semibold pm-text-muted">Categoria</p>
                     <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
-                      Moto mais barata em Pirapemas
+                      Moto econômica em Pirapemas
                     </span>
                   </div>
                   <div className="grid grid-cols-2 gap-2.5">
@@ -1711,12 +1714,12 @@ export function PassengerWorkspace({
                       className={`p-3 rounded-xl border text-left transition-colors space-y-1 ${
                         vehicleType === 'car'
                           ? 'border-[#2563EB] bg-[#2563EB]/15'
-                          : 'pm-subcard hover:opacity-90'
+                          : 'border-slate-200 dark:border-[#1B2B49] bg-white/70 dark:bg-[#0D1729] hover:border-[#2563EB]/60'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-1">
                         <span className="text-xs font-bold flex items-center gap-1.5">
-                          <Car className="w-4 h-4 text-[#2563EB] dark:text-blue-400" />
+                          <Car className="w-4 h-4 text-[#2563EB] dark:text-[#60A5FA]" />
                           Carro
                         </span>
                         <span className="font-mono text-xs font-bold tabular-nums">
@@ -1739,7 +1742,7 @@ export function PassengerWorkspace({
                       className={`p-3 rounded-xl border text-left transition-colors space-y-1 ${
                         vehicleType === 'moto'
                           ? 'border-[#2563EB] bg-[#2563EB]/15'
-                          : 'pm-subcard hover:opacity-90'
+                          : 'border-slate-200 dark:border-[#1B2B49] bg-white/70 dark:bg-[#0D1729] hover:border-[#2563EB]/60'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-1">
@@ -1762,8 +1765,8 @@ export function PassengerWorkspace({
                 <div className="space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <p className="text-xs font-semibold pm-text-muted flex items-center gap-1.5">
-                      <Users className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400" />
-                      Quantas pessoas vão na corrida?
+                      <Users className="w-3.5 h-3.5 text-[#2563EB] dark:text-[#60A5FA]" />
+                      Passageiros
                     </p>
                     {vehicleType === 'moto' ? (
                       <span className="text-[11px] font-medium text-amber-600 dark:text-amber-400">
@@ -1790,7 +1793,7 @@ export function PassengerWorkspace({
                           className={`min-h-[42px] px-2 rounded-xl border text-xs font-bold flex items-center justify-center gap-1 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                             selectedCount === count
                               ? 'border-[#2563EB] bg-[#2563EB]/15 text-[#2563EB] dark:text-blue-300'
-                              : 'pm-subcard hover:opacity-90'
+                              : 'border-slate-200 dark:border-[#1B2B49] bg-white/70 dark:bg-[#0D1729] hover:border-[#2563EB]/60'
                           }`}
                         >
                           {count} {count === 1 ? 'pessoa' : 'pessoas'}
@@ -1803,7 +1806,7 @@ export function PassengerWorkspace({
                 {/* Payment Method */}
                 <div className="space-y-2">
                   <p className="text-xs font-semibold pm-text-muted">
-                    Forma de pagamento (direto ao motorista)
+                    Pagamento direto ao motorista
                   </p>
                   <div className="grid grid-cols-2 gap-2.5">
                     <button
@@ -1812,7 +1815,7 @@ export function PassengerWorkspace({
                       className={`min-h-[44px] px-3 rounded-xl border text-sm font-semibold flex items-center justify-center gap-2 transition-colors ${
                         paymentMethod === 'pix'
                           ? 'border-[#2563EB] bg-[#2563EB]/15 text-[#2563EB] dark:text-blue-300'
-                          : 'pm-subcard hover:opacity-90'
+                          : 'border-slate-200 dark:border-[#1B2B49] bg-white/70 dark:bg-[#0D1729] hover:border-[#2563EB]/60'
                       }`}
                     >
                       <CreditCard className="w-4 h-4" />
@@ -1824,7 +1827,7 @@ export function PassengerWorkspace({
                       className={`min-h-[44px] px-3 rounded-xl border text-sm font-semibold flex items-center justify-center gap-2 transition-colors ${
                         paymentMethod === 'cash'
                           ? 'border-[#2563EB] bg-[#2563EB]/15 text-[#2563EB] dark:text-blue-300'
-                          : 'pm-subcard hover:opacity-90'
+                          : 'border-slate-200 dark:border-[#1B2B49] bg-white/70 dark:bg-[#0D1729] hover:border-[#2563EB]/60'
                       }`}
                     >
                       <Car className="w-4 h-4" />
@@ -1834,11 +1837,11 @@ export function PassengerWorkspace({
                 </div>
 
                 {/* Fare Estimation Box */}
-                <div className="p-4 rounded-xl pm-subcard border space-y-1.5">
+                <div className="p-3.5 rounded-xl border border-slate-200 dark:border-[#1B2B49] bg-slate-50 dark:bg-[#080E1A] space-y-1.5">
                   <div className="flex items-baseline justify-between gap-2">
                     <span className="text-xs font-semibold pm-text-muted">
                       {!destCoords
-                        ? 'Aguardando destino'
+                        ? 'Estimativa da corrida'
                         : routeLoading
                           ? 'Calculando rota pelas vias...'
                           : `${VEHICLE_CATEGORY_LABELS[vehicleType]} (${vehicleType === 'moto' ? 1 : passengerCount} ${(vehicleType === 'moto' ? 1 : passengerCount) === 1 ? 'pessoa' : 'pessoas'})`}
@@ -1862,7 +1865,7 @@ export function PassengerWorkspace({
                   </div>
                   <p className="text-[11px] pm-text-muted tabular-nums">
                     {!destCoords || estimatedDistanceKm === null ? (
-                      <>Digite ou selecione a cidade de destino para calcular a rota pelas vias.</>
+                      <>Informe origem e destino para calcular rota e valor.</>
                     ) : roadRoute?.source === 'road' ? (
                       <>
                         Rota pelas vias: <strong className="text-[var(--pm-text)]">{estimatedDistanceKm.toFixed(1)} km</strong>
@@ -1907,13 +1910,47 @@ export function PassengerWorkspace({
                 <button
                   type="submit"
                   disabled={requesting}
-                  className="w-full min-h-[50px] rounded-xl bg-[#2563EB] text-white text-sm font-bold hover:bg-[#1D4ED8] disabled:opacity-60 transition-colors"
+                  data-testid="passenger-request-ride-btn"
+                  className="w-full min-h-[50px] rounded-xl bg-[#1D63FF] hover:bg-[#1554E0] active:scale-[0.99] text-white text-sm sm:text-base font-bold shadow-lg shadow-blue-600/25 flex items-center justify-center gap-2 transition-all disabled:opacity-60"
                 >
-                  {requesting ? 'Solicitando...' : 'Solicitar corrida'}
+                  <Car className="w-4 h-4 shrink-0" />
+                  <span>{requesting ? 'Solicitando...' : 'Solicitar corrida'}</span>
                 </button>
               </form>
             )}
           </div>
+
+          {/* Map Column — displayed strictly after the client clicks Solicitar corrida (activeRide) */}
+          {activeRide && (
+            <div
+              data-testid="passenger-map-container"
+              className="lg:col-span-7 order-1 lg:order-2 lg:sticky lg:top-20 space-y-4"
+            >
+              <OpenStreetMapView
+                center={mapCenter}
+                origin={mapOrigin}
+                destination={mapDestination}
+                driverLocation={activeRideLiveLocation}
+                assignedDriverId={activeRide.driverId || null}
+                assignedVehicleType={
+                  activeRide.vehicleInfo?.vehicleType || activeRide.vehicleType || 'car'
+                }
+                onlineDrivers={onlineDrivers}
+                rideStatus={activeRide.status}
+                routeGeometry={roadRoute?.coordinates || null}
+                approachRouteGeometry={approachRoadRoute?.coordinates || null}
+                routeSource={roadRoute?.source || 'estimate'}
+                onRequestGps={handleUseCurrentGpsAsOrigin}
+                gpsSource={geo.source}
+                onToggleFullScreen={() => setFullScreenMapOpen(true)}
+                heightClass="h-[320px] lg:h-[520px]"
+              />
+
+              {geo.error && (
+                <p className="text-xs pm-text-muted px-1">{geo.error}</p>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -2506,7 +2543,7 @@ export function PassengerWorkspace({
       <nav
         aria-label="Navegação do passageiro"
         data-testid="passenger-mobile-bottom-nav"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#0F172A]/95 dark:bg-[#0B111C]/95 backdrop-blur-md border-t border-slate-800 grid grid-cols-4 min-h-16 pt-1 safe-pb"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#070B14]/95 backdrop-blur-md border-t border-slate-800/80 grid grid-cols-4 min-h-16 pt-1 safe-pb"
       >
         {[
           { id: 'home' as const, label: 'Início', icon: Home },
@@ -2527,8 +2564,8 @@ export function PassengerWorkspace({
                   : item.label
               }
               onClick={() => setTab(item.id)}
-              className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold active:scale-95 transition-transform ${
-                active ? 'text-blue-400' : 'text-slate-400'
+              className={`relative flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold active:scale-95 transition-all ${
+                active ? 'text-[#3B82F6]' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
               <span className="relative inline-flex">
@@ -2536,17 +2573,82 @@ export function PassengerWorkspace({
                 {item.id === 'scheduled' && scheduledUnreadChatsCount > 0 && (
                   <span
                     data-testid="passenger-mobile-scheduled-badge"
-                    className="absolute -top-1.5 -right-2.5 min-w-[16px] h-[16px] px-1 rounded-full bg-emerald-500 text-white text-[9px] font-bold flex items-center justify-center leading-none ring-2 ring-[#0F172A] tabular-nums"
+                    className="absolute -top-1.5 -right-2.5 min-w-[16px] h-[16px] px-1 rounded-full bg-emerald-500 text-white text-[9px] font-bold flex items-center justify-center leading-none ring-2 ring-[#070B14] tabular-nums"
                   >
                     {scheduledUnreadChatsCount > 99 ? '99+' : scheduledUnreadChatsCount}
                   </span>
                 )}
               </span>
-              <span>{item.label}</span>
+              <span className="whitespace-nowrap">{item.label}</span>
+              {active && (
+                <span
+                  aria-hidden="true"
+                  className="mt-0.5 w-7 h-[2.5px] rounded-full bg-[#2563EB]"
+                />
+              )}
             </button>
           );
         })}
       </nav>
+
+      {/* Fullscreen Map Modal */}
+      {fullScreenMapOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Mapa do passageiro em tela cheia"
+          data-testid="passenger-fullscreen-map"
+          className="fixed inset-0 z-50 bg-[var(--pm-bg)] flex flex-col"
+        >
+          <div className="flex-none px-4 sm:px-6 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-[var(--pm-surface)] dark:bg-[#070B14] flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <p className="text-xs font-bold text-[#2563EB] dark:text-[#60A5FA] truncate">
+                {activeRide
+                  ? RIDE_STATUS_LABELS[activeRide.status]
+                  : 'Mapa PiraMobi · Pirapemas - MA'}
+              </p>
+              <p className="text-xs sm:text-sm font-semibold text-[var(--pm-text)] truncate">
+                {destAddress
+                  ? `${originAddress} → ${destAddress}`
+                  : geo.source === 'gps'
+                    ? 'Sua localização atual está ativa no mapa'
+                    : 'Selecione origem e destino para visualizar a rota'}
+              </p>
+            </div>
+            <button
+              type="button"
+              data-testid="passenger-exit-fullscreen-btn"
+              onClick={() => setFullScreenMapOpen(false)}
+              className="min-h-[42px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0F172A] text-xs font-bold flex items-center gap-1.5 hover:opacity-90 whitespace-nowrap shrink-0"
+            >
+              <Minimize2 className="w-4 h-4 text-[#2563EB] dark:text-[#60A5FA]" />
+              <span>Fechar</span>
+            </button>
+          </div>
+          <OpenStreetMapView
+            center={mapCenter}
+            origin={mapOrigin}
+            destination={mapDestination}
+            driverLocation={activeRide ? activeRideLiveLocation : null}
+            assignedDriverId={activeRide?.driverId || null}
+            assignedVehicleType={
+              activeRide
+                ? activeRide.vehicleInfo?.vehicleType || activeRide.vehicleType || 'car'
+                : vehicleType
+            }
+            onlineDrivers={onlineDrivers}
+            rideStatus={activeRide?.status || null}
+            routeGeometry={roadRoute?.coordinates || null}
+            approachRouteGeometry={activeRide ? approachRoadRoute?.coordinates || null : null}
+            routeSource={roadRoute?.source || 'estimate'}
+            onRequestGps={handleUseCurrentGpsAsOrigin}
+            gpsSource={geo.source}
+            isFullScreen
+            onToggleFullScreen={() => setFullScreenMapOpen(false)}
+            heightClass="flex-1 min-h-0"
+          />
+        </div>
+      )}
 
       {/* Report Driver Modal */}
       {reportRide && reportRide.driverId && (

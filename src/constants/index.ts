@@ -13,6 +13,7 @@ export const DRIVER_OPERATING_CITY = 'Pirapemas - MA';
 export const VEHICLE_CATEGORY_LABELS: Record<VehicleCategory, string> = {
   car: 'Carro',
   moto: 'Moto (Mototáxi)',
+  van: 'Van (15 lugares)',
 };
 
 export interface RegionalIntercityTariff {

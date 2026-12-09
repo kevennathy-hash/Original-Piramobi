@@ -196,8 +196,15 @@ function mapDriverDoc(d: Record<string, unknown>): DriverProfile {
     vehicleId: d.vehicleId ? String(d.vehicleId) : undefined,
     carVehicleId: d.carVehicleId ? String(d.carVehicleId) : undefined,
     motoVehicleId: d.motoVehicleId ? String(d.motoVehicleId) : undefined,
+    vanVehicleId: d.vanVehicleId ? String(d.vanVehicleId) : undefined,
     activeVehicleType:
-      d.activeVehicleType === 'moto' ? 'moto' : d.activeVehicleType === 'car' ? 'car' : undefined,
+      d.activeVehicleType === 'moto'
+        ? 'moto'
+        : d.activeVehicleType === 'van'
+          ? 'van'
+          : d.activeVehicleType === 'car'
+            ? 'car'
+            : undefined,
     vehicleSummary: d.vehicleSummary ? String(d.vehicleSummary) : undefined,
     approvalStatus: (d.approvalStatus as DriverApprovalStatus) || 'pending_approval',
     submittedAt: d.submittedAt ? tsToIso(d.submittedAt) : undefined,
@@ -292,7 +299,12 @@ export async function saveDriverAndVehicle(params: {
   vehicle: Omit<Vehicle, 'id' | 'driverId'>;
   existingVehicleId?: string;
 }): Promise<string> {
-  const vehicleType: VehicleCategory = params.vehicle.vehicleType === 'moto' ? 'moto' : 'car';
+  const vehicleType: VehicleCategory =
+    params.vehicle.vehicleType === 'moto'
+      ? 'moto'
+      : params.vehicle.vehicleType === 'van'
+        ? 'van'
+        : 'car';
   const vehicleId = params.existingVehicleId || `veh_${vehicleType}_${params.uid}`;
   const vehiclePath = `vehicles/${vehicleId}`;
   const driverPath = `drivers/${params.uid}`;
@@ -312,18 +324,26 @@ export async function saveDriverAndVehicle(params: {
   }
 
   try {
-    const categoryLabel = vehicleType === 'moto' ? 'Moto' : 'Carro';
+    const categoryLabel =
+      vehicleType === 'moto' ? 'Moto' : vehicleType === 'van' ? 'Van' : 'Carro';
     const summary = `${categoryLabel} · ${params.vehicle.brand} ${params.vehicle.model} · ${params.vehicle.color} · ${params.vehicle.plate.toUpperCase()}`.slice(
       0,
       160
     );
     const driverRef = doc(db, 'drivers', params.uid);
     const existing = await getDoc(driverRef);
-    const categoryKeyField = vehicleType === 'moto' ? 'motoVehicleId' : 'carVehicleId';
+    const categoryKeyField =
+      vehicleType === 'moto'
+        ? 'motoVehicleId'
+        : vehicleType === 'van'
+          ? 'vanVehicleId'
+          : 'carVehicleId';
     if (existing.exists()) {
       const existingData = existing.data();
       const currentActiveType =
-        existingData.activeVehicleType === 'moto' || existingData.activeVehicleType === 'car'
+        existingData.activeVehicleType === 'moto' ||
+        existingData.activeVehicleType === 'van' ||
+        existingData.activeVehicleType === 'car'
           ? (existingData.activeVehicleType as VehicleCategory)
           : undefined;
       const shouldUpdateSummary = !currentActiveType || currentActiveType === vehicleType;
@@ -379,7 +399,8 @@ export async function switchDriverActiveVehicle(params: {
   isOnline: boolean;
 }): Promise<void> {
   const path = `drivers/${params.uid}`;
-  const categoryLabel = params.targetType === 'moto' ? 'Moto' : 'Carro';
+  const categoryLabel =
+    params.targetType === 'moto' ? 'Moto' : params.targetType === 'van' ? 'Van' : 'Carro';
   const summary = `${categoryLabel} · ${params.vehicle.brand} ${params.vehicle.model} · ${params.vehicle.color} · ${params.vehicle.plate.toUpperCase()}`.slice(
     0,
     160
@@ -542,7 +563,12 @@ export async function syncActiveDriverPresence(params: {
       gpsActive: params.gpsActive,
       lat: params.lat,
       lng: params.lng,
-      vehicleType: params.vehicleType === 'moto' ? 'moto' : 'car',
+      vehicleType:
+        params.vehicleType === 'moto'
+          ? 'moto'
+          : params.vehicleType === 'van'
+            ? 'van'
+            : 'car',
       vehicleLabel: (params.vehicleLabel || 'Motorista PiraMobi').slice(0, 80),
       updatedAt: serverTimestamp(),
     });
@@ -1127,6 +1153,7 @@ export async function createNotificationRecord(params: {
   rideId?: string;
   scheduledTripId?: string;
   scheduledBookingId?: string;
+  scheduledTicketId?: string;
   scheduledChatId?: string;
 }): Promise<void> {
   const notifId = generateSafeId('notif');
@@ -1141,6 +1168,7 @@ export async function createNotificationRecord(params: {
       rideId: params.rideId || '',
       ...(params.scheduledTripId ? { scheduledTripId: params.scheduledTripId } : {}),
       ...(params.scheduledBookingId ? { scheduledBookingId: params.scheduledBookingId } : {}),
+      ...(params.scheduledTicketId ? { scheduledTicketId: params.scheduledTicketId } : {}),
       ...(params.scheduledChatId ? { scheduledChatId: params.scheduledChatId } : {}),
       read: false,
       createdAt: serverTimestamp(),
@@ -1974,6 +2002,7 @@ export function subscribeUserNotifications(
             rideId: d.rideId ? String(d.rideId) : undefined,
             scheduledTripId: d.scheduledTripId ? String(d.scheduledTripId) : undefined,
             scheduledBookingId: d.scheduledBookingId ? String(d.scheduledBookingId) : undefined,
+            scheduledTicketId: d.scheduledTicketId ? String(d.scheduledTicketId) : undefined,
             scheduledChatId: d.scheduledChatId ? String(d.scheduledChatId) : undefined,
             read: Boolean(d.read),
             createdAt: tsToIso(d.createdAt),
@@ -2002,7 +2031,8 @@ export function subscribeDriverVehicles(
           return {
             id: String(d.id),
             driverId: String(d.driverId),
-            vehicleType: d.vehicleType === 'moto' ? 'moto' : 'car',
+            vehicleType:
+              d.vehicleType === 'moto' ? 'moto' : d.vehicleType === 'van' ? 'van' : 'car',
             brand: String(d.brand),
             model: String(d.model),
             color: String(d.color),
@@ -2056,7 +2086,8 @@ export function subscribeOnlineDrivers(
             gpsActive: Boolean(d.gpsActive),
             lat: Number(d.lat),
             lng: Number(d.lng),
-            vehicleType: d.vehicleType === 'moto' ? 'moto' : 'car',
+            vehicleType:
+              d.vehicleType === 'moto' ? 'moto' : d.vehicleType === 'van' ? 'van' : 'car',
             vehicleLabel: d.vehicleLabel ? String(d.vehicleLabel) : undefined,
             updatedAt: tsToIso(d.updatedAt),
           };
@@ -2130,7 +2161,8 @@ export function subscribeAdminAllCollections(callbacks: {
               return {
                 id: String(d.id),
                 driverId: String(d.driverId),
-                vehicleType: d.vehicleType === 'moto' ? 'moto' : 'car',
+                vehicleType:
+                  d.vehicleType === 'moto' ? 'moto' : d.vehicleType === 'van' ? 'van' : 'car',
                 brand: String(d.brand),
                 model: String(d.model),
                 color: String(d.color),

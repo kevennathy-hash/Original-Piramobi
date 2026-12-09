@@ -242,7 +242,7 @@ service cloud.firestore {
       return data.keys().hasAll(['uid', 'online', 'available', 'rating', 'totalRides', 'updatedAt']) &&
         data.keys().hasOnly([
           'uid', 'name', 'photoURL', 'online', 'available', 'currentLocation',
-          'vehicleId', 'carVehicleId', 'motoVehicleId', 'activeVehicleType', 'vehicleSummary', 'pixKey',
+          'vehicleId', 'carVehicleId', 'motoVehicleId', 'vanVehicleId', 'activeVehicleType', 'vehicleSummary', 'pixKey',
           'approvalStatus', 'submittedAt', 'reviewedAt', 'reviewedBy', 'reviewedByName', 'reviewNotes',
           'rating', 'totalRides', 'totalEarnings', 'updatedAt'
         ]) &&
@@ -255,7 +255,8 @@ service cloud.firestore {
         (!('vehicleId' in data) || data.vehicleId == null || (data.vehicleId is string && data.vehicleId.size() <= 128)) &&
         (!('carVehicleId' in data) || data.carVehicleId == null || (data.carVehicleId is string && data.carVehicleId.size() <= 128)) &&
         (!('motoVehicleId' in data) || data.motoVehicleId == null || (data.motoVehicleId is string && data.motoVehicleId.size() <= 128)) &&
-        (!('activeVehicleType' in data) || data.activeVehicleType == null || data.activeVehicleType in ['car', 'moto']) &&
+        (!('vanVehicleId' in data) || data.vanVehicleId == null || (data.vanVehicleId is string && data.vanVehicleId.size() <= 128)) &&
+        (!('activeVehicleType' in data) || data.activeVehicleType == null || data.activeVehicleType in ['car', 'moto', 'van']) &&
         (!('vehicleSummary' in data) || data.vehicleSummary == null || (data.vehicleSummary is string && data.vehicleSummary.size() <= 160)) &&
         (!('pixKey' in data) || data.pixKey == null || (data.pixKey is string && data.pixKey.size() <= 140)) &&
         (!('approvalStatus' in data) || data.approvalStatus == null || data.approvalStatus in ['pending_approval', 'approved', 'rejected', 'correction_requested']) &&
@@ -281,7 +282,7 @@ service cloud.firestore {
         data.gpsActive is bool &&
         data.lat is number && data.lat >= -90 && data.lat <= 90 &&
         data.lng is number && data.lng >= -180 && data.lng <= 180 &&
-        (!('vehicleType' in data) || data.vehicleType in ['car', 'moto']) &&
+        (!('vehicleType' in data) || data.vehicleType in ['car', 'moto', 'van']) &&
         (!('vehicleLabel' in data) || (data.vehicleLabel is string && data.vehicleLabel.size() <= 80)) &&
         data.updatedAt is timestamp;
     }
@@ -292,7 +293,7 @@ service cloud.firestore {
         data.id == vehicleId &&
         isValidId(data.id) &&
         isValidId(data.driverId) &&
-        (!('vehicleType' in data) || data.vehicleType in ['car', 'moto']) &&
+        (!('vehicleType' in data) || data.vehicleType in ['car', 'moto', 'van']) &&
         isValidString(data.brand, 2, 60) &&
         isValidString(data.model, 1, 60) &&
         isValidString(data.color, 2, 40) &&
@@ -375,7 +376,7 @@ service cloud.firestore {
         v.keys().hasOnly(['id', 'driverId', 'vehicleType', 'brand', 'model', 'color', 'plate', 'year']) &&
         (!('id' in v) || v.id == null || (v.id is string && v.id.size() <= 128)) &&
         (!('driverId' in v) || v.driverId == null || (v.driverId is string && v.driverId.size() <= 128)) &&
-        (!('vehicleType' in v) || v.vehicleType == null || v.vehicleType in ['car', 'moto']) &&
+        (!('vehicleType' in v) || v.vehicleType == null || v.vehicleType in ['car', 'moto', 'van']) &&
         (!('brand' in v) || (v.brand is string && v.brand.size() >= 1 && v.brand.size() <= 60)) &&
         (!('model' in v) || (v.model is string && v.model.size() >= 1 && v.model.size() <= 60)) &&
         (!('color' in v) || (v.color is string && v.color.size() >= 1 && v.color.size() <= 40)) &&
@@ -462,7 +463,7 @@ service cloud.firestore {
       return data.keys().hasAll(['id', 'userId', 'title', 'body', 'type', 'read', 'createdAt']) &&
         data.keys().hasOnly([
           'id', 'userId', 'title', 'body', 'type', 'rideId',
-          'scheduledTripId', 'scheduledBookingId', 'scheduledChatId',
+          'scheduledTripId', 'scheduledBookingId', 'scheduledTicketId', 'scheduledChatId',
           'read', 'createdAt', 'expiresAt'
         ]) &&
         data.id == notifId &&
@@ -474,6 +475,7 @@ service cloud.firestore {
         (!('rideId' in data) || (data.rideId is string && data.rideId.size() <= 128)) &&
         (!('scheduledTripId' in data) || (data.scheduledTripId is string && data.scheduledTripId.size() <= 128)) &&
         (!('scheduledBookingId' in data) || (data.scheduledBookingId is string && data.scheduledBookingId.size() <= 128)) &&
+        (!('scheduledTicketId' in data) || (data.scheduledTicketId is string && data.scheduledTicketId.size() <= 128)) &&
         (!('scheduledChatId' in data) || (data.scheduledChatId is string && data.scheduledChatId.size() <= 128)) &&
         data.read is bool &&
         (!('expiresAt' in data) || data.expiresAt is timestamp) &&
@@ -791,8 +793,11 @@ service cloud.firestore {
           'vehicleType', 'vehicleInfo', 'originCity', 'destinationCity',
           'departureDate', 'departureTime', 'departureTimestamp', 'departureAt',
           'departureLocation', 'pricePerSeat', 'totalSeats', 'availableSeats',
-          'description', 'additionalInfo', 'status', 'cancelReason',
-          'cancelledAt', 'startedAt', 'completedAt', 'createdAt', 'updatedAt', 'historyExpiresAt', 'ttlDeleteAt'
+          'seatNumbers', 'availableSeatNumbers', 'blockedSeatNumbers', 'seatStatuses', 'seatHistory',
+          'description', 'additionalInfo', 'status', 'reservationsClosed', 'bookingsClosedAt',
+          'autoStartedAt', 'autoStartPushSentAt', 'cancelReason',
+          'cancelledAt', 'startedAt', 'completedAt', 'completedBy', 'completedByName',
+          'createdAt', 'updatedAt', 'historyExpiresAt', 'ttlDeleteAt'
         ]) &&
         data.id == tripId &&
         isValidId(data.id) &&
@@ -800,7 +805,7 @@ service cloud.firestore {
         isValidString(data.driverName, 2, 100) &&
         (!('driverPhotoURL' in data) || data.driverPhotoURL == null || (data.driverPhotoURL is string && data.driverPhotoURL.size() <= 500)) &&
         (!('driverRating' in data) || data.driverRating == null || (data.driverRating is number && data.driverRating >= 0 && data.driverRating <= 5)) &&
-        data.vehicleType in ['car', 'moto'] &&
+        data.vehicleType in ['car', 'moto', 'van'] &&
         (!('vehicleInfo' in data) || data.vehicleInfo == null || isValidRideVehicleInfoMap(data.vehicleInfo)) &&
         isValidString(data.originCity, 2, 120) &&
         isValidString(data.destinationCity, 2, 120) &&
@@ -811,15 +816,26 @@ service cloud.firestore {
         data.departureAt is timestamp &&
         isValidString(data.departureLocation, 3, 240) &&
         data.pricePerSeat is number && data.pricePerSeat > 0 && data.pricePerSeat <= 5000 &&
-        data.totalSeats is int && data.totalSeats >= 1 && data.totalSeats <= 8 &&
+        data.totalSeats is int && data.totalSeats >= 1 && data.totalSeats <= 15 &&
         data.availableSeats is int && data.availableSeats >= 0 && data.availableSeats <= data.totalSeats &&
+        (!('seatNumbers' in data) || data.seatNumbers == null || (data.seatNumbers is list && data.seatNumbers.size() <= 15 && (data.seatNumbers.size() == 0 || data.seatNumbers[0] is int))) &&
+        (!('availableSeatNumbers' in data) || data.availableSeatNumbers == null || (data.availableSeatNumbers is list && data.availableSeatNumbers.size() <= 15 && (data.availableSeatNumbers.size() == 0 || data.availableSeatNumbers[0] is int))) &&
+        (!('blockedSeatNumbers' in data) || data.blockedSeatNumbers == null || (data.blockedSeatNumbers is list && data.blockedSeatNumbers.size() <= 15 && (data.blockedSeatNumbers.size() == 0 || data.blockedSeatNumbers[0] is int))) &&
+        (!('seatStatuses' in data) || data.seatStatuses == null || (data.seatStatuses is map && data.seatStatuses.size() <= 15)) &&
+        (!('seatHistory' in data) || data.seatHistory == null || (data.seatHistory is list && data.seatHistory.size() <= 60 && (data.seatHistory.size() == 0 || data.seatHistory[0] is map))) &&
         (!('description' in data) || data.description == null || (data.description is string && data.description.size() <= 500)) &&
         (!('additionalInfo' in data) || data.additionalInfo == null || (data.additionalInfo is string && data.additionalInfo.size() <= 500)) &&
-        data.status in ['available', 'partially_reserved', 'full', 'in_progress', 'completed', 'cancelled', 'expired'] &&
+        data.status in ['available', 'partially_reserved', 'full', 'reservations_closed', 'in_progress', 'completed', 'cancelled', 'expired'] &&
+        (!('reservationsClosed' in data) || data.reservationsClosed is bool) &&
+        (!('bookingsClosedAt' in data) || data.bookingsClosedAt == null || data.bookingsClosedAt is timestamp) &&
+        (!('autoStartedAt' in data) || data.autoStartedAt == null || data.autoStartedAt is timestamp) &&
+        (!('autoStartPushSentAt' in data) || data.autoStartPushSentAt == null || data.autoStartPushSentAt is timestamp) &&
         (!('cancelReason' in data) || data.cancelReason == null || (data.cancelReason is string && data.cancelReason.size() <= 240)) &&
         (!('cancelledAt' in data) || data.cancelledAt == null || data.cancelledAt is timestamp) &&
         (!('startedAt' in data) || data.startedAt == null || data.startedAt is timestamp) &&
         (!('completedAt' in data) || data.completedAt == null || data.completedAt is timestamp) &&
+        (!('completedBy' in data) || data.completedBy == null || (data.completedBy is string && data.completedBy.size() <= 128)) &&
+        (!('completedByName' in data) || data.completedByName == null || (data.completedByName is string && data.completedByName.size() <= 100)) &&
         (!('historyExpiresAt' in data) || data.historyExpiresAt == null || data.historyExpiresAt is timestamp) &&
         (!('ttlDeleteAt' in data) || data.ttlDeleteAt == null || data.ttlDeleteAt is timestamp) &&
         data.createdAt is timestamp &&
@@ -837,14 +853,16 @@ service cloud.firestore {
           'driverName', 'driverPhotoURL', 'driverRating', 'vehicleType', 'vehicleInfo',
           'originCity', 'destinationCity', 'departureDate', 'departureTime',
           'departureTimestamp', 'departureAt', 'departureLocation', 'pricePerSeat',
-          'totalSeats', 'availableSeats', 'description', 'additionalInfo',
-          'status', 'cancelReason', 'cancelledAt', 'startedAt', 'completedAt',
+          'totalSeats', 'availableSeats', 'seatNumbers', 'availableSeatNumbers',
+          'blockedSeatNumbers', 'seatStatuses', 'seatHistory', 'description', 'additionalInfo',
+          'status', 'reservationsClosed', 'bookingsClosedAt', 'autoStartedAt', 'autoStartPushSentAt',
+          'cancelReason', 'cancelledAt', 'startedAt', 'completedAt', 'completedBy', 'completedByName',
           'historyExpiresAt', 'ttlDeleteAt', 'updatedAt'
         ]) &&
         (!('driverName' in changed) || isValidString(data.driverName, 1, 100)) &&
         (!('driverPhotoURL' in changed) || data.driverPhotoURL == null || (data.driverPhotoURL is string && data.driverPhotoURL.size() <= 500)) &&
         (!('driverRating' in changed) || data.driverRating == null || (data.driverRating is number && data.driverRating >= 0 && data.driverRating <= 5)) &&
-        (!('vehicleType' in changed) || data.vehicleType in ['car', 'moto']) &&
+        (!('vehicleType' in changed) || data.vehicleType in ['car', 'moto', 'van']) &&
         (!('vehicleInfo' in changed) || data.vehicleInfo == null || isValidRideVehicleInfoMap(data.vehicleInfo)) &&
         (!('originCity' in changed) || isValidString(data.originCity, 2, 120)) &&
         (!('destinationCity' in changed) || isValidString(data.destinationCity, 2, 120)) &&
@@ -855,18 +873,57 @@ service cloud.firestore {
         (!('departureAt' in changed) || data.departureAt is timestamp) &&
         (!('departureLocation' in changed) || isValidString(data.departureLocation, 3, 240)) &&
         (!('pricePerSeat' in changed) || (data.pricePerSeat is number && data.pricePerSeat > 0 && data.pricePerSeat <= 5000)) &&
-        (!('totalSeats' in changed) || (data.totalSeats is int && data.totalSeats >= 1 && data.totalSeats <= 8)) &&
+        (!('totalSeats' in changed) || (data.totalSeats is int && data.totalSeats >= 1 && data.totalSeats <= 15)) &&
         (!('availableSeats' in changed) || (data.availableSeats is int && data.availableSeats >= 0 && data.availableSeats <= data.totalSeats)) &&
+        (!('seatNumbers' in changed) || data.seatNumbers == null || (data.seatNumbers is list && data.seatNumbers.size() <= 15 && (data.seatNumbers.size() == 0 || data.seatNumbers[0] is int))) &&
+        (!('availableSeatNumbers' in changed) || data.availableSeatNumbers == null || (data.availableSeatNumbers is list && data.availableSeatNumbers.size() <= 15 && (data.availableSeatNumbers.size() == 0 || data.availableSeatNumbers[0] is int))) &&
+        (!('blockedSeatNumbers' in changed) || data.blockedSeatNumbers == null || (data.blockedSeatNumbers is list && data.blockedSeatNumbers.size() <= 15 && (data.blockedSeatNumbers.size() == 0 || data.blockedSeatNumbers[0] is int))) &&
+        (!('seatStatuses' in changed) || data.seatStatuses == null || (data.seatStatuses is map && data.seatStatuses.size() <= 15)) &&
+        (!('seatHistory' in changed) || data.seatHistory == null || (data.seatHistory is list && data.seatHistory.size() <= 60 && (data.seatHistory.size() == 0 || data.seatHistory[0] is map))) &&
         (!('description' in changed) || data.description == null || (data.description is string && data.description.size() <= 500)) &&
         (!('additionalInfo' in changed) || data.additionalInfo == null || (data.additionalInfo is string && data.additionalInfo.size() <= 500)) &&
-        (!('status' in changed) || data.status in ['available', 'partially_reserved', 'full', 'in_progress', 'completed', 'cancelled', 'expired']) &&
+        (!('status' in changed) || data.status in ['available', 'partially_reserved', 'full', 'reservations_closed', 'in_progress', 'completed', 'cancelled', 'expired']) &&
+        (!('reservationsClosed' in changed) || data.reservationsClosed is bool) &&
+        (!('bookingsClosedAt' in changed) || data.bookingsClosedAt == null || data.bookingsClosedAt is timestamp) &&
+        (!('autoStartedAt' in changed) || data.autoStartedAt == null || data.autoStartedAt is timestamp) &&
+        (!('autoStartPushSentAt' in changed) || data.autoStartPushSentAt == null || data.autoStartPushSentAt is timestamp) &&
         (!('cancelReason' in changed) || data.cancelReason == null || (data.cancelReason is string && data.cancelReason.size() <= 240)) &&
         (!('cancelledAt' in changed) || data.cancelledAt == null || data.cancelledAt is timestamp) &&
         (!('startedAt' in changed) || data.startedAt == null || data.startedAt is timestamp) &&
         (!('completedAt' in changed) || data.completedAt == null || data.completedAt is timestamp) &&
+        (!('completedBy' in changed) || data.completedBy == null || (data.completedBy is string && data.completedBy.size() <= 128)) &&
+        (!('completedByName' in changed) || data.completedByName == null || (data.completedByName is string && data.completedByName.size() <= 100)) &&
         (!('historyExpiresAt' in changed) || data.historyExpiresAt == null || data.historyExpiresAt is timestamp) &&
         (!('ttlDeleteAt' in changed) || data.ttlDeleteAt == null || data.ttlDeleteAt is timestamp) &&
         (!('updatedAt' in changed) || data.updatedAt is timestamp);
+    }
+
+    function isOccupiedSeatPreserved(prevMap, nextMap, k) {
+      return !(k in prevMap) ||
+        !(prevMap[k] in ['reserved', 'validated']) ||
+        (k in nextMap && nextMap[k] == prevMap[k]);
+    }
+
+    function areAllOccupiedSeatsPreserved(prevData, nextData) {
+      return !('seatStatuses' in prevData) ||
+        !(prevData.seatStatuses is map) || (
+          nextData.seatStatuses is map &&
+          isOccupiedSeatPreserved(prevData.seatStatuses, nextData.seatStatuses, '1') &&
+          isOccupiedSeatPreserved(prevData.seatStatuses, nextData.seatStatuses, '2') &&
+          isOccupiedSeatPreserved(prevData.seatStatuses, nextData.seatStatuses, '3') &&
+          isOccupiedSeatPreserved(prevData.seatStatuses, nextData.seatStatuses, '4') &&
+          isOccupiedSeatPreserved(prevData.seatStatuses, nextData.seatStatuses, '5') &&
+          isOccupiedSeatPreserved(prevData.seatStatuses, nextData.seatStatuses, '6') &&
+          isOccupiedSeatPreserved(prevData.seatStatuses, nextData.seatStatuses, '7') &&
+          isOccupiedSeatPreserved(prevData.seatStatuses, nextData.seatStatuses, '8') &&
+          isOccupiedSeatPreserved(prevData.seatStatuses, nextData.seatStatuses, '9') &&
+          isOccupiedSeatPreserved(prevData.seatStatuses, nextData.seatStatuses, '10') &&
+          isOccupiedSeatPreserved(prevData.seatStatuses, nextData.seatStatuses, '11') &&
+          isOccupiedSeatPreserved(prevData.seatStatuses, nextData.seatStatuses, '12') &&
+          isOccupiedSeatPreserved(prevData.seatStatuses, nextData.seatStatuses, '13') &&
+          isOccupiedSeatPreserved(prevData.seatStatuses, nextData.seatStatuses, '14') &&
+          isOccupiedSeatPreserved(prevData.seatStatuses, nextData.seatStatuses, '15')
+        );
     }
 
     function isValidScheduledBooking(data, bookingId) {
@@ -878,7 +935,8 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'id', 'tripId', 'driverId', 'passengerId', 'passengerName', 'passengerPhotoURL', 'passengerPhone',
-          'pickupAddress', 'pickupReference', 'pickupNotes', 'seatsReserved', 'pricePerSeat',
+          'pickupAddress', 'pickupReference', 'pickupNotes', 'boardingModality', 'dropoffLocation',
+          'seatsReserved', 'seatNumbers', 'ticketIds', 'pricePerSeat', 'totalPrice',
           'tripOriginCity', 'tripDestinationCity', 'tripDepartureDate', 'tripDepartureTime',
           'tripDepartureTimestamp', 'tripDepartureLocation', 'driverName', 'driverPhotoURL',
           'driverRating', 'vehicleInfo', 'status', 'cancelReason', 'cancelledBy', 'cancelledAt',
@@ -896,8 +954,13 @@ service cloud.firestore {
         isValidString(data.pickupAddress, 5, 240) &&
         (!('pickupReference' in data) || data.pickupReference == null || (data.pickupReference is string && data.pickupReference.size() <= 180)) &&
         (!('pickupNotes' in data) || data.pickupNotes == null || (data.pickupNotes is string && data.pickupNotes.size() <= 300)) &&
-        data.seatsReserved is int && data.seatsReserved == 1 &&
+        (!('boardingModality' in data) || data.boardingModality == null || data.boardingModality in ['door_to_door', 'meeting_point']) &&
+        (!('dropoffLocation' in data) || data.dropoffLocation == null || (data.dropoffLocation is string && data.dropoffLocation.size() <= 240)) &&
+        data.seatsReserved is int && data.seatsReserved >= 1 && data.seatsReserved <= 15 &&
+        (!('seatNumbers' in data) || data.seatNumbers == null || (data.seatNumbers is list && data.seatNumbers.size() == data.seatsReserved)) &&
+        (!('ticketIds' in data) || data.ticketIds == null || (data.ticketIds is list && data.ticketIds.size() == data.seatsReserved)) &&
         data.pricePerSeat is number && data.pricePerSeat > 0 && data.pricePerSeat <= 5000 &&
+        (!('totalPrice' in data) || data.totalPrice == null || (data.totalPrice is number && data.totalPrice > 0 && data.totalPrice <= 75000)) &&
         isValidString(data.tripOriginCity, 2, 120) &&
         isValidString(data.tripDestinationCity, 2, 120) &&
         isValidString(data.tripDepartureDate, 4, 20) &&
@@ -928,7 +991,8 @@ service cloud.firestore {
         changed.size() > 0 &&
         changed.hasOnly([
           'passengerName', 'passengerPhotoURL', 'passengerPhone',
-          'pickupAddress', 'pickupReference', 'pickupNotes', 'pricePerSeat',
+          'pickupAddress', 'pickupReference', 'pickupNotes', 'boardingModality', 'dropoffLocation',
+          'seatsReserved', 'seatNumbers', 'ticketIds', 'pricePerSeat', 'totalPrice',
           'tripOriginCity', 'tripDestinationCity', 'tripDepartureDate', 'tripDepartureTime',
           'tripDepartureTimestamp', 'tripDepartureLocation', 'driverName', 'driverPhotoURL',
           'driverRating', 'vehicleInfo', 'status', 'cancelReason', 'cancelledBy', 'cancelledAt',
@@ -940,7 +1004,13 @@ service cloud.firestore {
         (!('pickupAddress' in changed) || isValidString(data.pickupAddress, 5, 240)) &&
         (!('pickupReference' in changed) || data.pickupReference == null || (data.pickupReference is string && data.pickupReference.size() <= 180)) &&
         (!('pickupNotes' in changed) || data.pickupNotes == null || (data.pickupNotes is string && data.pickupNotes.size() <= 300)) &&
+        (!('boardingModality' in changed) || data.boardingModality == null || data.boardingModality in ['door_to_door', 'meeting_point']) &&
+        (!('dropoffLocation' in changed) || data.dropoffLocation == null || (data.dropoffLocation is string && data.dropoffLocation.size() <= 240)) &&
+        (!('seatsReserved' in changed) || (data.seatsReserved is int && data.seatsReserved >= 1 && data.seatsReserved <= 15)) &&
+        (!('seatNumbers' in changed) || data.seatNumbers == null || (data.seatNumbers is list && data.seatNumbers.size() == data.seatsReserved)) &&
+        (!('ticketIds' in changed) || data.ticketIds == null || (data.ticketIds is list && data.ticketIds.size() == data.seatsReserved)) &&
         (!('pricePerSeat' in changed) || (data.pricePerSeat is number && data.pricePerSeat > 0 && data.pricePerSeat <= 5000)) &&
+        (!('totalPrice' in changed) || data.totalPrice == null || (data.totalPrice is number && data.totalPrice > 0 && data.totalPrice <= 75000)) &&
         (!('tripOriginCity' in changed) || isValidString(data.tripOriginCity, 2, 120)) &&
         (!('tripDestinationCity' in changed) || isValidString(data.tripDestinationCity, 2, 120)) &&
         (!('tripDepartureDate' in changed) || isValidString(data.tripDepartureDate, 4, 20)) &&
@@ -963,9 +1033,10 @@ service cloud.firestore {
       return tripData.driverId == bookingData.driverId &&
         tripData.driverId != request.auth.uid &&
         tripData.status in ['available', 'partially_reserved'] &&
-        tripData.availableSeats >= 1 &&
+        (!('reservationsClosed' in tripData) || tripData.reservationsClosed != true) &&
+        tripData.availableSeats >= bookingData.seatsReserved &&
         tripData.departureAt > request.time &&
-        tripAfterData.availableSeats == tripData.availableSeats - 1;
+        tripAfterData.availableSeats == tripData.availableSeats - bookingData.seatsReserved;
     }
 
     function isBookingMatchingTripDriverAndOpen(bookingData) {
@@ -973,6 +1044,104 @@ service cloud.firestore {
       return exists(tripPath) &&
         existsAfter(tripPath) &&
         isBookingMatchingTripDataAndOpen(get(tripPath).data, getAfter(tripPath).data, bookingData);
+    }
+
+    function isValidScheduledTicket(data, ticketId) {
+      return data.keys().hasAll([
+          'id', 'ticketNumber', 'qrToken', 'bookingId', 'tripId', 'driverId', 'driverName',
+          'passengerId', 'passengerName', 'vehicleType', 'originCity', 'destinationCity',
+          'departureDate', 'departureTime', 'departureTimestamp', 'departureLocation',
+          'pickupAddress', 'boardingModality', 'seatNumber', 'totalSeatsInBooking',
+          'unitPrice', 'totalBookingValue', 'status', 'purchasedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ticketNumber', 'qrToken', 'bookingId', 'tripId', 'driverId', 'driverName', 'driverPhotoURL',
+          'passengerId', 'passengerName', 'passengerPhone', 'vehicleType', 'vehicleInfo',
+          'originCity', 'destinationCity', 'departureDate', 'departureTime', 'departureTimestamp', 'departureLocation',
+          'pickupAddress', 'pickupReference', 'dropoffLocation', 'boardingModality',
+          'seatNumber', 'totalSeatsInBooking', 'unitPrice', 'totalBookingValue',
+          'status', 'purchasedAt', 'validatedAt', 'validatedBy', 'cancelledAt',
+          'createdAt', 'updatedAt', 'ttlDeleteAt'
+        ]) &&
+        data.id == ticketId &&
+        isValidId(data.id) &&
+        isValidString(data.ticketNumber, 6, 32) &&
+        isValidString(data.qrToken, 8, 120) &&
+        isValidId(data.bookingId) &&
+        isValidId(data.tripId) &&
+        isValidId(data.driverId) &&
+        isValidString(data.driverName, 2, 100) &&
+        (!('driverPhotoURL' in data) || data.driverPhotoURL == null || (data.driverPhotoURL is string && data.driverPhotoURL.size() <= 500)) &&
+        isValidId(data.passengerId) &&
+        isValidString(data.passengerName, 2, 100) &&
+        (!('passengerPhone' in data) || data.passengerPhone == null || (data.passengerPhone is string && data.passengerPhone.size() <= 25)) &&
+        data.vehicleType in ['car', 'moto', 'van'] &&
+        (!('vehicleInfo' in data) || data.vehicleInfo == null || isValidRideVehicleInfoMap(data.vehicleInfo)) &&
+        isValidString(data.originCity, 2, 120) &&
+        isValidString(data.destinationCity, 2, 120) &&
+        isValidString(data.departureDate, 4, 20) &&
+        isValidString(data.departureTime, 4, 10) &&
+        data.departureTimestamp is number && data.departureTimestamp > 0 &&
+        isValidString(data.departureLocation, 3, 240) &&
+        isValidString(data.pickupAddress, 5, 240) &&
+        (!('pickupReference' in data) || data.pickupReference == null || (data.pickupReference is string && data.pickupReference.size() <= 180)) &&
+        (!('dropoffLocation' in data) || data.dropoffLocation == null || (data.dropoffLocation is string && data.dropoffLocation.size() <= 240)) &&
+        data.boardingModality in ['door_to_door', 'meeting_point'] &&
+        data.seatNumber is int && data.seatNumber >= 1 && data.seatNumber <= 15 &&
+        data.totalSeatsInBooking is int && data.totalSeatsInBooking >= 1 && data.totalSeatsInBooking <= 15 &&
+        data.unitPrice is number && data.unitPrice > 0 && data.unitPrice <= 5000 &&
+        data.totalBookingValue is number && data.totalBookingValue > 0 && data.totalBookingValue <= 75000 &&
+        data.status in ['reserved', 'validated', 'cancelled', 'completed'] &&
+        data.purchasedAt is timestamp &&
+        (!('validatedAt' in data) || data.validatedAt == null || data.validatedAt is timestamp) &&
+        (!('validatedBy' in data) || data.validatedBy == null || (data.validatedBy is string && data.validatedBy.size() <= 128)) &&
+        (!('cancelledAt' in data) || data.cancelledAt == null || data.cancelledAt is timestamp) &&
+        (!('ttlDeleteAt' in data) || data.ttlDeleteAt == null || data.ttlDeleteAt is timestamp) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidScheduledTicketUpdate(data, prev, ticketId) {
+      let changed = data.diff(prev).affectedKeys();
+      return (!('id' in prev) || data.id == prev.id) &&
+        (!('ticketNumber' in prev) || data.ticketNumber == prev.ticketNumber) &&
+        (!('qrToken' in prev) || data.qrToken == prev.qrToken) &&
+        (!('bookingId' in prev) || data.bookingId == prev.bookingId) &&
+        (!('tripId' in prev) || data.tripId == prev.tripId) &&
+        (!('driverId' in prev) || data.driverId == prev.driverId) &&
+        (!('passengerId' in prev) || data.passengerId == prev.passengerId) &&
+        (!('seatNumber' in prev) || data.seatNumber == prev.seatNumber) &&
+        (!('createdAt' in prev) || data.createdAt == prev.createdAt) &&
+        (!('id' in data) || data.id == ticketId) &&
+        changed.size() > 0 &&
+        changed.hasOnly([
+          'status', 'validatedAt', 'validatedBy', 'cancelledAt', 'ttlDeleteAt',
+          'originCity', 'destinationCity', 'departureDate', 'departureTime',
+          'departureTimestamp', 'departureLocation', 'unitPrice', 'totalBookingValue', 'updatedAt'
+        ]) &&
+        (!('status' in changed) || data.status in ['reserved', 'validated', 'cancelled', 'completed']) &&
+        (!('validatedAt' in changed) || data.validatedAt == null || data.validatedAt is timestamp) &&
+        (!('validatedBy' in changed) || data.validatedBy == null || (data.validatedBy is string && data.validatedBy.size() <= 128)) &&
+        (!('cancelledAt' in changed) || data.cancelledAt == null || data.cancelledAt is timestamp) &&
+        (!('ttlDeleteAt' in changed) || data.ttlDeleteAt == null || data.ttlDeleteAt is timestamp) &&
+        (!('originCity' in changed) || isValidString(data.originCity, 2, 120)) &&
+        (!('destinationCity' in changed) || isValidString(data.destinationCity, 2, 120)) &&
+        (!('departureDate' in changed) || isValidString(data.departureDate, 4, 20)) &&
+        (!('departureTime' in changed) || isValidString(data.departureTime, 4, 10)) &&
+        (!('departureTimestamp' in changed) || (data.departureTimestamp is number && data.departureTimestamp > 0)) &&
+        (!('departureLocation' in changed) || isValidString(data.departureLocation, 3, 240)) &&
+        (!('unitPrice' in changed) || (data.unitPrice is number && data.unitPrice > 0 && data.unitPrice <= 5000)) &&
+        (!('totalBookingValue' in changed) || (data.totalBookingValue is number && data.totalBookingValue > 0 && data.totalBookingValue <= 75000)) &&
+        (!('updatedAt' in changed) || data.updatedAt is timestamp);
+    }
+
+    function isBookingConfirmedAfterForTicket(ticketData) {
+      let bookingPath = /databases/$(database)/documents/scheduledTripBookings/$(ticketData.bookingId);
+      return existsAfter(bookingPath) &&
+        getAfter(bookingPath).data.status == 'confirmed' &&
+        getAfter(bookingPath).data.tripId == ticketData.tripId &&
+        getAfter(bookingPath).data.driverId == ticketData.driverId &&
+        getAfter(bookingPath).data.passengerId == request.auth.uid;
     }
 
     function isValidScheduledChat(data, chatId) {
@@ -1078,32 +1247,34 @@ service cloud.firestore {
         isValidScheduledChatDataForMessage(get(chatPath).data, get(tripPath).data, msgData);
     }
 
-    function isPassengerReservingOwnBookingOnTrip(tripId) {
+    function isPassengerReservingOwnBookingOnTrip(tripId, seatDelta) {
       let bookingPath = /databases/$(database)/documents/scheduledTripBookings/$(('bkg_' + tripId + '_' + request.auth.uid));
       return existsAfter(bookingPath) &&
         getAfter(bookingPath).data.status == 'confirmed' &&
         getAfter(bookingPath).data.tripId == tripId &&
-        getAfter(bookingPath).data.passengerId == request.auth.uid;
+        getAfter(bookingPath).data.passengerId == request.auth.uid &&
+        getAfter(bookingPath).data.seatsReserved == seatDelta;
     }
 
-    function isPassengerCancellingOwnBookingOnTrip(tripId) {
+    function isPassengerCancellingOwnBookingOnTrip(tripId, seatDelta) {
       let bookingPath = /databases/$(database)/documents/scheduledTripBookings/$(('bkg_' + tripId + '_' + request.auth.uid));
       return exists(bookingPath) &&
         get(bookingPath).data.status == 'confirmed' &&
-        getAfter(bookingPath).data.status == 'cancelled';
+        getAfter(bookingPath).data.status == 'cancelled' &&
+        get(bookingPath).data.seatsReserved == seatDelta;
     }
 
-    function isTripDataOpenForPassengerCancel(tripData, tripAfterData) {
+    function isTripDataOpenForPassengerCancel(tripData, tripAfterData, seatsReleased) {
       return tripData.status in ['available', 'partially_reserved', 'full'] &&
         (!('departureAt' in tripData) || !(tripData.departureAt is timestamp) || tripData.departureAt + duration.value(2, 'm') > request.time) &&
-        tripAfterData.availableSeats == tripData.availableSeats + 1;
+        tripAfterData.availableSeats == tripData.availableSeats + seatsReleased;
     }
 
-    function isPassengerCancelBookingTripSync(tripId) {
+    function isPassengerCancelBookingTripSync(tripId, seatsReleased) {
       let tripPath = /databases/$(database)/documents/scheduledTrips/$(tripId);
       return exists(tripPath) &&
         existsAfter(tripPath) &&
-        isTripDataOpenForPassengerCancel(get(tripPath).data, getAfter(tripPath).data);
+        isTripDataOpenForPassengerCancel(get(tripPath).data, getAfter(tripPath).data, seatsReleased);
     }
 
     function isDriverTripAfterStatus(tripId, expectedStatus) {
@@ -1205,7 +1376,7 @@ service cloud.firestore {
             isOwner(driverId) &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'name', 'photoURL', 'online', 'available', 'currentLocation',
-              'vehicleId', 'carVehicleId', 'motoVehicleId', 'activeVehicleType', 'vehicleSummary',
+              'vehicleId', 'carVehicleId', 'motoVehicleId', 'vanVehicleId', 'activeVehicleType', 'vehicleSummary',
               'pixKey', 'approvalStatus', 'submittedAt', 'totalRides', 'totalEarnings', 'updatedAt'
             ]) &&
             (!('totalRides' in incoming().diff(existing()).affectedKeys()) ||
@@ -1719,7 +1890,7 @@ service cloud.firestore {
         resource == null ||
         isAdmin() ||
         existing().driverId == request.auth.uid ||
-        existing().status in ['available', 'partially_reserved', 'full', 'in_progress', 'completed', 'cancelled', 'expired']
+        existing().status in ['available', 'partially_reserved', 'full', 'reservations_closed', 'in_progress', 'completed', 'cancelled', 'expired']
       );
       allow list: if isSignedIn();
       allow create: if isSignedIn() &&
@@ -1729,7 +1900,10 @@ service cloud.firestore {
         incoming().driverId == request.auth.uid &&
         (isDriverApproved(request.auth.uid) || isAdmin()) &&
         incoming().status == 'available' &&
-        incoming().availableSeats == incoming().totalSeats &&
+        (!('reservationsClosed' in incoming()) || incoming().reservationsClosed == false) &&
+        incoming().availableSeats >= 1 &&
+        incoming().availableSeats <= incoming().totalSeats &&
+        (!('availableSeatNumbers' in incoming()) || incoming().availableSeatNumbers == null || incoming().availableSeatNumbers.size() == incoming().availableSeats) &&
         incoming().departureAt > request.time &&
         incoming().departureAt <= request.time + duration.value(7, 'd') + duration.value(5, 'm') &&
         incoming().createdAt == request.time &&
@@ -1738,7 +1912,7 @@ service cloud.firestore {
         isValidId(tripId) &&
         isValidScheduledTripUpdate(incoming(), existing(), tripId) &&
         incoming().updatedAt == request.time && (
-          // Driver manages own trip (edit, start, complete, cancel, expire)
+          // Driver manages own trip (edit, seat blocks, start, complete, cancel, expire)
           (
             existing().driverId == request.auth.uid && (
               // Edit trip details before departure / terminal state
@@ -1746,48 +1920,85 @@ service cloud.firestore {
                 existing().status in ['available', 'partially_reserved', 'full'] &&
                 incoming().departureAt > request.time &&
                 incoming().departureAt <= request.time + duration.value(7, 'd') + duration.value(5, 'm') &&
-                incoming().totalSeats >= (existing().totalSeats - existing().availableSeats) &&
-                incoming().availableSeats == incoming().totalSeats - (existing().totalSeats - existing().availableSeats) &&
+                incoming().availableSeats >= 0 &&
+                incoming().availableSeats <= incoming().totalSeats &&
+                areAllOccupiedSeatsPreserved(existing(), incoming()) &&
                 ((incoming().availableSeats == 0 && incoming().status == 'full') ||
-                  (incoming().availableSeats == incoming().totalSeats && incoming().status == 'available') ||
-                  (incoming().availableSeats > 0 && incoming().availableSeats < incoming().totalSeats && incoming().status == 'partially_reserved')) &&
+                  (incoming().availableSeats > 0 && incoming().status in ['available', 'partially_reserved'])) &&
                 incoming().diff(existing()).affectedKeys().hasOnly([
                   'originCity', 'destinationCity', 'departureDate', 'departureTime',
                   'departureTimestamp', 'departureAt', 'departureLocation', 'pricePerSeat',
-                  'totalSeats', 'availableSeats', 'status', 'description', 'additionalInfo',
-                  'ttlDeleteAt', 'updatedAt'
+                  'totalSeats', 'availableSeats', 'seatNumbers', 'availableSeatNumbers',
+                  'blockedSeatNumbers', 'seatStatuses', 'seatHistory', 'status',
+                  'description', 'additionalInfo', 'ttlDeleteAt', 'updatedAt'
                 ])
               ) ||
-              // Start trip
+              // Driver toggles seat block/availability after publishing without touching reserved/validated seats
               (
                 existing().status in ['available', 'partially_reserved', 'full'] &&
+                incoming().seatStatuses is map &&
+                incoming().availableSeats is int &&
+                incoming().availableSeats >= 0 &&
+                incoming().availableSeats <= existing().totalSeats &&
+                areAllOccupiedSeatsPreserved(existing(), incoming()) &&
+                ((incoming().availableSeats == 0 && incoming().status == 'full') ||
+                  (incoming().availableSeats > 0 && incoming().status in ['available', 'partially_reserved'])) &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'seatStatuses', 'availableSeats', 'availableSeatNumbers',
+                  'blockedSeatNumbers', 'seatHistory', 'status', 'updatedAt'
+                ])
+              ) ||
+              // Driver marks seat as validated in seatStatuses when validating a digital pass
+              (
+                existing().status in ['available', 'partially_reserved', 'full', 'in_progress'] &&
+                incoming().seatStatuses is map &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['seatStatuses', 'seatHistory', 'updatedAt'])
+              ) ||
+              // Start trip manually by driver
+              (
+                existing().status in ['available', 'partially_reserved', 'full', 'reservations_closed'] &&
                 incoming().status == 'in_progress' &&
                 incoming().startedAt == request.time &&
                 incoming().availableSeats == existing().availableSeats &&
                 incoming().totalSeats == existing().totalSeats &&
-                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'startedAt', 'ttlDeleteAt', 'updatedAt'])
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'reservationsClosed', 'bookingsClosedAt', 'startedAt', 'ttlDeleteAt', 'updatedAt'
+                ])
               ) ||
-              // Complete / close trip
+              // Complete / close trip manually by driver (never auto-reactivated)
               (
-                existing().status in ['available', 'partially_reserved', 'full', 'in_progress'] &&
+                existing().status in ['available', 'partially_reserved', 'full', 'reservations_closed', 'in_progress'] &&
                 incoming().status == 'completed' &&
                 incoming().completedAt == request.time &&
+                (!('completedBy' in incoming()) || incoming().completedBy == request.auth.uid) &&
                 incoming().availableSeats == existing().availableSeats &&
                 incoming().totalSeats == existing().totalSeats &&
-                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'completedAt', 'historyExpiresAt', 'ttlDeleteAt', 'updatedAt'])
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'reservationsClosed', 'completedAt', 'completedBy', 'completedByName',
+                  'historyExpiresAt', 'ttlDeleteAt', 'updatedAt'
+                ])
               ) ||
               // Cancel trip
               (
-                existing().status in ['available', 'partially_reserved', 'full', 'in_progress'] &&
+                existing().status in ['available', 'partially_reserved', 'full', 'reservations_closed', 'in_progress'] &&
                 incoming().status == 'cancelled' &&
                 incoming().cancelledAt == request.time &&
                 incoming().availableSeats == existing().availableSeats &&
                 incoming().totalSeats == existing().totalSeats &&
-                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cancelReason', 'cancelledAt', 'historyExpiresAt', 'ttlDeleteAt', 'updatedAt'])
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'reservationsClosed', 'cancelReason', 'cancelledAt', 'historyExpiresAt', 'ttlDeleteAt', 'updatedAt'
+                ])
               ) ||
-              // Mark past trip expired or repair stale historyExpiresAt anchored to departureAt + 24h
+              // Stamp autoStartPushSentAt idempotency marker
               (
-                existing().status in ['available', 'partially_reserved', 'full', 'expired'] &&
+                existing().status == 'in_progress' &&
+                incoming().status == 'in_progress' &&
+                incoming().autoStartPushSentAt == request.time &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['autoStartPushSentAt', 'updatedAt'])
+              ) ||
+              // Repair stale historyExpiresAt on already-expired legacy trip
+              (
+                existing().status == 'expired' &&
                 'departureAt' in existing() &&
                 existing().departureAt is timestamp &&
                 existing().departureAt <= request.time &&
@@ -1806,51 +2017,63 @@ service cloud.firestore {
               )
             )
           ) ||
-          // Passenger atomic booking cancellation (increment 1 seat, tied to booking doc; no restriction read needed to release seat)
+          // Passenger atomic booking cancellation (restore 1..15 seats + seatStatuses while preserving blocked seats)
           (
             existing().driverId != request.auth.uid &&
             existing().status in ['available', 'partially_reserved', 'full'] &&
+            (!('reservationsClosed' in existing()) || existing().reservationsClosed != true) &&
             existing().availableSeats < existing().totalSeats &&
             (!('departureAt' in existing()) || !(existing().departureAt is timestamp) || existing().departureAt + duration.value(2, 'm') > request.time) &&
-            incoming().availableSeats == existing().availableSeats + 1 &&
+            incoming().availableSeats is int &&
+            incoming().availableSeats > existing().availableSeats &&
+            incoming().availableSeats <= existing().totalSeats &&
             incoming().totalSeats == existing().totalSeats &&
-            ((incoming().availableSeats == existing().totalSeats && incoming().status == 'available') ||
-              (incoming().availableSeats < existing().totalSeats && incoming().status == 'partially_reserved')) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['availableSeats', 'status', 'updatedAt']) &&
-            isPassengerCancellingOwnBookingOnTrip(tripId)
+            ((incoming().availableSeats == 0 && incoming().status == 'full') ||
+              (incoming().availableSeats > 0 && incoming().status in ['available', 'partially_reserved'])) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'availableSeats', 'availableSeatNumbers', 'seatStatuses', 'seatHistory', 'status', 'updatedAt'
+            ]) &&
+            isPassengerCancellingOwnBookingOnTrip(tripId, incoming().availableSeats - existing().availableSeats)
           ) ||
-          // Passenger atomic seat reservation (decrement 1 seat, tied to booking doc)
+          // Passenger atomic seat reservation (decrement 1..15 seats + update seatStatuses while preserving blocked seats)
           (
             existing().driverId != request.auth.uid &&
             existing().status in ['available', 'partially_reserved'] &&
+            (!('reservationsClosed' in existing()) || existing().reservationsClosed != true) &&
             existing().availableSeats >= 1 &&
             existing().departureAt > request.time &&
-            incoming().availableSeats == existing().availableSeats - 1 &&
+            incoming().availableSeats is int &&
+            incoming().availableSeats >= 0 &&
+            incoming().availableSeats < existing().availableSeats &&
+            existing().availableSeats - incoming().availableSeats <= 15 &&
             incoming().totalSeats == existing().totalSeats &&
             ((incoming().availableSeats == 0 && incoming().status == 'full') ||
-              (incoming().availableSeats > 0 && incoming().status == 'partially_reserved')) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['availableSeats', 'status', 'updatedAt']) &&
+              (incoming().availableSeats > 0 && incoming().status in ['available', 'partially_reserved'])) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'availableSeats', 'availableSeatNumbers', 'seatStatuses', 'seatHistory', 'status', 'updatedAt'
+            ]) &&
             !isCallerRestricted() &&
-            isPassengerReservingOwnBookingOnTrip(tripId)
+            isPassengerReservingOwnBookingOnTrip(tripId, existing().availableSeats - incoming().availableSeats)
           ) ||
-          // Any signed-in user may mark an already-past unstarted trip expired (or repair stale historyExpiresAt)
+          // Automatic departure cut-off: any signed-in user may idempotently advance a due trip to in_progress + reservationsClosed
+          // while strictly preserving all seats and confirmed passenger data (never touching completed or cancelled trips).
           (
-            existing().status in ['available', 'partially_reserved', 'full', 'expired'] &&
+            existing().status in ['available', 'partially_reserved', 'full', 'reservations_closed'] &&
             'departureAt' in existing() &&
             existing().departureAt is timestamp &&
             existing().departureAt <= request.time &&
-            incoming().status == 'expired' &&
-            (!('historyExpiresAt' in incoming()) || (
-              incoming().historyExpiresAt is timestamp &&
-              incoming().historyExpiresAt >= existing().departureAt + duration.value(23, 'h') &&
-              incoming().historyExpiresAt <= existing().departureAt + duration.value(25, 'h')
-            )) &&
-            (!('ttlDeleteAt' in incoming()) || (
-              incoming().ttlDeleteAt is timestamp &&
-              incoming().ttlDeleteAt >= existing().departureAt + duration.value(23, 'h') &&
-              incoming().ttlDeleteAt <= existing().departureAt + duration.value(25, 'h')
-            )) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'historyExpiresAt', 'ttlDeleteAt', 'updatedAt'])
+            incoming().status == 'in_progress' &&
+            incoming().reservationsClosed == true &&
+            incoming().bookingsClosedAt == request.time &&
+            incoming().autoStartedAt == request.time &&
+            incoming().startedAt == request.time &&
+            incoming().ttlDeleteAt == null &&
+            incoming().availableSeats == existing().availableSeats &&
+            incoming().totalSeats == existing().totalSeats &&
+            incoming().seatStatuses == existing().seatStatuses &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'reservationsClosed', 'bookingsClosedAt', 'autoStartedAt', 'startedAt', 'ttlDeleteAt', 'updatedAt'
+            ])
           ) ||
           isAdmin()
         );
@@ -1882,7 +2105,8 @@ service cloud.firestore {
         isValidScheduledBooking(incoming(), bookingId) &&
         incoming().passengerId == request.auth.uid &&
         incoming().status == 'confirmed' &&
-        incoming().seatsReserved == 1 &&
+        incoming().seatsReserved >= 1 &&
+        incoming().seatsReserved <= 15 &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         isBookingMatchingTripDriverAndOpen(incoming());
@@ -1910,6 +2134,17 @@ service cloud.firestore {
               )
             )
           ) ||
+          // Driver propagates edited trip summary fields onto active bookings
+          (
+            existing().driverId == request.auth.uid &&
+            existing().status == 'confirmed' &&
+            incoming().status == 'confirmed' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'pricePerSeat', 'totalPrice', 'tripOriginCity', 'tripDestinationCity',
+              'tripDepartureDate', 'tripDepartureTime', 'tripDepartureTimestamp',
+              'tripDepartureLocation', 'ttlDeleteAt', 'updatedAt'
+            ])
+          ) ||
           // Passenger cancels own confirmed booking before trip departure/in_progress
           (
             existing().passengerId == request.auth.uid &&
@@ -1920,7 +2155,7 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly([
               'status', 'cancelReason', 'cancelledBy', 'cancelledAt', 'ttlDeleteAt', 'updatedAt'
             ]) &&
-            isPassengerCancelBookingTripSync(existing().tripId)
+            isPassengerCancelBookingTripSync(existing().tripId, existing().seatsReserved)
           ) ||
           // Passenger re-books a previously cancelled booking on same trip
           (
@@ -1929,7 +2164,8 @@ service cloud.firestore {
             incoming().status == 'confirmed' &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'status', 'pickupAddress', 'pickupReference', 'pickupNotes',
-              'passengerName', 'passengerPhone', 'passengerPhotoURL', 'pricePerSeat',
+              'boardingModality', 'dropoffLocation', 'seatsReserved', 'seatNumbers', 'ticketIds',
+              'passengerName', 'passengerPhone', 'passengerPhotoURL', 'pricePerSeat', 'totalPrice',
               'tripOriginCity', 'tripDestinationCity', 'tripDepartureDate', 'tripDepartureTime',
               'tripDepartureTimestamp', 'tripDepartureLocation',
               'driverName', 'driverPhotoURL', 'driverRating', 'vehicleInfo',
@@ -1941,6 +2177,81 @@ service cloud.firestore {
           isAdmin()
         );
       allow delete: if isValidId(bookingId) && isSignedIn() && (
+        (
+          existing().driverId == request.auth.uid &&
+          isParentScheduledTripCleanupReady(existing().tripId)
+        ) ||
+        isAdmin()
+      );
+    }
+
+    // Individual Digital Tickets per Reserved Seat (strictly isolated to passenger, driver, and admin)
+    match /scheduledTripTickets/{ticketId} {
+      allow get: if isValidId(ticketId) && isSignedIn() && (
+        resource == null ||
+        existing().passengerId == request.auth.uid ||
+        existing().driverId == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.passengerId == request.auth.uid ||
+        resource.data.driverId == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isValidId(ticketId) && isSignedIn() &&
+        !isCallerRestricted() &&
+        isValidScheduledTicket(incoming(), ticketId) &&
+        incoming().passengerId == request.auth.uid &&
+        incoming().status == 'reserved' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isBookingConfirmedAfterForTicket(incoming());
+      allow update: if isValidId(ticketId) && isSignedIn() &&
+        isValidScheduledTicketUpdate(incoming(), existing(), ticketId) &&
+        incoming().updatedAt == request.time && (
+          // Driver validates a reserved ticket once (anti-reuse)
+          (
+            existing().driverId == request.auth.uid &&
+            existing().status == 'reserved' &&
+            incoming().status == 'validated' &&
+            incoming().validatedAt == request.time &&
+            incoming().validatedBy == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'validatedAt', 'validatedBy', 'updatedAt'])
+          ) ||
+          // Driver cancels or completes trip -> cascades to linked tickets
+          (
+            existing().driverId == request.auth.uid &&
+            existing().status in ['reserved', 'validated'] && (
+              (
+                incoming().status == 'cancelled' &&
+                incoming().cancelledAt == request.time &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cancelledAt', 'ttlDeleteAt', 'updatedAt'])
+              ) ||
+              (
+                incoming().status == 'completed' &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'ttlDeleteAt', 'updatedAt'])
+              ) ||
+              (
+                incoming().status == existing().status &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'originCity', 'destinationCity', 'departureDate', 'departureTime',
+                  'departureTimestamp', 'departureLocation', 'unitPrice', 'totalBookingValue',
+                  'ttlDeleteAt', 'updatedAt'
+                ])
+              )
+            )
+          ) ||
+          // Passenger cancels own reserved ticket as part of booking cancellation
+          (
+            existing().passengerId == request.auth.uid &&
+            existing().status == 'reserved' &&
+            incoming().status == 'cancelled' &&
+            incoming().cancelledAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cancelledAt', 'ttlDeleteAt', 'updatedAt'])
+          ) ||
+          isAdmin()
+        );
+      allow delete: if isValidId(ticketId) && isSignedIn() && (
         (
           existing().driverId == request.auth.uid &&
           isParentScheduledTripCleanupReady(existing().tripId)

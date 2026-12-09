@@ -15,7 +15,7 @@ export type RideStatus =
 
 export type PaymentMethod = 'cash' | 'pix';
 export type PaymentStatus = 'pending' | 'paid';
-export type VehicleCategory = 'car' | 'moto';
+export type VehicleCategory = 'car' | 'moto' | 'van';
 
 export type DriverApprovalStatus =
   | 'pending_approval'
@@ -110,6 +110,7 @@ export interface DriverProfile {
   vehicleId?: string;
   carVehicleId?: string;
   motoVehicleId?: string;
+  vanVehicleId?: string;
   activeVehicleType?: VehicleCategory;
   vehicleSummary?: string;
   approvalStatus?: DriverApprovalStatus;
@@ -258,13 +259,17 @@ export interface AppNotification {
     | 'scheduled_trip_booked'
     | 'scheduled_trip_booking_cancelled'
     | 'scheduled_trip_cancelled'
+    | 'scheduled_trip_updated'
     | 'scheduled_trip_started'
     | 'scheduled_trip_completed'
     | 'scheduled_trip_chat'
+    | 'scheduled_ticket_issued'
+    | 'scheduled_ticket_validated'
     | 'system';
   rideId?: string;
   scheduledTripId?: string;
   scheduledBookingId?: string;
+  scheduledTicketId?: string;
   scheduledChatId?: string;
   read: boolean;
   createdAt: string;
@@ -275,6 +280,7 @@ export type ScheduledTripStatus =
   | 'available'
   | 'partially_reserved'
   | 'full'
+  | 'reservations_closed'
   | 'in_progress'
   | 'completed'
   | 'cancelled'
@@ -283,6 +289,29 @@ export type ScheduledTripStatus =
 export type ScheduledBookingStatus = 'confirmed' | 'cancelled' | 'completed';
 
 export type ScheduledTripChatStatus = 'active' | 'closed';
+
+export type SeatStatus = 'available' | 'reserved' | 'validated' | 'blocked';
+
+export type ScheduledSeatHistoryAction =
+  | 'configured'
+  | 'blocked'
+  | 'unblocked'
+  | 'reserved'
+  | 'released'
+  | 'validated';
+
+export interface ScheduledSeatHistoryEntry {
+  at: string;
+  seatNumber: number;
+  action: ScheduledSeatHistoryAction;
+  actorId: string;
+  actorRole: 'driver' | 'passenger' | 'admin' | 'system';
+  note?: string;
+}
+
+export type BoardingModality = 'door_to_door' | 'meeting_point';
+
+export type ScheduledTicketStatus = 'reserved' | 'validated' | 'cancelled' | 'completed';
 
 export interface ScheduledTrip {
   id: string;
@@ -294,20 +323,31 @@ export interface ScheduledTrip {
   vehicleInfo?: RideVehicleInfo;
   originCity: string;
   destinationCity: string;
-  departureDate: string; // YYYY-MM-DD
-  departureTime: string; // HH:mm
+  departureDate: string; // YYYY-MM-DD (America/Fortaleza)
+  departureTime: string; // HH:mm (America/Fortaleza)
   departureTimestamp: number;
   departureLocation: string;
   pricePerSeat: number;
   totalSeats: number;
   availableSeats: number;
+  seatNumbers?: number[];
+  availableSeatNumbers?: number[];
+  blockedSeatNumbers?: number[];
+  seatStatuses?: Record<string, SeatStatus>;
+  seatHistory?: ScheduledSeatHistoryEntry[];
   description?: string;
   additionalInfo?: string;
   status: ScheduledTripStatus;
+  reservationsClosed?: boolean;
+  bookingsClosedAt?: string;
+  autoStartedAt?: string;
+  autoStartPushSentAt?: string;
   cancelReason?: string;
   cancelledAt?: string;
   startedAt?: string;
   completedAt?: string;
+  completedBy?: string;
+  completedByName?: string;
   createdAt: string;
   updatedAt: string;
   historyExpiresAt?: string;
@@ -325,8 +365,13 @@ export interface ScheduledTripBooking {
   pickupAddress: string;
   pickupReference?: string;
   pickupNotes?: string;
+  boardingModality?: BoardingModality;
+  dropoffLocation?: string;
   seatsReserved: number;
+  seatNumbers?: number[];
+  ticketIds?: string[];
   pricePerSeat: number;
+  totalPrice?: number;
   tripOriginCity: string;
   tripDestinationCity: string;
   tripDepartureDate: string;
@@ -340,6 +385,44 @@ export interface ScheduledTripBooking {
   status: ScheduledBookingStatus;
   cancelReason?: string;
   cancelledBy?: 'passenger' | 'driver' | 'admin' | 'system';
+  cancelledAt?: string;
+  createdAt: string;
+  updatedAt: string;
+  ttlDeleteAt?: string;
+}
+
+export interface ScheduledTripTicket {
+  id: string;
+  ticketNumber: string;
+  qrToken: string;
+  bookingId: string;
+  tripId: string;
+  driverId: string;
+  driverName: string;
+  driverPhotoURL?: string;
+  passengerId: string;
+  passengerName: string;
+  passengerPhone?: string;
+  vehicleType: VehicleCategory;
+  vehicleInfo?: RideVehicleInfo;
+  originCity: string;
+  destinationCity: string;
+  departureDate: string;
+  departureTime: string;
+  departureTimestamp: number;
+  departureLocation: string;
+  pickupAddress: string;
+  pickupReference?: string;
+  dropoffLocation?: string;
+  boardingModality: BoardingModality;
+  seatNumber: number;
+  totalSeatsInBooking: number;
+  unitPrice: number;
+  totalBookingValue: number;
+  status: ScheduledTicketStatus;
+  purchasedAt: string;
+  validatedAt?: string;
+  validatedBy?: string;
   cancelledAt?: string;
   createdAt: string;
   updatedAt: string;
@@ -608,6 +691,24 @@ export interface FirebaseMonitoringResponse {
     deleteUtilizationPercent: number | null;
     storageUtilizationPercent: number | null;
   };
+}
+
+export type FavoriteAddressSlot = 'home' | 'work';
+
+export interface FavoriteAddress {
+  id: string;
+  uid: string;
+  slot: FavoriteAddressSlot;
+  label: string;
+  address: string;
+  street?: string;
+  number?: string;
+  neighborhood?: string;
+  city: string;
+  lat: number;
+  lng: number;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export type AppEnvironmentMode = 'firebase' | 'sandbox';

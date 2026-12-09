@@ -169,8 +169,11 @@ export function resolvePushTargetScreen(input: PushMetadataInput): {
         userRole: 'driver',
       };
     case 'scheduled_trip_cancelled':
+    case 'scheduled_trip_updated':
     case 'scheduled_trip_started':
     case 'scheduled_trip_completed':
+    case 'scheduled_ticket_issued':
+    case 'scheduled_ticket_validated':
       return {
         screen: 'scheduled_booking_detail',
         userRole: 'passenger',

@@ -1,4 +1,17 @@
-import type { GeoPointData } from '../types';
+import type { FavoriteAddress, GeoPointData } from '../types';
+import {
+  buildNominatimQueryVariants,
+  extractCityMentionFromQuery,
+  formatReverseGeocodeResponse,
+  getLocalCatalogSuggestions,
+  normalizeSearchText,
+  parseNominatimSearchResults,
+  rankAndDeduplicateSuggestions,
+  type AddressSuggestion,
+  type NominatimRawAddress,
+  type NominatimRawResult,
+  type ReverseGeocodeOutcome,
+} from '../utils/addressSearch';
 import {
   createPersistentCache,
   simplifyRouteCoordinates,
@@ -13,8 +26,9 @@ import {
 export interface RoadRouteResult {
   distanceKm: number;
   durationMinutes: number | null;
-  coordinates: [number, number][]; // [lat, lng] pairs for Leaflet
+  coordinates: [number, number][]; // [lat, lng] pairs for MapLibre/Leaflet
   source: 'road' | 'estimate';
+  routeError?: 'no_route' | 'network_unavailable';
   includesUnpavedSegment?: boolean;
   startedOnUnpaved?: boolean;
   avoidedUnpavedAlternative?: boolean;
@@ -28,6 +42,8 @@ interface OsrmApiResponse {
 export function clearRoutingInMemoryCaches(): void {
   routeCache.clear();
   geocodeCache.clear();
+  suggestionCache.clear();
+  reverseGeocodeCache.clear();
 }
 
 const routeCache = new Map<string, RoadRouteResult>();
@@ -41,13 +57,9 @@ function makeCacheKey(
   origin: Pick<GeoPointData, 'lat' | 'lng'>,
   destination: Pick<GeoPointData, 'lat' | 'lng'>
 ): string {
-  return `${origin.lat.toFixed(4)},${origin.lng.toFixed(4)}->${destination.lat.toFixed(4)},${destination.lng.toFixed(4)}`;
+  return `${origin.lat.toFixed(5)},${origin.lng.toFixed(5)}->${destination.lat.toFixed(5)},${destination.lng.toFixed(5)}`;
 }
 
-/**
- * Pure parser for OSRM GeoJSON route payloads.
- * Converts [lng, lat] GeoJSON coordinates to [lat, lng] for Leaflet.
- */
 export function parseOsrmRouteResponse(payload: unknown): RoadRouteResult | null {
   if (!payload || typeof payload !== 'object') return null;
   const data = payload as OsrmApiResponse;
@@ -90,9 +102,6 @@ export function parseOsrmRouteResponse(payload: unknown): RoadRouteResult | null
   };
 }
 
-/**
- * Formats travel duration in Brazilian Portuguese (e.g., "42 min", "2h 15min").
- */
 export function formatDurationBR(minutes: number | null): string {
   if (minutes === null || !Number.isFinite(minutes) || minutes <= 0) return '—';
   if (minutes < 60) return `${Math.round(minutes)} min`;
@@ -106,10 +115,6 @@ const OSRM_ROUTING_ENDPOINTS = [
   'https://routing.openstreetmap.de/routed-car/route/v1/driving',
 ] as const;
 
-/**
- * Fetches a real driving route along roads using free public OSRM servers (OpenStreetMap data)
- * with automatic multi-provider fallback so mobile drivers stay on real streets.
- */
 export async function fetchRoadRoute(
   origin: Pick<GeoPointData, 'lat' | 'lng'>,
   destination: Pick<GeoPointData, 'lat' | 'lng'>,
@@ -131,7 +136,6 @@ export async function fetchRoadRoute(
     source: 'estimate',
   };
 
-  // Identical coordinates (< ~10m): skip network call
   if (
     Math.abs(origin.lat - destination.lat) < 0.00008 &&
     Math.abs(origin.lng - destination.lng) < 0.00008
@@ -171,6 +175,8 @@ export async function fetchRoadRoute(
     '?overview=full&geometries=geojson&alternatives=3&steps=true&radiuses=250;250',
   ];
 
+  let explicitNoRoute = false;
+
   for (const querySuffix of queryVariants) {
     for (const baseEndpoint of OSRM_ROUTING_ENDPOINTS) {
       if (externalSignal?.aborted) return fallback;
@@ -184,7 +190,11 @@ export async function fetchRoadRoute(
         const url = `${baseEndpoint}/${origin.lng},${origin.lat};${destination.lng},${destination.lat}${querySuffix}`;
         const res = await fetch(url, { signal: controller.signal });
         if (!res.ok) continue;
-        const json = await res.json();
+        const json = (await res.json()) as OsrmApiResponse;
+        if (json?.code === 'NoRoute' || json?.code === 'NoSegment') {
+          explicitNoRoute = true;
+          continue;
+        }
         const parsed = parseOsrmRouteResponse(json);
         if (!parsed || isDegenerateStraightLineGeometry(parsed.coordinates)) continue;
 
@@ -195,7 +205,6 @@ export async function fetchRoadRoute(
         });
         return parsed;
       } catch {
-        // Try next OSM routing provider unless caller aborted
         if (externalSignal?.aborted) return fallback;
       } finally {
         globalThis.clearTimeout(timeoutId);
@@ -204,21 +213,10 @@ export async function fetchRoadRoute(
     }
   }
 
-  return fallback;
+  return explicitNoRoute ? { ...fallback, routeError: 'no_route' } : fallback;
 }
 
-/**
- * Strips diacritics/accents and normalizes whitespace for forgiving Brazilian city matching.
- */
-export function normalizeSearchText(input: string): string {
-  return input
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase()
-    .replace(/[-,()]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
+export { normalizeSearchText };
 
 const DESTINATION_QUERY_ALIASES: Record<string, string> = {
   catanhede: 'cantanhede',
@@ -230,9 +228,6 @@ const DESTINATION_QUERY_ALIASES: Record<string, string> = {
   itapecuru: 'itapecuru mirim',
 };
 
-/**
- * Finds the best matching city from a local GeoPointData list (accent-insensitive).
- */
 export function findMatchingMaranhaoDestination(
   query: string,
   catalog: GeoPointData[]
@@ -240,25 +235,21 @@ export function findMatchingMaranhaoDestination(
   const norm = normalizeSearchText(query);
   if (norm.length < 3) return null;
 
-  // Strip trailing "ma" or "maranhao" if user typed "Sao Luis MA"
   const stripped = norm.replace(/\b(ma|maranhao)\b/g, '').trim();
   const baseTarget = stripped.length >= 3 ? stripped : norm;
   const target = DESTINATION_QUERY_ALIASES[baseTarget] || baseTarget;
 
-  // 1. Exact city name match (before " - MA")
   for (const item of catalog) {
     const cityOnly = normalizeSearchText(item.address.split(' - ')[0]);
     if (cityOnly === target) return item;
   }
 
-  // 2. Unique prefix match (e.g. "sao lu" -> "São Luís - MA (Capital)")
   const prefixMatches = catalog.filter((item) => {
     const cityOnly = normalizeSearchText(item.address.split(' - ')[0]);
     return cityOnly.startsWith(target);
   });
   if (prefixMatches.length === 1) return prefixMatches[0];
 
-  // 3. Unique substring match
   const containsMatches = catalog.filter((item) =>
     normalizeSearchText(item.address).includes(target)
   );
@@ -274,9 +265,6 @@ export interface AddressParts {
   city: string;
 }
 
-/**
- * Formats a structured Brazilian address: "Rua, Número - Bairro, Cidade - MA".
- */
 export function formatFullAddressBR(parts: AddressParts): string {
   const street = (parts.street || '').trim();
   const number = (parts.number || '').trim();
@@ -292,15 +280,11 @@ export function formatFullAddressBR(parts: AddressParts): string {
 
 const geocodeCache = new Map<string, GeoPointData | null>();
 const persistentGeocodeCache = createPersistentCache<GeoPointData>({
-  storageKey: 'piramobi_geocode_cache_v1',
+  storageKey: 'piramobi_geocode_cache_v2',
   maxEntries: 40,
   ttlMs: 14 * 24 * 60 * 60 * 1000,
 });
 
-/**
- * Free OpenStreetMap Nominatim geocoding scoped to Maranhão, Brazil (no paid API key).
- * Covers all 217 municipalities, streets, neighborhoods, and house numbers in Maranhão.
- */
 export async function geocodeMaranhaoAddress(
   query: string,
   signal?: AbortSignal
@@ -317,51 +301,45 @@ export async function geocodeMaranhaoAddress(
     return diskHit;
   }
 
-  const searchQuery = /maranh[aã]o|\bma\b/i.test(trimmed)
-    ? `${trimmed}, Brasil`
-    : `${trimmed}, Maranhão, Brasil`;
+  const variants = buildNominatimQueryVariants(trimmed);
 
   try {
-    const url = `https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=br&q=${encodeURIComponent(
-      searchQuery
-    )}`;
-    const res = await fetch(url, {
-      signal,
-      headers: { Accept: 'application/json' },
-    });
-    if (!res.ok) return null;
-    const results = (await res.json()) as Array<{
-      display_name?: string;
-      lat?: string;
-      lon?: string;
-    }>;
-    if (!Array.isArray(results) || results.length === 0) {
-      geocodeCache.set(key, null);
-      return null;
+    for (const variant of variants) {
+      if (signal?.aborted) return null;
+      const viewboxParam = variant.usePirapemasBias
+        ? '&viewbox=-44.6,-3.3,-43.8,-4.1'
+        : '';
+      const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&limit=4&countrycodes=br${viewboxParam}&q=${encodeURIComponent(
+        variant.queryText
+      )}`;
+      const res = await fetch(url, {
+        signal,
+        headers: { Accept: 'application/json' },
+      });
+      if (!res.ok) continue;
+      const results = (await res.json()) as NominatimRawResult[];
+      const validated = parseNominatimSearchResults(results, trimmed, {
+        scope: 'origin',
+      });
+      if (validated.length > 0) {
+        const best = validated[0];
+        const resolved: GeoPointData = {
+          address: best.label,
+          lat: best.lat,
+          lng: best.lng,
+        };
+        geocodeCache.set(key, resolved);
+        persistentGeocodeCache.set(key, resolved);
+        return resolved;
+      }
     }
-    const top = results[0];
-    const lat = Number(top.lat);
-    const lng = Number(top.lon);
-    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
-
-    const resolved: GeoPointData = {
-      address: trimmed,
-      lat,
-      lng,
-    };
-    geocodeCache.set(key, resolved);
-    persistentGeocodeCache.set(key, resolved);
-    return resolved;
+    geocodeCache.set(key, null);
+    return null;
   } catch {
     return null;
   }
 }
 
-/**
- * Tries to geocode an exact street/number/neighborhood/city via free Nominatim,
- * falling back to street+city or neighborhood+city if the house number is not mapped in OSM.
- * When anchorCoords is provided, rejects out-of-city false matches (> maxAnchorKm away).
- */
 export async function geocodeStructuredMaranhaoAddress(
   parts: AddressParts,
   signal?: AbortSignal,
@@ -400,4 +378,147 @@ export async function geocodeStructuredMaranhaoAddress(
   }
 
   return null;
+}
+
+const suggestionCache = new Map<string, AddressSuggestion[]>();
+const persistentSuggestionCache = createPersistentCache<AddressSuggestion[]>({
+  storageKey: 'piramobi_suggest_cache_v2',
+  maxEntries: 40,
+  ttlMs: 7 * 24 * 60 * 60 * 1000,
+});
+
+const reverseGeocodeCache = new Map<string, ReverseGeocodeOutcome>();
+
+export async function searchMaranhaoAddressSuggestions(
+  queryText: string,
+  signal?: AbortSignal,
+  options?: {
+    scope?: 'origin' | 'destination';
+    favorites?: FavoriteAddress[];
+    limit?: number;
+  }
+): Promise<AddressSuggestion[]> {
+  const scope = options?.scope || 'origin';
+  const limit = options?.limit ?? 7;
+  const trimmed = queryText.trim();
+  const localHits = getLocalCatalogSuggestions(trimmed, {
+    scope,
+    favorites: options?.favorites,
+    limit,
+  });
+
+  if (trimmed.length < 3 || signal?.aborted) {
+    return localHits;
+  }
+
+  const cityMention = extractCityMentionFromQuery(trimmed);
+  const anchorPoint = cityMention || { lat: -3.7267, lng: -44.2225 };
+  const cacheKey = `${scope}|${normalizeSearchText(trimmed)}`;
+
+  let onlineHits: AddressSuggestion[] | undefined = suggestionCache.get(cacheKey);
+  if (!onlineHits) {
+    const diskHits = persistentSuggestionCache.get(cacheKey);
+    if (Array.isArray(diskHits)) {
+      onlineHits = diskHits;
+      suggestionCache.set(cacheKey, diskHits);
+    }
+  }
+
+  if (!onlineHits) {
+    const queryVariants = buildNominatimQueryVariants(trimmed);
+    const collected: AddressSuggestion[] = [];
+
+    for (const variant of queryVariants) {
+      if (signal?.aborted) break;
+      const viewboxParam = variant.usePirapemasBias
+        ? '&viewbox=-44.6,-3.3,-43.8,-4.1'
+        : '';
+      const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&countrycodes=br&limit=6${viewboxParam}&q=${encodeURIComponent(
+        variant.queryText
+      )}`;
+
+      try {
+        const res = await fetch(url, {
+          signal,
+          headers: { Accept: 'application/json' },
+        });
+        if (!res.ok) continue;
+        const raw = (await res.json()) as NominatimRawResult[];
+        const parsedHits = parseNominatimSearchResults(raw, trimmed, {
+          scope,
+          anchorPoint,
+        });
+        if (parsedHits.length > 0) {
+          collected.push(...parsedHits);
+          break;
+        }
+      } catch {
+        if (signal?.aborted) break;
+      }
+    }
+
+    onlineHits = collected;
+    suggestionCache.set(cacheKey, onlineHits);
+    if (onlineHits.length > 0) {
+      persistentSuggestionCache.set(cacheKey, onlineHits);
+    }
+  }
+
+  return rankAndDeduplicateSuggestions({
+    query: trimmed,
+    suggestions: [...localHits, ...(onlineHits || [])],
+    scope,
+    anchorPoint,
+    maxResults: limit,
+  });
+}
+
+export async function reverseGeocodeCoordinates(
+  lat: number,
+  lng: number,
+  signal?: AbortSignal
+): Promise<ReverseGeocodeOutcome> {
+  const key = `${lat.toFixed(5)},${lng.toFixed(5)}`;
+  const cached = reverseGeocodeCache.get(key);
+  if (cached) return cached;
+
+  let payload: {
+    place_id?: number | string;
+    address?: NominatimRawAddress;
+    display_name?: string;
+    name?: string;
+  } | null = null;
+  const controller = new AbortController();
+  const timeoutId = globalThis.setTimeout(() => controller.abort(), 6500);
+  const onExternalAbort = () => controller.abort();
+  signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+  try {
+    const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(
+      String(lat)
+    )}&lon=${encodeURIComponent(String(lng))}&addressdetails=1&zoom=18`;
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: { Accept: 'application/json' },
+    });
+    if (res.ok) {
+      payload = (await res.json()) as {
+        place_id?: number | string;
+        address?: NominatimRawAddress;
+        display_name?: string;
+        name?: string;
+      };
+    }
+  } catch {
+    payload = null;
+  } finally {
+    globalThis.clearTimeout(timeoutId);
+    signal?.removeEventListener('abort', onExternalAbort);
+  }
+
+  const outcome = formatReverseGeocodeResponse(payload, lat, lng);
+  if (outcome.ok) {
+    reverseGeocodeCache.set(key, outcome);
+  }
+  return outcome;
 }

@@ -43,9 +43,12 @@ export type RidePushEventType =
   | 'scheduled_trip_booked'
   | 'scheduled_trip_booking_cancelled'
   | 'scheduled_trip_cancelled'
+  | 'scheduled_trip_updated'
   | 'scheduled_trip_started'
   | 'scheduled_trip_completed'
   | 'scheduled_trip_chat'
+  | 'scheduled_ticket_issued'
+  | 'scheduled_ticket_validated'
   | 'broadcast'
   | 'test';
 

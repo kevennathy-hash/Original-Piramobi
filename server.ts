@@ -12,6 +12,7 @@ import {
   verifyFirebaseAdminBearer,
   verifyFirebaseUserBearer,
 } from './src/services/cloudMonitoringServer.ts';
+import { runScheduledTripReconciliation } from './src/services/scheduledAutomationServer.ts';
 import {
   buildOneSignalNotificationPayload,
   buildOneSignalTargetClause,
@@ -35,7 +36,7 @@ async function startServer() {
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    res.setHeader('Permissions-Policy', 'geolocation=(self), microphone=(), camera=()');
+    res.setHeader('Permissions-Policy', 'geolocation=(self), microphone=(), camera=(self)');
     next();
   });
 
@@ -64,6 +65,31 @@ async function startServer() {
       },
     });
     res.json(report);
+  });
+
+  app.post('/api/scheduled-trips/reconcile', async (req, res) => {
+    const authResult = await verifyFirebaseUserBearer(
+      req.headers.authorization,
+      process.env.FIREBASE_WEB_API_KEY
+    );
+    if (!authResult.ok) {
+      res.status(authResult.status).json({ ok: false, error: authResult.error });
+      return;
+    }
+    try {
+      const summary = await runScheduledTripReconciliation({
+        GCP_SERVICE_ACCOUNT_JSON: process.env.GCP_SERVICE_ACCOUNT_JSON,
+        ONESIGNAL_APP_ID: process.env.ONESIGNAL_APP_ID,
+        ONESIGNAL_REST_API_KEY: process.env.ONESIGNAL_REST_API_KEY,
+        APP_URL: process.env.APP_URL,
+      });
+      res.json(summary);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Falha ao reconciliar viagens agendadas.',
+      });
+    }
   });
 
   app.post('/api/finance/calculate', async (req, res) => {
@@ -399,6 +425,21 @@ async function startServer() {
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`PiraMobi Beta server running on http://0.0.0.0:${PORT}`);
   });
+
+  if ((process.env.GCP_SERVICE_ACCOUNT_JSON || '').trim()) {
+    const runReconcile = () => {
+      runScheduledTripReconciliation({
+        GCP_SERVICE_ACCOUNT_JSON: process.env.GCP_SERVICE_ACCOUNT_JSON,
+        ONESIGNAL_APP_ID: process.env.ONESIGNAL_APP_ID,
+        ONESIGNAL_REST_API_KEY: process.env.ONESIGNAL_REST_API_KEY,
+        APP_URL: process.env.APP_URL,
+      }).catch((err) => {
+        console.warn('[PiraMobi Scheduled Reconcile Background Warning]', err);
+      });
+    };
+    setTimeout(runReconcile, 5000);
+    setInterval(runReconcile, 60_000);
+  }
 }
 
 startServer();

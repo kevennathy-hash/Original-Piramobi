@@ -47,6 +47,12 @@ interface OpenStreetMapViewProps {
   isFullScreen?: boolean;
   onToggleFullScreen?: () => void;
   heightClass?: string;
+  draggableOrigin?: boolean;
+  draggableDestination?: boolean;
+  onOriginDragEnd?: (coords: { lat: number; lng: number }) => void;
+  onDestinationDragEnd?: (coords: { lat: number; lng: number }) => void;
+  mapClickTarget?: 'origin' | 'destination' | null;
+  onMapClickSelect?: (coords: { lat: number; lng: number }) => void;
 }
 
 function isPickupApproachPhaseLabel(
@@ -159,13 +165,13 @@ function buildOriginPinHtml(label: string): string {
   const safeLabel = escapeHtml(formatCompactMapLabel(label, 'Embarque'));
   return `
     <div style="position:relative;display:flex;flex-direction:column;align-items:center;cursor:pointer;">
-      <div style="margin-bottom:5px;padding:3px 8px;border-radius:8px;background:#0F172A;color:#FFFFFF;border:1px solid rgba(255,255,255,0.24);box-shadow:0 6px 16px rgba(2,6,23,0.32);font-size:10px;font-weight:700;line-height:1.25;white-space:nowrap;max-width:168px;overflow:hidden;text-overflow:ellipsis;">
-        <span style="color:#34D399;margin-right:4px;">●</span>${safeLabel}
+      <div style="margin-bottom:5px;padding:3px 8px;border-radius:8px;background:#059669;color:#FFFFFF;border:1px solid rgba(255,255,255,0.28);box-shadow:0 6px 16px rgba(5,150,105,0.38);font-size:10px;font-weight:700;line-height:1.25;white-space:nowrap;max-width:168px;overflow:hidden;text-overflow:ellipsis;">
+        <span style="color:#D1FAE5;margin-right:4px;">●</span>${safeLabel}
       </div>
-      <div style="display:flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:6px;background:#0F172A;border:2.5px solid #FFFFFF;box-shadow:0 4px 12px rgba(2,6,23,0.42);">
-        <div style="width:7px;height:7px;border-radius:9999px;background:#10B981;"></div>
+      <div style="display:flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:9999px;background:#059669;border:2.5px solid #FFFFFF;box-shadow:0 4px 12px rgba(5,150,105,0.45);">
+        <div style="width:7px;height:7px;border-radius:9999px;background:#FFFFFF;"></div>
       </div>
-      <div style="width:2px;height:7px;background:#0F172A;border-radius:1px;"></div>
+      <div style="width:2px;height:7px;background:#059669;border-radius:1px;"></div>
     </div>
   `;
 }
@@ -272,6 +278,12 @@ export function OpenStreetMapView({
   isFullScreen = false,
   onToggleFullScreen,
   heightClass = 'h-[320px] lg:h-[520px]',
+  draggableOrigin = false,
+  draggableDestination = false,
+  onOriginDragEnd,
+  onDestinationDragEnd,
+  mapClickTarget = null,
+  onMapClickSelect,
 }: OpenStreetMapViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const maplibreRef = useRef<maplibregl.Map | null>(null);
@@ -285,6 +297,14 @@ export function OpenStreetMapView({
   const appliedStyleKeyRef = useRef<string>('');
   const lastCameraSigRef = useRef<string>('');
   const autoRecenterTimerRef = useRef<number | null>(null);
+  const onOriginDragEndRef = useRef(onOriginDragEnd);
+  onOriginDragEndRef.current = onOriginDragEnd;
+  const onDestinationDragEndRef = useRef(onDestinationDragEnd);
+  onDestinationDragEndRef.current = onDestinationDragEnd;
+  const mapClickTargetRef = useRef(mapClickTarget);
+  mapClickTargetRef.current = mapClickTarget;
+  const onMapClickSelectRef = useRef(onMapClickSelect);
+  onMapClickSelectRef.current = onMapClickSelect;
 
   const [focusPreference, setFocusPreference] = useState<MapFocusPreference>('auto');
   const [isTemporarilyDetached, setIsTemporarilyDetached] = useState<boolean>(false);
@@ -644,6 +664,11 @@ export function OpenStreetMapView({
         }
       });
 
+      map.on('click', (evt: maplibregl.MapMouseEvent) => {
+        if (!mapClickTargetRef.current || !onMapClickSelectRef.current) return;
+        onMapClickSelectRef.current({ lat: evt.lngLat.lat, lng: evt.lngLat.lng });
+      });
+
       map.on('error', (evt: maplibregl.Event & { error?: Error }) => {
         const msg = evt?.error?.message?.toLowerCase() || '';
         if (msg.includes('webgl')) {
@@ -723,9 +748,15 @@ export function OpenStreetMapView({
       safeApproachRouteGeometry && safeApproachRouteGeometry.length >= 2
     );
 
+    map.getCanvas().style.cursor = mapClickTarget ? 'crosshair' : '';
+
     if (origin) {
       const el = createHtmlElement(buildOriginPinHtml(origin.address));
-      const marker = new maplibregl.Marker({ element: el, anchor: 'bottom' })
+      const marker = new maplibregl.Marker({
+        element: el,
+        anchor: 'bottom',
+        draggable: Boolean(draggableOrigin),
+      })
         .setLngLat([origin.lng, origin.lat])
         .setPopup(
           new maplibregl.Popup({ offset: 22 }).setHTML(
@@ -733,12 +764,22 @@ export function OpenStreetMapView({
           )
         )
         .addTo(map);
+      if (draggableOrigin) {
+        marker.on('dragend', () => {
+          const ll = marker.getLngLat();
+          onOriginDragEndRef.current?.({ lat: ll.lat, lng: ll.lng });
+        });
+      }
       maplibreMarkersRef.current.push(marker);
     }
 
     if (destination) {
       const el = createHtmlElement(buildDestinationPinHtml(destination.address));
-      const marker = new maplibregl.Marker({ element: el, anchor: 'bottom' })
+      const marker = new maplibregl.Marker({
+        element: el,
+        anchor: 'bottom',
+        draggable: Boolean(draggableDestination),
+      })
         .setLngLat([destination.lng, destination.lat])
         .setPopup(
           new maplibregl.Popup({ offset: 22 }).setHTML(
@@ -746,6 +787,12 @@ export function OpenStreetMapView({
           )
         )
         .addTo(map);
+      if (draggableDestination) {
+        marker.on('dragend', () => {
+          const ll = marker.getLngLat();
+          onDestinationDragEndRef.current?.({ lat: ll.lat, lng: ll.lng });
+        });
+      }
       maplibreMarkersRef.current.push(marker);
     }
 
@@ -837,10 +884,10 @@ export function OpenStreetMapView({
       ) {
         map.fitBounds(buildBoundsFromLatLngPoints(viewportPlan.boundsPoints), {
           padding: {
-            top: 96,
-            bottom: 88,
-            left: 56,
-            right: 64,
+            top: 108,
+            bottom: 84,
+            left: 52,
+            right: 58,
           },
           maxZoom: viewportPlan.maxZoom,
           pitch: targetPitch,
@@ -874,6 +921,9 @@ export function OpenStreetMapView({
     isTemporarilyDetached,
     recenterTick,
     syncVectorRoutesAndMarkers,
+    draggableOrigin,
+    draggableDestination,
+    mapClickTarget,
   ]);
 
   // ------------------------------------------------------------------
@@ -910,6 +960,11 @@ export function OpenStreetMapView({
           setRecenterTick((t) => t + 1);
         }, 3500);
       }
+    });
+
+    map.on('click', (evt: L.LeafletMouseEvent) => {
+      if (!mapClickTargetRef.current || !onMapClickSelectRef.current) return;
+      onMapClickSelectRef.current({ lat: evt.latlng.lat, lng: evt.latlng.lng });
     });
 
     const group = L.layerGroup().addTo(map);
@@ -1028,8 +1083,13 @@ export function OpenStreetMapView({
       }).addTo(group);
     }
 
+    if (containerRef.current) {
+      containerRef.current.style.cursor = mapClickTarget ? 'crosshair' : '';
+    }
+
     if (origin) {
-      L.marker([origin.lat, origin.lng], {
+      const originMarker = L.marker([origin.lat, origin.lng], {
+        draggable: Boolean(draggableOrigin),
         icon: L.divIcon({
           className: 'piramobi-map-pin-passenger',
           html: buildOriginPinHtml(origin.address),
@@ -1039,10 +1099,17 @@ export function OpenStreetMapView({
       })
         .bindPopup(`<strong>Ponto de embarque</strong><br/>${escapeHtml(origin.address)}`)
         .addTo(group);
+      if (draggableOrigin) {
+        originMarker.on('dragend', () => {
+          const ll = originMarker.getLatLng();
+          onOriginDragEndRef.current?.({ lat: ll.lat, lng: ll.lng });
+        });
+      }
     }
 
     if (destination) {
-      L.marker([destination.lat, destination.lng], {
+      const destMarker = L.marker([destination.lat, destination.lng], {
+        draggable: Boolean(draggableDestination),
         icon: L.divIcon({
           className: 'piramobi-map-pin-destination',
           html: buildDestinationPinHtml(destination.address),
@@ -1052,6 +1119,12 @@ export function OpenStreetMapView({
       })
         .bindPopup(`<strong>Destino</strong><br/>${escapeHtml(destination.address)}`)
         .addTo(group);
+      if (draggableDestination) {
+        destMarker.on('dragend', () => {
+          const ll = destMarker.getLatLng();
+          onDestinationDragEndRef.current?.({ lat: ll.lat, lng: ll.lng });
+        });
+      }
     }
 
     const activeStreetDrivers = onlineDrivers.filter(
@@ -1149,6 +1222,9 @@ export function OpenStreetMapView({
     mapStyle,
     isTemporarilyDetached,
     recenterTick,
+    draggableOrigin,
+    draggableDestination,
+    mapClickTarget,
   ]);
 
   const isCityFocused =
@@ -1197,15 +1273,28 @@ export function OpenStreetMapView({
     >
       <div ref={containerRef} className="w-full h-full" />
 
+      {mapClickTarget && (
+        <div
+          data-testid="map-click-target-banner"
+          className="pointer-events-none absolute top-2.5 left-2.5 z-20 max-w-[calc(100%-8rem)]"
+        >
+          <div className="px-3 py-1.5 rounded-xl bg-[#1D63FF] text-white text-[11px] font-bold shadow-lg border border-blue-300/40">
+            {mapClickTarget === 'origin'
+              ? 'Toque no mapa para marcar a Partida'
+              : 'Toque no mapa para marcar o Destino'}
+          </div>
+        </div>
+      )}
+
       {/* Top-right floating Uber-style quick controls */}
-      <div className="absolute top-3 right-3 z-20 flex flex-wrap items-center justify-end gap-2">
+      <div className="absolute top-2.5 left-2.5 right-2.5 z-20 flex flex-wrap items-center justify-end gap-1.5 sm:gap-2 pointer-events-none [&>button]:pointer-events-auto">
         {!useLeafletFallback && mapStyle === 'uber' && (
           <button
             type="button"
             data-testid="map-pitch-toggle"
             onClick={() => setIs3DEnabled((prev) => !prev)}
             aria-label={is3DEnabled ? 'Mudar mapa para visão 2D' : 'Mudar mapa para visão 3D'}
-            className={`min-h-[40px] px-3 rounded-xl backdrop-blur-md border text-xs font-bold flex items-center gap-1.5 shadow-md transition-colors whitespace-nowrap ${
+            className={`min-h-[34px] sm:min-h-[40px] px-2.5 sm:px-3 rounded-xl backdrop-blur-md border text-[11px] sm:text-xs font-bold flex items-center gap-1 sm:gap-1.5 shadow-md transition-colors whitespace-nowrap ${
               is3DEnabled
                 ? 'bg-[#2563EB] border-[#2563EB] text-white'
                 : 'bg-white/95 dark:bg-[#0F172A]/92 border-slate-900/12 dark:border-slate-700 text-slate-900 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-[#162133]'
@@ -1223,7 +1312,7 @@ export function OpenStreetMapView({
           aria-label={
             mapStyle === 'satellite' ? 'Voltar para mapa de ruas' : 'Ativar visão por satélite'
           }
-          className="min-h-[40px] px-3 rounded-xl bg-white/95 dark:bg-[#0F172A]/92 backdrop-blur-md border border-slate-900/12 dark:border-slate-700 text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5 shadow-md hover:bg-slate-100 dark:hover:bg-[#162133] transition-colors whitespace-nowrap"
+          className="min-h-[34px] sm:min-h-[40px] px-2.5 sm:px-3 rounded-xl bg-white/95 dark:bg-[#0F172A]/92 backdrop-blur-md border border-slate-900/12 dark:border-slate-700 text-[11px] sm:text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1 sm:gap-1.5 shadow-md hover:bg-slate-100 dark:hover:bg-[#162133] transition-colors whitespace-nowrap"
         >
           <Layers className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400 shrink-0" />
           <span>{mapStyle === 'satellite' ? 'Mapa' : 'Satélite'}</span>
@@ -1237,7 +1326,7 @@ export function OpenStreetMapView({
               setIsTemporarilyDetached(false);
               setFocusPreference(isCityFocused ? 'full_route' : 'same_city');
             }}
-            className="min-h-[40px] px-3 rounded-xl bg-white/95 dark:bg-[#0F172A]/92 backdrop-blur-md border border-slate-900/12 dark:border-slate-700 text-xs font-semibold text-slate-900 dark:text-white flex items-center gap-1.5 shadow-md hover:bg-slate-100 dark:hover:bg-[#162133] transition-colors whitespace-nowrap"
+            className="min-h-[34px] sm:min-h-[40px] px-2.5 sm:px-3 rounded-xl bg-white/95 dark:bg-[#0F172A]/92 backdrop-blur-md border border-slate-900/12 dark:border-slate-700 text-[11px] sm:text-xs font-semibold text-slate-900 dark:text-white flex items-center gap-1 sm:gap-1.5 shadow-md hover:bg-slate-100 dark:hover:bg-[#162133] transition-colors whitespace-nowrap"
           >
             {isCityFocused ? (
               <>
@@ -1259,13 +1348,13 @@ export function OpenStreetMapView({
             data-testid="map-recenter-driver-btn"
             onClick={triggerManualRecenter}
             aria-label="Centralizar mapa na minha posição"
-            className={`min-h-[40px] px-3 rounded-xl backdrop-blur-md border text-xs font-semibold flex items-center gap-1.5 shadow-md transition-colors whitespace-nowrap ${
+            className={`min-h-[34px] sm:min-h-[40px] px-2.5 sm:px-3 rounded-xl backdrop-blur-md border text-[11px] sm:text-xs font-semibold flex items-center gap-1 sm:gap-1.5 shadow-md transition-colors whitespace-nowrap ${
               isTemporarilyDetached || focusPreference === 'full_route'
                 ? 'bg-[#2563EB] border-[#2563EB] text-white'
                 : 'bg-white/95 dark:bg-[#0F172A]/92 border-emerald-500/45 text-emerald-700 dark:text-emerald-300 hover:bg-slate-100 dark:hover:bg-[#162133]'
             }`}
           >
-            <Crosshair className="w-4 h-4 shrink-0" />
+            <Crosshair className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
             <span>
               {isTemporarilyDetached || focusPreference === 'full_route'
                 ? 'Centralizar'
@@ -1278,10 +1367,13 @@ export function OpenStreetMapView({
               type="button"
               onClick={onRequestGps}
               aria-label="Centralizar na minha localização"
-              className="min-h-[40px] px-3 rounded-xl bg-white/95 dark:bg-[#0F172A]/92 backdrop-blur-md border border-slate-900/12 dark:border-slate-700 text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5 shadow-md hover:bg-slate-100 dark:hover:bg-[#162133] transition-colors whitespace-nowrap"
+              className="min-h-[34px] sm:min-h-[40px] px-2.5 sm:px-3 rounded-xl bg-white/95 dark:bg-[#0F172A]/92 backdrop-blur-md border border-slate-900/12 dark:border-slate-700 text-[11px] sm:text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1 sm:gap-1.5 shadow-md hover:bg-slate-100 dark:hover:bg-[#162133] transition-colors whitespace-nowrap"
             >
-              <Crosshair className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0" />
-              <span>{gpsSource === 'gps' ? 'Minha localização' : 'Localizar'}</span>
+              <Crosshair className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-[#2563EB] dark:text-blue-400 shrink-0" />
+              <span className="hidden sm:inline">
+                {gpsSource === 'gps' ? 'Minha localização' : 'Localizar'}
+              </span>
+              <span className="sm:hidden">GPS</span>
             </button>
           )
         )}
@@ -1292,7 +1384,7 @@ export function OpenStreetMapView({
             data-testid="map-fullscreen-toggle"
             onClick={onToggleFullScreen}
             aria-label={isFullScreen ? 'Sair da tela cheia do mapa' : 'Abrir mapa em tela cheia'}
-            className="min-h-[40px] px-3 rounded-xl bg-white/95 dark:bg-[#0F172A]/92 backdrop-blur-md border border-slate-900/12 dark:border-slate-700 text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5 shadow-md hover:bg-slate-100 dark:hover:bg-[#162133] transition-colors whitespace-nowrap"
+            className="min-h-[34px] sm:min-h-[40px] px-2.5 sm:px-3 rounded-xl bg-white/95 dark:bg-[#0F172A]/92 backdrop-blur-md border border-slate-900/12 dark:border-slate-700 text-[11px] sm:text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1 sm:gap-1.5 shadow-md hover:bg-slate-100 dark:hover:bg-[#162133] transition-colors whitespace-nowrap"
           >
             {isFullScreen ? (
               <>
@@ -1310,8 +1402,8 @@ export function OpenStreetMapView({
       </div>
 
       {/* Bottom-left compact map status overlay (clean unboxed metadata) */}
-      <div className="pointer-events-none absolute bottom-9 sm:bottom-3 left-3 z-20 max-w-[calc(100%-5.5rem)]">
-        <div className="px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-xl bg-white/95 dark:bg-[#0F172A]/92 backdrop-blur-md border border-slate-900/12 dark:border-slate-700 shadow-md flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] sm:text-[11px] text-slate-700 dark:text-slate-200 font-medium">
+      <div className="pointer-events-none absolute bottom-2.5 left-2.5 z-20 max-w-[calc(100%-6.25rem)]">
+        <div className="px-2.5 py-1 sm:px-3 sm:py-1.5 rounded-xl bg-white/95 dark:bg-[#0F172A]/92 backdrop-blur-md border border-slate-900/12 dark:border-slate-700 shadow-md flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] sm:text-[11px] text-slate-700 dark:text-slate-200 font-medium">
           <span className="font-semibold text-slate-900 dark:text-white whitespace-nowrap">
             {statusBadgeText}
           </span>

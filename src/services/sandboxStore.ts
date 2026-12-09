@@ -19,6 +19,7 @@ import type {
   ScheduledTripBooking,
   ScheduledTripChat,
   ScheduledTripMessage,
+  ScheduledTripTicket,
   TariffSettings,
   UserProfile,
   UserRatingSummary,
@@ -35,6 +36,7 @@ import {
   partitionRidesByRetention,
 } from '../utils/rideHistoryRetention';
 import { migrateLegacyDefaultTariffSettings } from '../utils/rideEngine';
+import { buildDefaultSeatStatuses } from '../utils/scheduledSeats';
 import {
   partitionScheduledDataFor24hCleanup,
   toLocalDateInputValue,
@@ -49,6 +51,7 @@ export interface SandboxState {
   rideMessages: RideChatMessage[];
   scheduledTrips: ScheduledTrip[];
   scheduledTripBookings: ScheduledTripBooking[];
+  scheduledTripTickets: ScheduledTripTicket[];
   scheduledTripChats: ScheduledTripChat[];
   scheduledTripMessages: ScheduledTripMessage[];
   notifications: AppNotification[];
@@ -229,6 +232,7 @@ function createSeedCommissions(now: Date): DriverCommissionRecord[] {
 function createSeedScheduledTrips(now: Date): {
   scheduledTrips: ScheduledTrip[];
   scheduledTripBookings: ScheduledTripBooking[];
+  scheduledTripTickets: ScheduledTripTicket[];
   scheduledTripChats: ScheduledTripChat[];
   scheduledTripMessages: ScheduledTripMessage[];
 } {
@@ -262,6 +266,7 @@ function createSeedScheduledTrips(now: Date): {
       pricePerSeat: 75,
       totalSeats: 4,
       availableSeats: 3,
+      seatStatuses: buildDefaultSeatStatuses(4, 1),
       description: 'Viagem direta pela BR-135 com ar-condicionado e parada rápida em Itapecuru.',
       additionalInfo: 'Bagagem de mão + 1 mala média por passageiro.',
       status: 'partially_reserved',
@@ -291,6 +296,7 @@ function createSeedScheduledTrips(now: Date): {
       pricePerSeat: 35,
       totalSeats: 4,
       availableSeats: 4,
+      seatStatuses: buildDefaultSeatStatuses(4, 0),
       description: 'Saída pontual no período da tarde com busca no endereço em Pirapemas.',
       additionalInfo: 'Pagamento em Pix ou dinheiro ao motorista.',
       status: 'available',
@@ -302,6 +308,7 @@ function createSeedScheduledTrips(now: Date): {
   return {
     scheduledTrips,
     scheduledTripBookings: [],
+    scheduledTripTickets: [],
     scheduledTripChats: [],
     scheduledTripMessages: [],
   };
@@ -557,6 +564,7 @@ export function createInitialSandboxState(): SandboxState {
     rideMessages: [],
     scheduledTrips: seedScheduled.scheduledTrips,
     scheduledTripBookings: seedScheduled.scheduledTripBookings,
+    scheduledTripTickets: seedScheduled.scheduledTripTickets,
     scheduledTripChats: seedScheduled.scheduledTripChats,
     scheduledTripMessages: seedScheduled.scheduledTripMessages,
     notifications: [
@@ -698,11 +706,16 @@ export function purgeExpiredSandboxData(
     nowMs,
   });
 
+  const expiredScheduledTicketsCount = (state.scheduledTripTickets || []).filter((t) =>
+    scheduledCleanup.expiredTripIds.has(t.tripId)
+  ).length;
+
   const scheduledChanged =
     scheduledCleanup.tripsToDelete.length > 0 ||
     scheduledCleanup.bookingsToDelete.length > 0 ||
     scheduledCleanup.chatsToDelete.length > 0 ||
-    scheduledCleanup.messagesToDelete.length > 0;
+    scheduledCleanup.messagesToDelete.length > 0 ||
+    expiredScheduledTicketsCount > 0;
 
   if (
     expiredRides.length === 0 &&
@@ -720,6 +733,9 @@ export function purgeExpiredSandboxData(
     rideMessages: state.rideMessages.filter((m) => !expiredIds.has(m.rideId)),
     scheduledTrips: scheduledCleanup.keptTrips,
     scheduledTripBookings: scheduledCleanup.keptBookings,
+    scheduledTripTickets: (state.scheduledTripTickets || []).filter(
+      (t) => !scheduledCleanup.expiredTripIds.has(t.tripId)
+    ),
     scheduledTripChats: scheduledCleanup.keptChats,
     scheduledTripMessages: scheduledCleanup.keptMessages,
     notifications: keptNotifications,
@@ -769,6 +785,9 @@ export function loadSandboxState(): SandboxState {
           : seedScheduled.scheduledTrips,
       scheduledTripBookings: Array.isArray(parsed.scheduledTripBookings)
         ? parsed.scheduledTripBookings
+        : [],
+      scheduledTripTickets: Array.isArray(parsed.scheduledTripTickets)
+        ? parsed.scheduledTripTickets
         : [],
       scheduledTripChats: Array.isArray(parsed.scheduledTripChats)
         ? parsed.scheduledTripChats

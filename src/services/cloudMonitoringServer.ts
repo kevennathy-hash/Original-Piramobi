@@ -135,7 +135,10 @@ export async function verifyFirebaseAdminBearer(
   return { ok: true, email: userCheck.email, status: 200 };
 }
 
-async function getGoogleCloudAccessToken(sa: ServiceAccountJson): Promise<string> {
+export async function getGoogleCloudAccessToken(
+  sa: ServiceAccountJson,
+  scope = 'https://www.googleapis.com/auth/monitoring.read'
+): Promise<string> {
   if (!sa.client_email || !sa.private_key) {
     throw new Error('JSON da conta de serviço sem client_email ou private_key.');
   }
@@ -144,7 +147,7 @@ async function getGoogleCloudAccessToken(sa: ServiceAccountJson): Promise<string
   const claim = toBase64Url(
     JSON.stringify({
       iss: sa.client_email,
-      scope: 'https://www.googleapis.com/auth/monitoring.read',
+      scope,
       aud: 'https://oauth2.googleapis.com/token',
       iat: nowSec,
       exp: nowSec + 3600,

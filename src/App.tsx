@@ -91,6 +91,7 @@ import {
   type SandboxState,
 } from './services/sandboxStore';
 import {
+  autoStartDueScheduledTripAtomic,
   bookScheduledTripSeatAtomic,
   cancelScheduledTrip,
   cancelScheduledTripBookingAtomic,
@@ -98,21 +99,28 @@ import {
   createScheduledTrip,
   expirePastScheduledTrip,
   markScheduledChatRead,
+  markScheduledTripAutoStartPushSent,
   purgeExpiredScheduledTripsForAdmin,
   purgeExpiredScheduledTripsForDriver,
   sendScheduledChatMessage,
   startScheduledTrip,
   subscribeDriverScheduledBookings,
+  subscribeDriverScheduledTickets,
   subscribePassengerScheduledBookings,
+  subscribePassengerScheduledTickets,
   subscribeScheduledChatMessages,
   subscribeScheduledTrips,
   subscribeUserScheduledChats,
+  triggerServerScheduledReconcile,
   updateScheduledTrip,
+  updateScheduledTripSeatAvailabilityAtomic,
+  validateScheduledTicketAtomic,
 } from './services/scheduledTripService';
 import type {
   AdminAuditLog,
   AppEnvironmentMode,
   AppNotification,
+  BoardingModality,
   DriverApprovalStatus,
   DriverCommissionRecord,
   DriverMonthlyStatement,
@@ -135,6 +143,8 @@ import type {
   ScheduledTripBooking,
   ScheduledTripChat,
   ScheduledTripMessage,
+  ScheduledTripTicket,
+  SeatStatus,
   TariffSettings,
   UserProfile,
   UserRatingSummary,
@@ -249,12 +259,27 @@ import {
   shouldExposeDriverPixKeyOnRide,
 } from './utils/securityPrivacy';
 import {
+  appendSeatHistory,
+  applySeatsBookingToSeatStatuses,
+  createConfiguredSeatStatuses,
+  generateScheduledQrToken,
+  generateScheduledTicketNumber,
+  getScheduledTicketId,
+  markSeatValidatedInStatuses,
+  normalizeScheduledVehicleType,
+  releaseSeatsFromSeatStatuses,
+  resolveTripSeatStatuses,
+  summarizeSeatStatuses,
+  toggleDriverSeatBlockStatus,
+} from './utils/scheduledSeats';
+import {
   canPassengerCancelBooking,
   computeTripExpirationHistoryMs,
   computeTripStateAfterSeatDelta,
+  deriveScheduledTripStatusFromSeats,
   getScheduledBookingId,
   getScheduledChatId,
-  isScheduledTripExpiredByTime,
+  isScheduledTripDepartureReached,
   isScheduledTripHistoryStaleRepairNeeded,
   partitionScheduledDataFor24hCleanup,
   SCHEDULED_HISTORY_RETENTION_MS,
@@ -335,6 +360,12 @@ export default function App() {
   const [fbDriverScheduledBookings, setFbDriverScheduledBookings] = useState<
     ScheduledTripBooking[]
   >([]);
+  const [fbPassengerScheduledTickets, setFbPassengerScheduledTickets] = useState<
+    ScheduledTripTicket[]
+  >([]);
+  const [fbDriverScheduledTickets, setFbDriverScheduledTickets] = useState<
+    ScheduledTripTicket[]
+  >([]);
   const [fbScheduledChats, setFbScheduledChats] = useState<ScheduledTripChat[]>([]);
   const [fbScheduledChatMessages, setFbScheduledChatMessages] = useState<
     ScheduledTripMessage[]
@@ -414,6 +445,8 @@ export default function App() {
   const purgedScheduledTripIdsRef = useRef<Set<string>>(new Set());
   const autoCancelledRideIdsRef = useRef<Set<string>>(new Set());
   const expiredScheduledTripIdsRef = useRef<Set<string>>(new Set());
+  const autoStartedScheduledTripIdsRef = useRef<Set<string>>(new Set());
+  const lastServerReconcileAtRef = useRef<number>(0);
   const sentApproachEventsRef = useRef<Set<string>>(new Set());
   const sentApprovalNotifRef = useRef<Set<string>>(new Set());
   const syncedFinanceSigRef = useRef<string>('');
@@ -467,11 +500,11 @@ export default function App() {
     saveSandboxState(sandbox);
   }, [sandbox]);
 
-  // Periodically advance retention clock so rides expiring while the app stays open get purged
+  // Periodically advance clock so due scheduled trips transition cleanly and expired rides get purged
   useEffect(() => {
     const interval = window.setInterval(() => {
       setRetentionNowMs(Date.now());
-    }, 60_000);
+    }, 15_000);
     return () => window.clearInterval(interval);
   }, []);
 
@@ -525,6 +558,8 @@ export default function App() {
       setFbScheduledTrips([]);
       setFbPassengerScheduledBookings([]);
       setFbDriverScheduledBookings([]);
+      setFbPassengerScheduledTickets([]);
+      setFbDriverScheduledTickets([]);
       setFbScheduledChats([]);
       setFbScheduledChatMessages([]);
       setActiveScheduledChatId(null);
@@ -537,6 +572,8 @@ export default function App() {
       setFbDriverScheduledBookingsLoaded(false);
       setFbScheduledChatsLoaded(false);
       expiredScheduledTripIdsRef.current.clear();
+      autoStartedScheduledTripIdsRef.current.clear();
+      lastServerReconcileAtRef.current = 0;
       syncedFinanceSigRef.current = '';
       recoveredFinanceRideIdsRef.current.clear();
       seenNotifIdsRef.current = null;
@@ -677,6 +714,7 @@ export default function App() {
           setFbPassengerScheduledBookingsLoaded(true);
         })
       );
+      unsubs.push(subscribePassengerScheduledTickets(fbProfile.uid, setFbPassengerScheduledTickets));
       unsubs.push(subscribeUserRatingSummary(fbProfile.uid, setFbPassengerRatingSummary));
       unsubs.push(
         subscribeUserReceivedRatings({
@@ -708,6 +746,7 @@ export default function App() {
           setFbDriverScheduledBookingsLoaded(true);
         })
       );
+      unsubs.push(subscribeDriverScheduledTickets(fbProfile.uid, setFbDriverScheduledTickets));
       unsubs.push(
         subscribeDriverCommissions(fbProfile.uid, (items) => {
           setFbDriverCommissions(items);
@@ -735,12 +774,14 @@ export default function App() {
           setFbPassengerScheduledBookingsLoaded(true);
         })
       );
+      unsubs.push(subscribePassengerScheduledTickets(fbProfile.uid, setFbPassengerScheduledTickets));
       unsubs.push(
         subscribeDriverScheduledBookings(fbProfile.uid, (items) => {
           setFbDriverScheduledBookings(items);
           setFbDriverScheduledBookingsLoaded(true);
         })
       );
+      unsubs.push(subscribeDriverScheduledTickets(fbProfile.uid, setFbDriverScheduledTickets));
       unsubs.push(
         subscribeAdminAllCollections({
           onUsers: setFbAdminUsers,
@@ -781,12 +822,14 @@ export default function App() {
           setFbPassengerScheduledBookingsLoaded(true);
         })
       );
+      unsubs.push(subscribePassengerScheduledTickets(fbProfile.uid, setFbPassengerScheduledTickets));
       unsubs.push(
         subscribeDriverScheduledBookings(fbProfile.uid, (items) => {
           setFbDriverScheduledBookings(items);
           setFbDriverScheduledBookingsLoaded(true);
         })
       );
+      unsubs.push(subscribeDriverScheduledTickets(fbProfile.uid, setFbDriverScheduledTickets));
     }
 
     // Sync authenticated user with OneSignal (Median native SDK or Web/PWA SDK v16)
@@ -1152,6 +1195,7 @@ export default function App() {
     purgedNotifIdsRef.current.clear();
     purgedScheduledTripIdsRef.current.clear();
     autoCancelledRideIdsRef.current.clear();
+    autoStartedScheduledTripIdsRef.current.clear();
   }, [envMode, currentUser?.uid]);
 
   // Automatically purge rides, notifications, and 24h expired/cancelled scheduled trips
@@ -1300,71 +1344,202 @@ export default function App() {
     retentionNowMs,
   ]);
 
-  // Automatically expire unstarted scheduled trips whose departure time has passed
-  // and repair any previously shifted historyExpiresAt values back to departureTimestamp + 24h
+  // Automatically close reservations and transition due scheduled trips to `in_progress`
+  // at departure time (America/Fortaleza), preserving confirmed bookings and digital tickets.
+  // Also repairs any legacy `expired` trips' historyExpiresAt values cleanly.
   useEffect(() => {
     const nowMs = Date.now();
     if (envMode === 'sandbox') {
-      const tripExpiryMap = new Map<string, string>();
+      const dueTripIds = new Set<string>();
+      const legacyRepairExpiryMap = new Map<string, string>();
+
       sandbox.scheduledTrips.forEach((t) => {
-        const needsInitialExpire =
-          t.status !== 'expired' && isScheduledTripExpiredByTime(t, nowMs);
-        const needsRepair = isScheduledTripHistoryStaleRepairNeeded(t);
-        if (needsInitialExpire || needsRepair) {
-          tripExpiryMap.set(
+        if (t.status !== 'in_progress' && isScheduledTripDepartureReached(t, nowMs)) {
+          dueTripIds.add(t.id);
+        }
+        if (isScheduledTripHistoryStaleRepairNeeded(t)) {
+          legacyRepairExpiryMap.set(
             t.id,
             new Date(computeTripExpirationHistoryMs(t.departureTimestamp, nowMs)).toISOString()
           );
         }
       });
 
-      if (tripExpiryMap.size > 0) {
+      if (dueTripIds.size > 0 || legacyRepairExpiryMap.size > 0) {
         const nowIso = new Date(nowMs).toISOString();
-        setSandbox((prev) => ({
-          ...prev,
-          scheduledTrips: prev.scheduledTrips.map((t) => {
-            const expiryIso = tripExpiryMap.get(t.id);
-            return expiryIso
-              ? {
-                  ...t,
-                  status: 'expired',
-                  historyExpiresAt: expiryIso,
-                  ttlDeleteAt: expiryIso,
-                  updatedAt: nowIso,
+        setSandbox((prev) => {
+          const existingNotifIds = new Set(prev.notifications.map((n) => n.id));
+          const newNotifs: AppNotification[] = [];
+
+          const nextTrips = prev.scheduledTrips.map((t) => {
+            if (dueTripIds.has(t.id) && t.status !== 'in_progress') {
+              const shouldEmitNotifs = !t.autoStartPushSentAt;
+              if (shouldEmitNotifs) {
+                const drvNotifId = `notif_autostart_${t.id}_${t.driverId}`;
+                if (!existingNotifIds.has(drvNotifId)) {
+                  existingNotifIds.add(drvNotifId);
+                  newNotifs.push({
+                    id: drvNotifId,
+                    userId: t.driverId,
+                    title: 'Viagem agendada em andamento',
+                    body: `${t.originCity} → ${t.destinationCity} (${t.departureTime}) atingiu o horário de saída. Reservas encerradas automaticamente.`,
+                    type: 'scheduled_trip_started',
+                    scheduledTripId: t.id,
+                    read: false,
+                    createdAt: nowIso,
+                    expiresAt: computeNotificationExpiresAtIso(),
+                  });
                 }
-              : t;
-          }),
-          scheduledTripChats: prev.scheduledTripChats.map((c) => {
-            const expiryIso = tripExpiryMap.get(c.tripId);
-            return expiryIso && c.status === 'active'
-              ? {
-                  ...c,
-                  status: 'closed',
-                  expiresAt: expiryIso,
-                  ttlDeleteAt: expiryIso,
-                  updatedAt: nowIso,
-                }
-              : c;
-          }),
-        }));
+
+                prev.scheduledTripBookings
+                  .filter((b) => b.tripId === t.id && b.status === 'confirmed')
+                  .forEach((b) => {
+                    const paxNotifId = `notif_autostart_${t.id}_${b.passengerId}`;
+                    if (!existingNotifIds.has(paxNotifId)) {
+                      existingNotifIds.add(paxNotifId);
+                      newNotifs.push({
+                        id: paxNotifId,
+                        userId: b.passengerId,
+                        title: 'Viagem agendada entrou em andamento',
+                        body: `${t.originCity} → ${t.destinationCity} (${t.departureTime}) entrou em andamento. Sua passagem digital continua disponível.`,
+                        type: 'scheduled_trip_started',
+                        scheduledTripId: t.id,
+                        scheduledBookingId: b.id,
+                        read: false,
+                        createdAt: nowIso,
+                        expiresAt: computeNotificationExpiresAtIso(),
+                      });
+                    }
+                  });
+              }
+
+              return {
+                ...t,
+                status: 'in_progress' as const,
+                reservationsClosed: true,
+                bookingsClosedAt: t.bookingsClosedAt || nowIso,
+                autoStartedAt: t.autoStartedAt || nowIso,
+                startedAt: t.startedAt || nowIso,
+                autoStartPushSentAt: t.autoStartPushSentAt || nowIso,
+                ttlDeleteAt: undefined,
+                updatedAt: nowIso,
+              };
+            }
+
+            const repairIso = legacyRepairExpiryMap.get(t.id);
+            if (repairIso) {
+              return {
+                ...t,
+                historyExpiresAt: repairIso,
+                ttlDeleteAt: repairIso,
+                updatedAt: nowIso,
+              };
+            }
+
+            return t;
+          });
+
+          return {
+            ...prev,
+            scheduledTrips: nextTrips,
+            notifications:
+              newNotifs.length > 0 ? [...newNotifs, ...prev.notifications] : prev.notifications,
+          };
+        });
       }
       return;
     }
 
     if (envMode === 'firebase' && currentUser) {
+      if (nowMs - lastServerReconcileAtRef.current >= 60_000) {
+        lastServerReconcileAtRef.current = nowMs;
+        void triggerServerScheduledReconcile();
+      }
+
       fbScheduledTrips
         .filter((t) => {
-          if (expiredScheduledTripIdsRef.current.has(t.id)) return false;
+          if (autoStartedScheduledTripIdsRef.current.has(t.id)) return false;
+          if (t.status === 'in_progress') return false;
+          if (!isScheduledTripDepartureReached(t, nowMs)) return false;
           const isOwnerOrAdmin = t.driverId === currentUser.uid || isFirebaseAdmin;
           const isBookedPassenger = fbPassengerScheduledBookings.some(
             (b) => b.tripId === t.id && b.status === 'confirmed'
           );
-          const needsInitialExpire =
-            t.status !== 'expired' &&
-            isScheduledTripExpiredByTime(t, nowMs) &&
-            (isOwnerOrAdmin || isBookedPassenger);
-          const needsRepair = isOwnerOrAdmin && isScheduledTripHistoryStaleRepairNeeded(t);
-          return needsInitialExpire || needsRepair;
+          return isOwnerOrAdmin || isBookedPassenger;
+        })
+        .forEach((trip) => {
+          autoStartedScheduledTripIdsRef.current.add(trip.id);
+          autoStartDueScheduledTripAtomic({ tripId: trip.id, nowMs })
+            .then((res) => {
+              if (!res.transitioned) {
+                if (res.trip?.status !== 'in_progress') {
+                  autoStartedScheduledTripIdsRef.current.delete(trip.id);
+                }
+                return;
+              }
+              if (
+                !trip.autoStartPushSentAt &&
+                (trip.driverId === currentUser.uid || isFirebaseAdmin)
+              ) {
+                const drvTitle = 'Viagem agendada em andamento';
+                const drvBody = `${trip.originCity} → ${trip.destinationCity} (${trip.departureTime}) atingiu o horário de saída. Reservas encerradas automaticamente.`;
+                createNotificationRecord({
+                  userId: trip.driverId,
+                  title: drvTitle,
+                  body: drvBody,
+                  type: 'scheduled_trip_started',
+                  scheduledTripId: trip.id,
+                }).catch(() => {});
+                dispatchOneSignalPush({
+                  eventType: 'scheduled_trip_started',
+                  title: drvTitle,
+                  body: drvBody,
+                  externalUserIds: [trip.driverId],
+                  tripId: trip.id,
+                  userRole: 'driver',
+                  idempotencyKey: `sch_autostart_${trip.id}_${trip.driverId}`,
+                }).catch(() => {});
+
+                const confirmed = fbDriverScheduledBookings.filter(
+                  (b) => b.tripId === trip.id && b.status === 'confirmed'
+                );
+                confirmed.forEach((b) => {
+                  const paxTitle = 'Viagem agendada entrou em andamento';
+                  const paxBody = `${trip.originCity} → ${trip.destinationCity} (${trip.departureTime}) entrou em andamento. Sua passagem digital continua disponível.`;
+                  createNotificationRecord({
+                    userId: b.passengerId,
+                    title: paxTitle,
+                    body: paxBody,
+                    type: 'scheduled_trip_started',
+                    scheduledTripId: trip.id,
+                    scheduledBookingId: b.id,
+                  }).catch(() => {});
+                  dispatchOneSignalPush({
+                    eventType: 'scheduled_trip_started',
+                    title: paxTitle,
+                    body: paxBody,
+                    externalUserIds: [b.passengerId],
+                    tripId: trip.id,
+                    bookingId: b.id,
+                    userRole: 'passenger',
+                    idempotencyKey: `sch_autostart_${trip.id}_${b.passengerId}`,
+                  }).catch(() => {});
+                });
+
+                void markScheduledTripAutoStartPushSent(trip.id);
+              }
+            })
+            .catch(() => {
+              autoStartedScheduledTripIdsRef.current.delete(trip.id);
+            });
+        });
+
+      // Legacy expired trips historyExpiresAt repair only
+      fbScheduledTrips
+        .filter((t) => {
+          if (expiredScheduledTripIdsRef.current.has(t.id)) return false;
+          const isOwnerOrAdmin = t.driverId === currentUser.uid || isFirebaseAdmin;
+          return isOwnerOrAdmin && isScheduledTripHistoryStaleRepairNeeded(t);
         })
         .forEach((trip) => {
           expiredScheduledTripIdsRef.current.add(trip.id);
@@ -1386,6 +1561,7 @@ export default function App() {
     sandbox.scheduledTrips,
     fbScheduledTrips,
     fbPassengerScheduledBookings,
+    fbDriverScheduledBookings,
     retentionNowMs,
   ]);
 
@@ -2658,6 +2834,7 @@ export default function App() {
 
   // --- Scheduled Trips (Viagens Agendadas) Unified Handlers ---
   const handleCreateScheduledTrip = async (params: {
+    vehicleType: 'car' | 'van';
     originCity: string;
     destinationCity: string;
     departureDate: string;
@@ -2665,26 +2842,41 @@ export default function App() {
     departureLocation: string;
     pricePerSeat: number;
     totalSeats: number;
+    blockedSeatNumbers?: number[];
+    seatStatuses?: Record<string, SeatStatus>;
     description?: string;
     additionalInfo?: string;
   }): Promise<ScheduledTrip> => {
-    if (!currentUser || !currentVehicle) {
-      throw new Error('Cadastre um veículo ativo antes de publicar uma viagem agendada.');
+    if (!currentUser) {
+      throw new Error('Faça login para publicar uma viagem agendada.');
     }
     if (!canDriverOperate(currentDriver, currentUser)) {
       throw new Error('Seu cadastro de motorista precisa estar aprovado e ativo.');
     }
 
-    const vehicleType: VehicleCategory =
-      currentVehicle.vehicleType === 'moto' ? 'moto' : 'car';
-    const vehicleInfo = {
-      vehicleType,
-      brand: currentVehicle.brand,
-      model: currentVehicle.model,
-      color: currentVehicle.color,
-      plate: currentVehicle.plate,
-      year: currentVehicle.year,
-    };
+    const vehicleType: 'car' | 'van' = params.vehicleType === 'van' ? 'van' : 'car';
+    const matchingVehicle =
+      currentDriverVehicles.find((v) => v.vehicleType === vehicleType) || null;
+    const vehicleInfo = matchingVehicle
+      ? {
+          vehicleType,
+          brand: matchingVehicle.brand,
+          model: matchingVehicle.model,
+          color: matchingVehicle.color,
+          plate: matchingVehicle.plate,
+          year: matchingVehicle.year,
+        }
+      : undefined;
+
+    const configuredStatuses = params.seatStatuses
+      ? resolveTripSeatStatuses({
+          totalSeats: params.totalSeats,
+          availableSeats: params.totalSeats,
+          seatStatuses: params.seatStatuses,
+          blockedSeatNumbers: params.blockedSeatNumbers,
+        })
+      : createConfiguredSeatStatuses(params.totalSeats, params.blockedSeatNumbers || []);
+    const summary = summarizeSeatStatuses(configuredStatuses, params.totalSeats);
 
     if (envMode === 'sandbox') {
       const check = validateScheduledTripInput({
@@ -2694,16 +2886,41 @@ export default function App() {
         destinationCity: params.destinationCity,
         departureDate: params.departureDate,
         departureTime: params.departureTime,
-        totalSeats: params.totalSeats,
+        totalSeats: summary.totalSeats,
+        availableSeats: summary.availableCount,
         pricePerSeat: params.pricePerSeat,
         departureLocation: params.departureLocation,
         vehicleType,
+        requireVehicleSelection: true,
       });
       if (!check.valid || !check.departureTimestamp) {
         throw new Error(check.error || 'Dados inválidos para criar a viagem.');
       }
 
       const nowIso = new Date().toISOString();
+      const seatHistory = appendSeatHistory(
+        undefined,
+        [
+          {
+            at: nowIso,
+            seatNumber: 0,
+            action: 'configured',
+            actorId: currentUser.uid,
+            actorRole: 'driver',
+            note: `${summary.availableCount} de ${summary.totalSeats} assentos liberados na publicação`,
+          },
+          ...summary.blockedSeatNumbers.map((seatNumber) => ({
+            at: nowIso,
+            seatNumber,
+            action: 'blocked' as const,
+            actorId: currentUser.uid,
+            actorRole: 'driver' as const,
+            note: 'Bloqueado na criação da viagem',
+          })),
+        ],
+        60
+      );
+
       const created: ScheduledTrip = {
         id: generateSafeId('sch'),
         driverId: currentUser.uid,
@@ -2711,7 +2928,7 @@ export default function App() {
         driverPhotoURL: currentUser.photoURL,
         driverRating: resolvedDriverAcceptRating,
         vehicleType,
-        vehicleInfo,
+        ...(vehicleInfo ? { vehicleInfo } : {}),
         originCity: params.originCity.trim(),
         destinationCity: params.destinationCity.trim(),
         departureDate: params.departureDate.trim(),
@@ -2719,8 +2936,13 @@ export default function App() {
         departureTimestamp: check.departureTimestamp,
         departureLocation: params.departureLocation.trim(),
         pricePerSeat: Number(params.pricePerSeat),
-        totalSeats: params.totalSeats,
-        availableSeats: params.totalSeats,
+        totalSeats: summary.totalSeats,
+        availableSeats: summary.availableCount,
+        seatNumbers: summary.seatNumbers,
+        availableSeatNumbers: summary.availableSeatNumbers,
+        blockedSeatNumbers: summary.blockedSeatNumbers,
+        seatStatuses: configuredStatuses,
+        seatHistory,
         description: params.description?.trim() || undefined,
         additionalInfo: params.additionalInfo?.trim() || undefined,
         status: 'available',
@@ -2750,7 +2972,9 @@ export default function App() {
       departureTime: params.departureTime,
       departureLocation: params.departureLocation,
       pricePerSeat: params.pricePerSeat,
-      totalSeats: params.totalSeats,
+      totalSeats: summary.totalSeats,
+      blockedSeatNumbers: summary.blockedSeatNumbers,
+      seatStatuses: configuredStatuses,
       description: params.description,
       additionalInfo: params.additionalInfo,
       existingDriverTrips: fbScheduledTrips,
@@ -2770,15 +2994,22 @@ export default function App() {
     additionalInfo?: string;
   }) => {
     if (!currentUser) throw new Error('Faça login para editar esta viagem.');
-    const vehicleType: VehicleCategory =
-      currentVehicle?.vehicleType === 'moto' ? 'moto' : 'car';
+    const existingTrip =
+      envMode === 'sandbox'
+        ? sandbox.scheduledTrips.find((t) => t.id === params.tripId)
+        : fbScheduledTrips.find((t) => t.id === params.tripId);
+    const vehicleType: VehicleCategory = normalizeScheduledVehicleType(
+      existingTrip?.vehicleType ?? currentVehicle?.vehicleType
+    );
 
     if (envMode === 'sandbox') {
       const existing = sandbox.scheduledTrips.find((t) => t.id === params.tripId);
       if (!existing || existing.driverId !== currentUser.uid) {
         throw new Error('Viagem não encontrada.');
       }
-      const bookedSeats = Math.max(0, existing.totalSeats - existing.availableSeats);
+      const currentStatuses = resolveTripSeatStatuses(existing);
+      const existingSummary = summarizeSeatStatuses(currentStatuses, existing.totalSeats);
+      const bookedSeats = existingSummary.reservedCount + existingSummary.validatedCount;
       const check = validateScheduledTripInput({
         driverId: currentUser.uid,
         existingDriverTrips: [],
@@ -2796,75 +3027,165 @@ export default function App() {
       if (!check.valid || !check.departureTimestamp) {
         throw new Error(check.error || 'Dados inválidos para atualizar a viagem.');
       }
-      const nextAvailable = params.totalSeats - bookedSeats;
-      const nextStatus: ScheduledTrip['status'] =
-        nextAvailable === 0
-          ? 'full'
-          : nextAvailable < params.totalSeats
-            ? 'partially_reserved'
-            : 'available';
-      const nowIso = new Date().toISOString();
 
-      setSandbox((prev) => ({
-        ...prev,
-        scheduledTrips: prev.scheduledTrips.map((t) =>
-          t.id === params.tripId
-            ? {
-                ...t,
-                originCity: params.originCity.trim(),
-                destinationCity: params.destinationCity.trim(),
-                departureDate: params.departureDate.trim(),
-                departureTime: params.departureTime.trim(),
-                departureTimestamp: check.departureTimestamp!,
-                departureLocation: params.departureLocation.trim(),
-                pricePerSeat: Number(params.pricePerSeat),
-                totalSeats: params.totalSeats,
-                availableSeats: nextAvailable,
-                status: nextStatus,
-                description: params.description?.trim() || undefined,
-                additionalInfo: params.additionalInfo?.trim() || undefined,
-                ttlDeleteAt: new Date(
-                  computeTripExpirationHistoryMs(check.departureTimestamp!)
-                ).toISOString(),
-                updatedAt: nowIso,
-              }
-            : t
-        ),
-        scheduledTripBookings: prev.scheduledTripBookings.map((b) =>
-          b.tripId === params.tripId && b.status === 'confirmed'
-            ? {
-                ...b,
-                tripOriginCity: params.originCity.trim(),
-                tripDestinationCity: params.destinationCity.trim(),
-                tripDepartureDate: params.departureDate.trim(),
-                tripDepartureTime: params.departureTime.trim(),
-                tripDepartureTimestamp: check.departureTimestamp!,
-                tripDepartureLocation: params.departureLocation.trim(),
-                pricePerSeat: Number(params.pricePerSeat),
-                updatedAt: nowIso,
-              }
-            : b
-        ),
-        scheduledTripChats: prev.scheduledTripChats.map((c) =>
-          c.tripId === params.tripId
-            ? {
-                ...c,
-                tripOriginCity: params.originCity.trim(),
-                tripDestinationCity: params.destinationCity.trim(),
-                tripDepartureDate: params.departureDate.trim(),
-                tripDepartureTime: params.departureTime.trim(),
-                updatedAt: nowIso,
-              }
-            : c
-        ),
-      }));
+      let highestOccupiedSeat = 0;
+      for (const [k, st] of Object.entries(currentStatuses)) {
+        const num = Number(k);
+        if (
+          (st === 'reserved' || st === 'validated') &&
+          Number.isInteger(num) &&
+          num > highestOccupiedSeat
+        ) {
+          highestOccupiedSeat = num;
+        }
+      }
+      if (params.totalSeats < highestOccupiedSeat) {
+        throw new Error(
+          `O assento ${highestOccupiedSeat} já está reservado. Escolha pelo menos ${highestOccupiedSeat} vagas.`
+        );
+      }
+
+      const nextSeatStatuses: Record<string, SeatStatus> = {};
+      for (let s = 1; s <= params.totalSeats; s += 1) {
+        nextSeatStatuses[String(s)] = currentStatuses[String(s)] || 'available';
+      }
+      const nextSummary = summarizeSeatStatuses(nextSeatStatuses, params.totalSeats);
+      const nextStatus = deriveScheduledTripStatusFromSeats({
+        availableSeats: nextSummary.availableCount,
+        totalSeats: nextSummary.totalSeats,
+        seatStatuses: nextSeatStatuses,
+      });
+      const nowIso = new Date().toISOString();
+      const nextTtlIso = new Date(
+        computeTripExpirationHistoryMs(check.departureTimestamp)
+      ).toISOString();
+
+      setSandbox((prev) => {
+        const affectedBookings = prev.scheduledTripBookings.filter(
+          (b) => b.tripId === params.tripId && b.status === 'confirmed'
+        );
+        const updateNotifs: AppNotification[] = affectedBookings.map((b) => ({
+          id: generateSafeId('notif'),
+          userId: b.passengerId,
+          title: 'Viagem agendada atualizada',
+          body: `${params.originCity.trim()} → ${params.destinationCity.trim()} foi atualizada pelo motorista para ${params.departureTime.trim()}.`,
+          type: 'scheduled_trip_updated',
+          scheduledTripId: params.tripId,
+          scheduledBookingId: b.id,
+          read: false,
+          createdAt: nowIso,
+          expiresAt: computeNotificationExpiresAtIso(),
+        }));
+
+        return {
+          ...prev,
+          scheduledTrips: prev.scheduledTrips.map((t) =>
+            t.id === params.tripId
+              ? {
+                  ...t,
+                  originCity: params.originCity.trim(),
+                  destinationCity: params.destinationCity.trim(),
+                  departureDate: params.departureDate.trim(),
+                  departureTime: params.departureTime.trim(),
+                  departureTimestamp: check.departureTimestamp!,
+                  departureLocation: params.departureLocation.trim(),
+                  pricePerSeat: Number(params.pricePerSeat),
+                  totalSeats: nextSummary.totalSeats,
+                  availableSeats: nextSummary.availableCount,
+                  seatNumbers: nextSummary.seatNumbers,
+                  availableSeatNumbers: nextSummary.availableSeatNumbers,
+                  blockedSeatNumbers: nextSummary.blockedSeatNumbers,
+                  seatStatuses: nextSeatStatuses,
+                  status: nextStatus,
+                  description: params.description?.trim() || undefined,
+                  additionalInfo: params.additionalInfo?.trim() || undefined,
+                  ttlDeleteAt: nextTtlIso,
+                  updatedAt: nowIso,
+                }
+              : t
+          ),
+          scheduledTripBookings: prev.scheduledTripBookings.map((b) =>
+            b.tripId === params.tripId && b.status === 'confirmed'
+              ? {
+                  ...b,
+                  tripOriginCity: params.originCity.trim(),
+                  tripDestinationCity: params.destinationCity.trim(),
+                  tripDepartureDate: params.departureDate.trim(),
+                  tripDepartureTime: params.departureTime.trim(),
+                  tripDepartureTimestamp: check.departureTimestamp!,
+                  tripDepartureLocation: params.departureLocation.trim(),
+                  pricePerSeat: Number(params.pricePerSeat),
+                  totalPrice: Number(
+                    (Number(params.pricePerSeat) * Math.max(1, b.seatsReserved)).toFixed(2)
+                  ),
+                  ttlDeleteAt: nextTtlIso,
+                  updatedAt: nowIso,
+                }
+              : b
+          ),
+          scheduledTripTickets: prev.scheduledTripTickets.map((tk) =>
+            tk.tripId === params.tripId && (tk.status === 'reserved' || tk.status === 'validated')
+              ? {
+                  ...tk,
+                  originCity: params.originCity.trim(),
+                  destinationCity: params.destinationCity.trim(),
+                  departureDate: params.departureDate.trim(),
+                  departureTime: params.departureTime.trim(),
+                  departureTimestamp: check.departureTimestamp!,
+                  departureLocation: params.departureLocation.trim(),
+                  unitPrice: Number(params.pricePerSeat),
+                  totalBookingValue: Number(
+                    (Number(params.pricePerSeat) * Math.max(1, tk.totalSeatsInBooking)).toFixed(2)
+                  ),
+                  ttlDeleteAt: nextTtlIso,
+                  updatedAt: nowIso,
+                }
+              : tk
+          ),
+          scheduledTripChats: prev.scheduledTripChats.map((c) =>
+            c.tripId === params.tripId
+              ? {
+                  ...c,
+                  tripOriginCity: params.originCity.trim(),
+                  tripDestinationCity: params.destinationCity.trim(),
+                  tripDepartureDate: params.departureDate.trim(),
+                  tripDepartureTime: params.departureTime.trim(),
+                  updatedAt: nowIso,
+                }
+              : c
+          ),
+          notifications: [...updateNotifs, ...prev.notifications],
+        };
+      });
       return;
     }
 
-    await updateScheduledTrip({
+    const { affectedBookings } = await updateScheduledTrip({
       ...params,
       driverId: currentUser.uid,
       vehicleType,
+    });
+    affectedBookings.forEach((b) => {
+      const title = 'Viagem agendada atualizada';
+      const body = `${params.originCity.trim()} → ${params.destinationCity.trim()} foi atualizada pelo motorista para ${params.departureTime.trim()}.`;
+      createNotificationRecord({
+        userId: b.passengerId,
+        title,
+        body,
+        type: 'scheduled_trip_updated',
+        scheduledTripId: params.tripId,
+        scheduledBookingId: b.id,
+      }).catch(() => {});
+      dispatchOneSignalPush({
+        eventType: 'scheduled_trip_updated',
+        title,
+        body,
+        externalUserIds: [b.passengerId],
+        tripId: params.tripId,
+        bookingId: b.id,
+        userRole: 'passenger',
+        idempotencyKey: `sch_upd_${params.tripId}_${b.passengerId}_${Date.now()}`,
+      }).catch(() => {});
     });
   };
 
@@ -2895,7 +3216,15 @@ export default function App() {
           ...prev,
           scheduledTrips: prev.scheduledTrips.map((t) =>
             t.id === trip.id
-              ? { ...t, status: 'in_progress', startedAt: nowIso, updatedAt: nowIso }
+              ? {
+                  ...t,
+                  status: 'in_progress',
+                  reservationsClosed: true,
+                  bookingsClosedAt: t.bookingsClosedAt || nowIso,
+                  startedAt: t.startedAt || nowIso,
+                  ttlDeleteAt: undefined,
+                  updatedAt: nowIso,
+                }
               : t
           ),
           notifications: [...notifs, ...prev.notifications],
@@ -2934,7 +3263,7 @@ export default function App() {
 
   const handleCompleteScheduledTrip = async (trip: ScheduledTrip) => {
     if (!currentUser || trip.driverId !== currentUser.uid) {
-      throw new Error('Apenas o motorista responsável pode encerrar esta viagem.');
+      throw new Error('Apenas o motorista responsável pode finalizar esta viagem.');
     }
     const nowIso = new Date().toISOString();
     const expiresIso = new Date(Date.now() + SCHEDULED_HISTORY_RETENTION_MS).toISOString();
@@ -2947,7 +3276,7 @@ export default function App() {
         const notifs: AppNotification[] = affected.map((b) => ({
           id: generateSafeId('notif'),
           userId: b.passengerId,
-          title: 'Viagem agendada encerrada',
+          title: 'Viagem agendada finalizada',
           body: `A viagem ${trip.originCity} → ${trip.destinationCity} foi concluída com sucesso.`,
           type: 'scheduled_trip_completed',
           scheduledTripId: trip.id,
@@ -2963,7 +3292,10 @@ export default function App() {
               ? {
                   ...t,
                   status: 'completed',
+                  reservationsClosed: true,
                   completedAt: nowIso,
+                  completedBy: currentUser.uid,
+                  completedByName: currentUser.name,
                   historyExpiresAt: expiresIso,
                   ttlDeleteAt: expiresIso,
                   updatedAt: nowIso,
@@ -2974,6 +3306,11 @@ export default function App() {
             b.tripId === trip.id && b.status === 'confirmed'
               ? { ...b, status: 'completed', ttlDeleteAt: expiresIso, updatedAt: nowIso }
               : b
+          ),
+          scheduledTripTickets: prev.scheduledTripTickets.map((tk) =>
+            tk.tripId === trip.id && (tk.status === 'reserved' || tk.status === 'validated')
+              ? { ...tk, status: 'completed', ttlDeleteAt: expiresIso, updatedAt: nowIso }
+              : tk
           ),
           scheduledTripChats: prev.scheduledTripChats.map((c) =>
             c.tripId === trip.id && c.status === 'active'
@@ -2995,6 +3332,7 @@ export default function App() {
     const { affectedBookings } = await completeScheduledTrip({
       tripId: trip.id,
       driverId: currentUser.uid,
+      completedByName: currentUser.name,
     });
     affectedBookings.forEach((b) => {
       const title = 'Viagem agendada encerrada';
@@ -3072,6 +3410,17 @@ export default function App() {
                 }
               : b
           ),
+          scheduledTripTickets: prev.scheduledTripTickets.map((tk) =>
+            tk.tripId === trip.id && (tk.status === 'reserved' || tk.status === 'validated')
+              ? {
+                  ...tk,
+                  status: 'cancelled',
+                  cancelledAt: nowIso,
+                  ttlDeleteAt: expiresIso,
+                  updatedAt: nowIso,
+                }
+              : tk
+          ),
           scheduledTripChats: prev.scheduledTripChats.map((c) =>
             c.tripId === trip.id && c.status === 'active'
               ? { ...c, status: 'closed', expiresAt: expiresIso, updatedAt: nowIso }
@@ -3118,7 +3467,10 @@ export default function App() {
     pickupReference?: string;
     pickupNotes?: string;
     passengerPhone?: string;
-  }): Promise<{ bookingId: string; chatId: string }> => {
+    boardingModality: BoardingModality;
+    dropoffLocation?: string;
+    seatNumbers: number[];
+  }): Promise<{ bookingId: string; chatId: string; tickets: ScheduledTripTicket[] }> => {
     if (!currentUser || isUserCurrentlyRestricted(currentUser)) {
       throw new Error('Sua conta não está habilitada para realizar reservas.');
     }
@@ -3140,12 +3492,60 @@ export default function App() {
         throw new Error(check.reason || 'Não foi possível confirmar sua reserva.');
       }
 
-      const deltaRes = computeTripStateAfterSeatDelta(latestTrip, -1);
+      const currentSeatStatuses = resolveTripSeatStatuses(latestTrip);
+      const seatCheck = applySeatsBookingToSeatStatuses({
+        currentStatuses: currentSeatStatuses,
+        seatNumbers: params.seatNumbers,
+        totalSeats: latestTrip.totalSeats,
+      });
+      if (!seatCheck.valid) {
+        throw new Error(seatCheck.error || 'Escolha ao menos um assento disponível.');
+      }
+
+      const seatsCount = seatCheck.normalizedSeats.length;
+      const deltaRes = computeTripStateAfterSeatDelta(latestTrip, -seatsCount);
       if (!deltaRes.valid) {
-        throw new Error('Não há mais vagas disponíveis nesta viagem.');
+        throw new Error('Não há vagas suficientes disponíveis nesta viagem.');
       }
 
       const nowIso = new Date().toISOString();
+      const modality: BoardingModality =
+        params.boardingModality === 'meeting_point' ? 'meeting_point' : 'door_to_door';
+      const totalPrice = Number((latestTrip.pricePerSeat * seatsCount).toFixed(2));
+      const newTickets: ScheduledTripTicket[] = seatCheck.normalizedSeats.map((seatNum) => ({
+        id: getScheduledTicketId(bookingId, seatNum),
+        ticketNumber: generateScheduledTicketNumber(),
+        qrToken: generateScheduledQrToken(),
+        bookingId,
+        tripId: latestTrip.id,
+        driverId: latestTrip.driverId,
+        driverName: latestTrip.driverName,
+        driverPhotoURL: latestTrip.driverPhotoURL,
+        passengerId: currentUser.uid,
+        passengerName: currentUser.name,
+        passengerPhone: (params.passengerPhone || currentUser.phone || '').trim() || undefined,
+        vehicleType: latestTrip.vehicleType,
+        vehicleInfo: latestTrip.vehicleInfo,
+        originCity: latestTrip.originCity,
+        destinationCity: latestTrip.destinationCity,
+        departureDate: latestTrip.departureDate,
+        departureTime: latestTrip.departureTime,
+        departureTimestamp: latestTrip.departureTimestamp,
+        departureLocation: latestTrip.departureLocation,
+        pickupAddress: params.pickupAddress.trim(),
+        pickupReference: params.pickupReference?.trim() || undefined,
+        dropoffLocation: params.dropoffLocation?.trim() || undefined,
+        boardingModality: modality,
+        seatNumber: seatNum,
+        totalSeatsInBooking: seatsCount,
+        unitPrice: latestTrip.pricePerSeat,
+        totalBookingValue: totalPrice,
+        status: 'reserved',
+        purchasedAt: nowIso,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      }));
+
       const newBooking: ScheduledTripBooking = {
         id: bookingId,
         tripId: latestTrip.id,
@@ -3157,8 +3557,13 @@ export default function App() {
         pickupAddress: params.pickupAddress.trim(),
         pickupReference: params.pickupReference?.trim() || undefined,
         pickupNotes: params.pickupNotes?.trim() || undefined,
-        seatsReserved: 1,
+        boardingModality: modality,
+        dropoffLocation: params.dropoffLocation?.trim() || undefined,
+        seatsReserved: seatsCount,
+        seatNumbers: seatCheck.normalizedSeats,
+        ticketIds: newTickets.map((t) => t.id),
         pricePerSeat: latestTrip.pricePerSeat,
+        totalPrice,
         tripOriginCity: latestTrip.originCity,
         tripDestinationCity: latestTrip.destinationCity,
         tripDepartureDate: latestTrip.departureDate,
@@ -3177,8 +3582,35 @@ export default function App() {
       setSandbox((prev) => {
         const prevTrip = prev.scheduledTrips.find((t) => t.id === latestTrip.id);
         if (!prevTrip) return prev;
-        const freshDelta = computeTripStateAfterSeatDelta(prevTrip, -1);
+        const freshStatuses = resolveTripSeatStatuses(prevTrip);
+        const freshSeatCheck = applySeatsBookingToSeatStatuses({
+          currentStatuses: freshStatuses,
+          seatNumbers: seatCheck.normalizedSeats,
+          totalSeats: prevTrip.totalSeats,
+        });
+        if (!freshSeatCheck.valid) return prev;
+        const freshSummary = summarizeSeatStatuses(
+          freshSeatCheck.nextSeatStatuses,
+          prevTrip.totalSeats
+        );
+        const freshDelta = computeTripStateAfterSeatDelta(
+          prevTrip,
+          -seatsCount,
+          freshSeatCheck.nextSeatStatuses
+        );
         if (!freshDelta.valid) return prev;
+        const nextHistory = appendSeatHistory(
+          prevTrip.seatHistory,
+          freshSeatCheck.normalizedSeats.map((seatNumber) => ({
+            at: nowIso,
+            seatNumber,
+            action: 'reserved' as const,
+            actorId: currentUser.uid,
+            actorRole: 'passenger' as const,
+            note: `Reservado por ${currentUser.name}`,
+          })),
+          60
+        );
 
         const hasBooking = prev.scheduledTripBookings.some((b) => b.id === bookingId);
         const hasChat = prev.scheduledTripChats.some((c) => c.id === chatId);
@@ -3200,11 +3632,15 @@ export default function App() {
           createdAt: nowIso,
           updatedAt: nowIso,
         };
+        const seatLabel =
+          seatCheck.normalizedSeats.length === 1
+            ? `assento ${seatCheck.normalizedSeats[0]}`
+            : `assentos ${seatCheck.normalizedSeats.join(', ')}`;
         const driverNotif: AppNotification = {
           id: generateSafeId('notif'),
           userId: latestTrip.driverId,
-          title: 'Nova vaga reservada',
-          body: `${currentUser.name} reservou 1 vaga para ${latestTrip.destinationCity}. Embarque: ${params.pickupAddress.trim()}.`,
+          title: seatsCount === 1 ? 'Nova vaga reservada' : `${seatsCount} vagas reservadas`,
+          body: `${currentUser.name} reservou ${seatLabel} para ${latestTrip.destinationCity}. Embarque: ${params.pickupAddress.trim()}.`,
           type: 'scheduled_trip_booked',
           scheduledTripId: latestTrip.id,
           scheduledBookingId: bookingId,
@@ -3220,7 +3656,12 @@ export default function App() {
             t.id === latestTrip.id
               ? {
                   ...t,
-                  availableSeats: freshDelta.nextAvailableSeats,
+                  availableSeats: freshSummary.availableCount,
+                  seatNumbers: freshSummary.seatNumbers,
+                  availableSeatNumbers: freshSummary.availableSeatNumbers,
+                  blockedSeatNumbers: freshSummary.blockedSeatNumbers,
+                  seatStatuses: freshSeatCheck.nextSeatStatuses,
+                  seatHistory: nextHistory,
                   status: freshDelta.nextStatus,
                   updatedAt: nowIso,
                 }
@@ -3229,6 +3670,7 @@ export default function App() {
           scheduledTripBookings: hasBooking
             ? prev.scheduledTripBookings.map((b) => (b.id === bookingId ? newBooking : b))
             : [newBooking, ...prev.scheduledTripBookings],
+          scheduledTripTickets: [...newTickets, ...prev.scheduledTripTickets],
           scheduledTripChats: hasChat
             ? prev.scheduledTripChats.map((c) =>
                 c.id === chatId
@@ -3240,7 +3682,7 @@ export default function App() {
         };
       });
 
-      return { bookingId, chatId };
+      return { bookingId, chatId, tickets: newTickets };
     }
 
     const res = await bookScheduledTripSeatAtomic({
@@ -3252,10 +3694,17 @@ export default function App() {
       pickupAddress: params.pickupAddress,
       pickupReference: params.pickupReference,
       pickupNotes: params.pickupNotes,
+      boardingModality: params.boardingModality,
+      dropoffLocation: params.dropoffLocation,
+      seatNumbers: params.seatNumbers,
     });
 
-    const title = 'Nova vaga reservada';
-    const body = `${currentUser.name} reservou 1 vaga para ${res.trip.destinationCity}. Embarque: ${params.pickupAddress.trim()}.`;
+    const seatLabel =
+      params.seatNumbers.length === 1
+        ? `assento ${params.seatNumbers[0]}`
+        : `assentos ${[...params.seatNumbers].sort((a, b) => a - b).join(', ')}`;
+    const title = params.seatNumbers.length === 1 ? 'Nova vaga reservada' : `${params.seatNumbers.length} vagas reservadas`;
+    const body = `${currentUser.name} reservou ${seatLabel} para ${res.trip.destinationCity}. Embarque: ${params.pickupAddress.trim()}.`;
     createNotificationRecord({
       userId: res.trip.driverId,
       title,
@@ -3276,7 +3725,7 @@ export default function App() {
       idempotencyKey: `sch_book_${res.bookingId}_${Date.now()}`,
     }).catch(() => {});
 
-    return { bookingId: res.bookingId, chatId: res.chatId };
+    return { bookingId: res.bookingId, chatId: res.chatId, tickets: res.tickets };
   };
 
   const handleCancelScheduledBooking = async (params: {
@@ -3298,12 +3747,45 @@ export default function App() {
 
       setSandbox((prev) => {
         const targetTrip = prev.scheduledTrips.find((t) => t.id === params.booking.tripId);
-        const deltaRes = targetTrip ? computeTripStateAfterSeatDelta(targetTrip, 1) : null;
+        const nextSeatStatuses = targetTrip
+          ? releaseSeatsFromSeatStatuses({
+              currentStatuses: resolveTripSeatStatuses(targetTrip),
+              seatNumbers: params.booking.seatNumbers || [],
+              totalSeats: targetTrip.totalSeats,
+            })
+          : undefined;
+        const nextSummary =
+          targetTrip && nextSeatStatuses
+            ? summarizeSeatStatuses(nextSeatStatuses, targetTrip.totalSeats)
+            : null;
+        const nextStatus =
+          targetTrip && nextSeatStatuses && nextSummary
+            ? deriveScheduledTripStatusFromSeats({
+                availableSeats: nextSummary.availableCount,
+                totalSeats: nextSummary.totalSeats,
+                seatStatuses: nextSeatStatuses,
+              })
+            : null;
+        const nextHistory =
+          targetTrip && (params.booking.seatNumbers?.length || 0) > 0
+            ? appendSeatHistory(
+                targetTrip.seatHistory,
+                (params.booking.seatNumbers || []).map((seatNumber) => ({
+                  at: nowIso,
+                  seatNumber,
+                  action: 'released' as const,
+                  actorId: currentUser.uid,
+                  actorRole: 'passenger' as const,
+                  note: `Reserva cancelada por ${currentUser.name}`,
+                })),
+                60
+              )
+            : targetTrip?.seatHistory;
         const driverNotif: AppNotification = {
           id: generateSafeId('notif'),
           userId: params.booking.driverId,
           title: 'Reserva cancelada pelo passageiro',
-          body: `${currentUser.name} cancelou a vaga para ${params.booking.tripDestinationCity}. Motivo: ${cleanReason}`,
+          body: `${currentUser.name} cancelou a reserva para ${params.booking.tripDestinationCity}. Motivo: ${cleanReason}`,
           type: 'scheduled_trip_booking_cancelled',
           scheduledTripId: params.booking.tripId,
           scheduledBookingId: params.booking.id,
@@ -3315,13 +3797,18 @@ export default function App() {
         return {
           ...prev,
           scheduledTrips:
-            targetTrip && deltaRes?.valid
+            targetTrip && nextSeatStatuses && nextSummary && nextStatus
               ? prev.scheduledTrips.map((t) =>
                   t.id === params.booking.tripId
                     ? {
                         ...t,
-                        availableSeats: deltaRes.nextAvailableSeats,
-                        status: deltaRes.nextStatus,
+                        availableSeats: nextSummary.availableCount,
+                        seatNumbers: nextSummary.seatNumbers,
+                        availableSeatNumbers: nextSummary.availableSeatNumbers,
+                        blockedSeatNumbers: nextSummary.blockedSeatNumbers,
+                        seatStatuses: nextSeatStatuses,
+                        seatHistory: nextHistory,
+                        status: nextStatus,
                         updatedAt: nowIso,
                       }
                     : t
@@ -3338,6 +3825,17 @@ export default function App() {
                   updatedAt: nowIso,
                 }
               : b
+          ),
+          scheduledTripTickets: prev.scheduledTripTickets.map((tk) =>
+            tk.bookingId === params.booking.id && tk.status === 'reserved'
+              ? {
+                  ...tk,
+                  status: 'cancelled',
+                  cancelledAt: nowIso,
+                  ttlDeleteAt: expiresIso,
+                  updatedAt: nowIso,
+                }
+              : tk
           ),
           scheduledTripChats: prev.scheduledTripChats.map((c) =>
             c.id === chatId
@@ -3358,7 +3856,7 @@ export default function App() {
     });
 
     const title = 'Reserva cancelada pelo passageiro';
-    const body = `${currentUser.name} cancelou a vaga para ${trip.destinationCity}. Motivo: ${cleanReason}`;
+    const body = `${currentUser.name} cancelou a reserva para ${trip.destinationCity}. Motivo: ${cleanReason}`;
     createNotificationRecord({
       userId: trip.driverId,
       title,
@@ -3377,6 +3875,224 @@ export default function App() {
       userRole: 'driver',
       idempotencyKey: `sch_bkg_cancel_${params.booking.id}_${Date.now()}`,
     }).catch(() => {});
+  };
+
+  const handleValidateScheduledTicket = async (params: {
+    trip: ScheduledTrip;
+    ticketId: string;
+  }): Promise<{ ticket: ScheduledTripTicket; trip: ScheduledTrip }> => {
+    if (!currentUser || params.trip.driverId !== currentUser.uid) {
+      throw new Error('Apenas o motorista responsável pode validar passagens desta viagem.');
+    }
+
+    if (envMode === 'sandbox') {
+      const targetTrip =
+        sandbox.scheduledTrips.find((t) => t.id === params.trip.id) || params.trip;
+      const targetTicket = sandbox.scheduledTripTickets.find((t) => t.id === params.ticketId);
+      if (!targetTicket || targetTicket.tripId !== targetTrip.id) {
+        throw new Error('Passagem digital não encontrada nesta viagem.');
+      }
+      if (targetTicket.status === 'validated') {
+        throw new Error(
+          `A passagem ${targetTicket.ticketNumber} (Assento ${targetTicket.seatNumber}) já foi validada e não pode ser reutilizada.`
+        );
+      }
+      if (targetTicket.status === 'cancelled') {
+        throw new Error(
+          `A passagem ${targetTicket.ticketNumber} foi cancelada e não permite embarque.`
+        );
+      }
+      if (targetTicket.status === 'completed') {
+        throw new Error('Esta viagem já foi encerrada.');
+      }
+
+      const nowIso = new Date().toISOString();
+      const nextSeatStatuses = markSeatValidatedInStatuses({
+        currentStatuses: resolveTripSeatStatuses(targetTrip),
+        seatNumber: targetTicket.seatNumber,
+        totalSeats: targetTrip.totalSeats,
+      });
+      const nextSummary = summarizeSeatStatuses(nextSeatStatuses, targetTrip.totalSeats);
+      const nextHistory = appendSeatHistory(
+        targetTrip.seatHistory,
+        [
+          {
+            at: nowIso,
+            seatNumber: targetTicket.seatNumber,
+            action: 'validated',
+            actorId: currentUser.uid,
+            actorRole: 'driver',
+            note: `Passagem ${targetTicket.ticketNumber} validada no embarque`,
+          },
+        ],
+        60
+      );
+      const validatedTicket: ScheduledTripTicket = {
+        ...targetTicket,
+        status: 'validated',
+        validatedAt: nowIso,
+        validatedBy: currentUser.uid,
+        updatedAt: nowIso,
+      };
+      const updatedTrip: ScheduledTrip = {
+        ...targetTrip,
+        availableSeats: nextSummary.availableCount,
+        seatNumbers: nextSummary.seatNumbers,
+        availableSeatNumbers: nextSummary.availableSeatNumbers,
+        blockedSeatNumbers: nextSummary.blockedSeatNumbers,
+        seatStatuses: nextSeatStatuses,
+        seatHistory: nextHistory,
+        updatedAt: nowIso,
+      };
+
+      const passengerNotif: AppNotification = {
+        id: generateSafeId('notif'),
+        userId: targetTicket.passengerId,
+        title: 'Embarque validado',
+        body: `Sua passagem ${targetTicket.ticketNumber} (Assento ${targetTicket.seatNumber}) foi validada pelo motorista.`,
+        type: 'scheduled_ticket_validated',
+        scheduledTripId: targetTrip.id,
+        scheduledBookingId: targetTicket.bookingId,
+        scheduledTicketId: targetTicket.id,
+        read: false,
+        createdAt: nowIso,
+        expiresAt: computeNotificationExpiresAtIso(),
+      };
+
+      setSandbox((prev) => ({
+        ...prev,
+        scheduledTrips: prev.scheduledTrips.map((t) =>
+          t.id === targetTrip.id ? updatedTrip : t
+        ),
+        scheduledTripTickets: prev.scheduledTripTickets.map((tk) =>
+          tk.id === targetTicket.id ? validatedTicket : tk
+        ),
+        notifications: [passengerNotif, ...prev.notifications],
+      }));
+
+      return { ticket: validatedTicket, trip: updatedTrip };
+    }
+
+    const res = await validateScheduledTicketAtomic({
+      tripId: params.trip.id,
+      driverId: currentUser.uid,
+      ticketId: params.ticketId,
+    });
+
+    const title = 'Embarque validado';
+    const body = `Sua passagem ${res.ticket.ticketNumber} (Assento ${res.ticket.seatNumber}) foi validada pelo motorista.`;
+    createNotificationRecord({
+      userId: res.ticket.passengerId,
+      title,
+      body,
+      type: 'scheduled_ticket_validated',
+      scheduledTripId: res.trip.id,
+      scheduledBookingId: res.ticket.bookingId,
+      scheduledTicketId: res.ticket.id,
+    }).catch(() => {});
+    dispatchOneSignalPush({
+      eventType: 'scheduled_ticket_validated',
+      title,
+      body,
+      externalUserIds: [res.ticket.passengerId],
+      tripId: res.trip.id,
+      bookingId: res.ticket.bookingId,
+      userRole: 'passenger',
+      idempotencyKey: `sch_val_${res.ticket.id}`,
+    }).catch(() => {});
+
+    return res;
+  };
+
+  const handleToggleScheduledTripSeatBlock = async (params: {
+    trip: ScheduledTrip;
+    seatNumber: number;
+  }): Promise<{
+    trip: ScheduledTrip;
+    seatNumber: number;
+    nextStatus: 'available' | 'blocked';
+  }> => {
+    if (!currentUser || params.trip.driverId !== currentUser.uid) {
+      throw new Error('Apenas o motorista responsável pode gerenciar os assentos desta viagem.');
+    }
+
+    if (envMode === 'sandbox') {
+      const targetTrip = sandbox.scheduledTrips.find((t) => t.id === params.trip.id) || params.trip;
+      if (
+        targetTrip.status !== 'available' &&
+        targetTrip.status !== 'partially_reserved' &&
+        targetTrip.status !== 'full'
+      ) {
+        throw new Error(
+          'Os assentos só podem ser bloqueados ou liberados antes do início da viagem.'
+        );
+      }
+
+      const toggleRes = toggleDriverSeatBlockStatus({
+        currentStatuses: resolveTripSeatStatuses(targetTrip),
+        seatNumber: params.seatNumber,
+        totalSeats: targetTrip.totalSeats,
+      });
+
+      if (!toggleRes.valid || !toggleRes.nextStatus || !toggleRes.action) {
+        throw new Error(toggleRes.error || 'Não foi possível atualizar este assento.');
+      }
+
+      const nowIso = new Date().toISOString();
+      const nextTripStatus = deriveScheduledTripStatusFromSeats({
+        availableSeats: toggleRes.summary.availableCount,
+        totalSeats: toggleRes.summary.totalSeats,
+        seatStatuses: toggleRes.nextSeatStatuses,
+      });
+      const nextHistory = appendSeatHistory(
+        targetTrip.seatHistory,
+        [
+          {
+            at: nowIso,
+            seatNumber: params.seatNumber,
+            action: toggleRes.action,
+            actorId: currentUser.uid,
+            actorRole: 'driver',
+            note:
+              toggleRes.action === 'blocked'
+                ? 'Assento bloqueado pelo motorista (indisponível para reserva)'
+                : 'Assento liberado pelo motorista para reservas',
+          },
+        ],
+        60
+      );
+
+      const updatedTrip: ScheduledTrip = {
+        ...targetTrip,
+        availableSeats: toggleRes.summary.availableCount,
+        seatNumbers: toggleRes.summary.seatNumbers,
+        availableSeatNumbers: toggleRes.summary.availableSeatNumbers,
+        blockedSeatNumbers: toggleRes.summary.blockedSeatNumbers,
+        seatStatuses: toggleRes.nextSeatStatuses,
+        seatHistory: nextHistory,
+        status: nextTripStatus,
+        updatedAt: nowIso,
+      };
+
+      setSandbox((prev) => ({
+        ...prev,
+        scheduledTrips: prev.scheduledTrips.map((t) =>
+          t.id === targetTrip.id ? updatedTrip : t
+        ),
+      }));
+
+      return {
+        trip: updatedTrip,
+        seatNumber: params.seatNumber,
+        nextStatus: toggleRes.nextStatus,
+      };
+    }
+
+    return updateScheduledTripSeatAvailabilityAtomic({
+      tripId: params.trip.id,
+      driverId: currentUser.uid,
+      seatNumber: params.seatNumber,
+    });
   };
 
   const handleSendScheduledChatMessage = async (
@@ -3863,7 +4579,11 @@ export default function App() {
   const handleSaveVehicle = async (vehicleData: Omit<Vehicle, 'id' | 'driverId'>) => {
     if (!currentUser) return;
     const vehicleType: VehicleCategory =
-      vehicleData.vehicleType === 'moto' ? 'moto' : 'car';
+      vehicleData.vehicleType === 'moto'
+        ? 'moto'
+        : vehicleData.vehicleType === 'van'
+          ? 'van'
+          : 'car';
     const existingForCategory = currentDriverVehicles.find(
       (v) => v.driverId === currentUser.uid && v.vehicleType === vehicleType
     );
@@ -3898,6 +4618,7 @@ export default function App() {
               ...d,
               carVehicleId: vehicleType === 'car' ? targetId : d.carVehicleId,
               motoVehicleId: vehicleType === 'moto' ? targetId : d.motoVehicleId,
+              vanVehicleId: vehicleType === 'van' ? targetId : d.vanVehicleId,
               activeVehicleType: currentActive,
               vehicleId: shouldUpdateActive ? targetId : d.vehicleId,
               vehicleSummary: shouldUpdateActive ? summary : d.vehicleSummary,
@@ -3923,17 +4644,19 @@ export default function App() {
     hasActiveRide: boolean
   ): Promise<{ ok: boolean; error?: string }> => {
     if (!currentUser) return { ok: false, error: 'Sessão inválida.' };
-    const { car, moto } = activeVehicleResolution;
+    const { car, moto, van } = activeVehicleResolution;
     const validation = canSwitchVehicleMode({
       targetType,
       carVehicle: car,
       motoVehicle: moto,
+      vanVehicle: van,
       hasActiveRide,
     });
     if (!validation.allowed) {
       return { ok: false, error: validation.reason };
     }
-    const targetVehicle = targetType === 'moto' ? moto : car;
+    const targetVehicle =
+      targetType === 'moto' ? moto : targetType === 'van' ? van : car;
     if (!targetVehicle) {
       return { ok: false, error: 'Veículo não encontrado.' };
     }
@@ -5503,8 +6226,14 @@ export default function App() {
       )}
 
       {/* Top App Bar */}
-      <header className="sticky top-0 z-30 bg-[#0F172A] dark:bg-[#0B111C] text-white border-b border-slate-800 safe-pt">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
+      <header
+        className={`sticky top-0 z-30 text-white border-b safe-pt ${
+          activeRole === 'passenger'
+            ? 'bg-[#070B14]/95 backdrop-blur-md border-slate-800/80'
+            : 'bg-[#0F172A] dark:bg-[#0B111C] border-slate-800'
+        }`}
+      >
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
           {/* Zone 1: Brand */}
           <div className="flex items-center gap-2.5 shrink-0">
             <img
@@ -5513,12 +6242,18 @@ export default function App() {
               referrerPolicy="no-referrer"
               className="w-8 h-8 rounded-lg object-cover border border-white/15"
             />
-            <span className="font-display text-base font-bold tracking-tight text-white whitespace-nowrap">
-              PiraMobi
+            <span className="font-display text-base sm:text-lg font-bold tracking-tight text-white whitespace-nowrap">
+              {activeRole === 'passenger' ? (
+                <>
+                  Pira<span className="text-[#3B82F6]">Mobi</span>
+                </>
+              ) : (
+                'PiraMobi'
+              )}
             </span>
           </div>
 
-          {/* Zone 2: Admin-Only Mode Switcher or Locked Role Label */}
+          {/* Zone 2: Admin-Only Mode Switcher or Driver Role Label (Passenger keeps header clean) */}
           {canSwitchMode ? (
             <div
               role="group"
@@ -5548,12 +6283,11 @@ export default function App() {
                 </button>
               ))}
             </div>
-          ) : (
+          ) : activeRole === 'driver' ? (
             <span className="hidden sm:inline text-xs font-medium text-slate-300 whitespace-nowrap">
-              {currentUser.name} ·{' '}
-              {activeRole === 'driver' ? 'Motorista' : 'Passageiro'}
+              {currentUser.name} · Motorista
             </span>
-          )}
+          ) : null}
 
           {/* Zone 3: Actions */}
           <div className="flex items-center gap-2 shrink-0">
@@ -5811,6 +6545,21 @@ export default function App() {
                     ? visibleSandboxScheduled.keptBookings
                     : visibleFbScheduled.keptBookings
                   ).filter((b) => b.passengerId === currentUser.uid)}
+                  scheduledTickets={(() => {
+                    const activeTripIds = new Set(
+                      (envMode === 'sandbox'
+                        ? visibleSandboxScheduled.keptTrips
+                        : visibleFbScheduled.keptTrips
+                      ).map((t) => t.id)
+                    );
+                    const pool =
+                      envMode === 'sandbox'
+                        ? sandbox.scheduledTripTickets
+                        : fbPassengerScheduledTickets;
+                    return pool.filter(
+                      (tk) => tk.passengerId === currentUser.uid && activeTripIds.has(tk.tripId)
+                    );
+                  })()}
                   scheduledChats={(envMode === 'sandbox'
                     ? visibleSandboxScheduled.keptChats
                     : visibleFbScheduled.keptChats
@@ -5911,6 +6660,21 @@ export default function App() {
                     ? visibleSandboxScheduled.keptBookings
                     : visibleFbScheduled.keptBookings
                   ).filter((b) => b.driverId === currentUser.uid)}
+                  scheduledTickets={(() => {
+                    const activeTripIds = new Set(
+                      (envMode === 'sandbox'
+                        ? visibleSandboxScheduled.keptTrips
+                        : visibleFbScheduled.keptTrips
+                      ).map((t) => t.id)
+                    );
+                    const pool =
+                      envMode === 'sandbox'
+                        ? sandbox.scheduledTripTickets
+                        : fbDriverScheduledTickets;
+                    return pool.filter(
+                      (tk) => tk.driverId === currentUser.uid && activeTripIds.has(tk.tripId)
+                    );
+                  })()}
                   scheduledChats={(envMode === 'sandbox'
                     ? visibleSandboxScheduled.keptChats
                     : visibleFbScheduled.keptChats
@@ -5925,6 +6689,8 @@ export default function App() {
                   onStartScheduledTrip={handleStartScheduledTrip}
                   onCompleteScheduledTrip={handleCompleteScheduledTrip}
                   onCancelScheduledTrip={handleCancelScheduledTrip}
+                  onValidateScheduledTicket={handleValidateScheduledTicket}
+                  onToggleScheduledSeatBlock={handleToggleScheduledTripSeatBlock}
                   onSendScheduledChatMessage={handleSendScheduledChatMessage}
                   onMarkScheduledChatRead={handleMarkScheduledChatRead}
                   onScheduledChatTargetChange={setActiveScheduledChatId}

@@ -1,13 +1,18 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowRight,
   Calendar,
   Car,
   CheckCircle2,
   Clock,
+  FileText,
+  ImageDown,
   MapPin,
   MessageCircle,
+  QrCode,
   Search,
+  Share2,
   ShieldCheck,
   Star,
   Ticket,
@@ -15,21 +20,39 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { MARANHAO_DESTINATIONS } from '../../constants';
+import { MARANHAO_DESTINATIONS, VEHICLE_CATEGORY_LABELS } from '../../constants';
+import { VehicleSeatMap } from '../../components/VehicleSeatMap';
 import type {
+  BoardingModality,
   ScheduledTrip,
   ScheduledTripBooking,
   ScheduledTripChat,
   ScheduledTripMessage,
+  ScheduledTripTicket,
   UserProfile,
 } from '../../types';
+import {
+  downloadDigitalTicketPng,
+  downloadDigitalTicketsPdf,
+  shareDigitalTicket,
+} from '../../utils/digitalTicketRenderer';
 import { formatBRL } from '../../utils/rideEngine';
+import {
+  BOARDING_MODALITY_LABELS,
+  resolveTripSeatStatuses,
+  TICKET_STATUS_LABELS,
+  toggleSelectedSeat,
+} from '../../utils/scheduledSeats';
 import {
   canPassengerCancelBooking,
   filterPublicScheduledTrips,
   filterVisibleBookingsForPassenger,
   formatScheduledActionErrorBR,
   formatScheduledDateBR,
+  getScheduledTripDisplayBadge,
+  getScheduledTripRelativeDayLabel,
+  isScheduledTripReservationsClosed,
+  MANDATORY_BOOKING_CUTOFF_NOTICE,
   MAX_SCHEDULE_HORIZON_MS,
   type PublicScheduledTripSummary,
   resolveEffectiveScheduledTripStatus,
@@ -39,12 +62,14 @@ import {
   toLocalDateInputValue,
 } from '../../utils/scheduledTrips';
 import { sanitizeSafeImageUrl } from '../../utils/securityPrivacy';
+import { DigitalTicketModal } from './DigitalTicketModal';
 import { ScheduledTripChatPanel } from './ScheduledTripChatPanel';
 
 interface PassengerScheduledViewProps {
   user: UserProfile;
   trips: ScheduledTrip[];
   bookings: ScheduledTripBooking[];
+  tickets?: ScheduledTripTicket[];
   chats: ScheduledTripChat[];
   messages: ScheduledTripMessage[];
   onReserveSeat: (params: {
@@ -53,7 +78,10 @@ interface PassengerScheduledViewProps {
     pickupReference?: string;
     pickupNotes?: string;
     passengerPhone?: string;
-  }) => Promise<{ bookingId: string; chatId: string }>;
+    boardingModality: BoardingModality;
+    dropoffLocation?: string;
+    seatNumbers: number[];
+  }) => Promise<{ bookingId: string; chatId: string; tickets: ScheduledTripTicket[] }>;
   onCancelBooking: (params: {
     booking: ScheduledTripBooking;
     reason: string;
@@ -81,6 +109,7 @@ export function PassengerScheduledView({
   user,
   trips,
   bookings,
+  tickets = [],
   chats,
   messages,
   onReserveSeat,
@@ -99,13 +128,21 @@ export function PassengerScheduledView({
   // Trip Details + Booking Wizard State
   const [selectedTripId, setSelectedTripId] = useState<string | null>(null);
   const [bookingStep, setBookingStep] = useState<'details' | 'form' | 'confirm'>('details');
+  const [selectedSeats, setSelectedSeats] = useState<number[]>([]);
+  const [boardingModality, setBoardingModality] = useState<BoardingModality>('door_to_door');
   const [pickupAddress, setPickupAddress] = useState('');
+  const [dropoffLocation, setDropoffLocation] = useState('');
   const [pickupReference, setPickupReference] = useState('');
   const [pickupNotes, setPickupNotes] = useState('');
   const [bookingPhone, setBookingPhone] = useState(user.phone || '');
   const [bookingError, setBookingError] = useState<string | null>(null);
   const [bookingBusy, setBookingBusy] = useState(false);
   const [bookingSuccessBanner, setBookingSuccessBanner] = useState<string | null>(null);
+
+  // Digital Ticket Modal State
+  const [ticketModalTickets, setTicketModalTickets] = useState<ScheduledTripTicket[] | null>(null);
+  const [ticketModalInitialId, setTicketModalInitialId] = useState<string | null>(null);
+  const [ticketExportBusyId, setTicketExportBusyId] = useState<string | null>(null);
 
   // Booking Detail / Cancel / Chat state
   const [selectedBookingId, setSelectedBookingId] = useState<string | null>(null);
@@ -115,6 +152,12 @@ export function PassengerScheduledView({
   const [cancelError, setCancelError] = useState<string | null>(null);
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [deepLinkNotice, setDeepLinkNotice] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 15_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     setBookingPhone(user.phone || '');
@@ -201,12 +244,16 @@ export function PassengerScheduledView({
 
   const publicTrips = useMemo(
     () =>
-      filterPublicScheduledTrips(trips, {
-        originQuery: originFilter,
-        destinationQuery: destFilter,
-        dateFilter,
-      }),
-    [trips, originFilter, destFilter, dateFilter]
+      filterPublicScheduledTrips(
+        trips,
+        {
+          originQuery: originFilter,
+          destinationQuery: destFilter,
+          dateFilter,
+        },
+        nowMs
+      ),
+    [trips, originFilter, destFilter, dateFilter, nowMs]
   );
 
   const tripById = useMemo(() => {
@@ -238,11 +285,39 @@ export function PassengerScheduledView({
       pricePerSeat: raw.pricePerSeat,
       totalSeats: raw.totalSeats,
       availableSeats: raw.availableSeats,
+      ...(raw.seatNumbers ? { seatNumbers: raw.seatNumbers } : {}),
+      ...(raw.availableSeatNumbers ? { availableSeatNumbers: raw.availableSeatNumbers } : {}),
+      ...(raw.blockedSeatNumbers ? { blockedSeatNumbers: raw.blockedSeatNumbers } : {}),
+      ...(raw.seatStatuses ? { seatStatuses: raw.seatStatuses } : {}),
+      ...(raw.reservationsClosed ? { reservationsClosed: true } : {}),
       description: raw.description,
       additionalInfo: raw.additionalInfo,
-      status: resolveEffectiveScheduledTripStatus(raw),
+      status: resolveEffectiveScheduledTripStatus(raw, nowMs),
     };
-  }, [selectedTripId, publicTrips, tripById]);
+  }, [selectedTripId, publicTrips, tripById, nowMs]);
+
+  const selectedTripReservationsClosed = useMemo(
+    () =>
+      Boolean(
+        selectedPublicTrip && isScheduledTripReservationsClosed(selectedPublicTrip, nowMs)
+      ),
+    [selectedPublicTrip, nowMs]
+  );
+
+  // Keep selected seats synchronized if another passenger books one live
+  useEffect(() => {
+    if (!selectedPublicTrip || selectedSeats.length === 0) return;
+    const statuses = resolveTripSeatStatuses(selectedPublicTrip);
+    const filtered = selectedSeats.filter(
+      (s) => s >= 1 && s <= selectedPublicTrip.totalSeats && statuses[String(s)] === 'available'
+    );
+    if (filtered.length !== selectedSeats.length) {
+      setSelectedSeats(filtered);
+      setBookingError(
+        'Um ou mais assentos selecionados ficaram indisponíveis. Escolha outro assento livre no mapa.'
+      );
+    }
+  }, [selectedPublicTrip, selectedSeats]);
 
   const existingBookingForSelectedTrip = useMemo(() => {
     if (!selectedTripId) return null;
@@ -261,27 +336,45 @@ export function PassengerScheduledView({
     [chats, activeChatId, user.uid]
   );
 
-  const todayStr = toLocalDateInputValue(Date.now());
-  const maxDateStr = toLocalDateInputValue(Date.now() + MAX_SCHEDULE_HORIZON_MS);
+  const todayStr = toLocalDateInputValue(nowMs);
+  const maxDateStr = toLocalDateInputValue(nowMs + MAX_SCHEDULE_HORIZON_MS);
 
   const openTripModal = (tripId: string) => {
     setSelectedTripId(tripId);
     setBookingStep('details');
+    setSelectedSeats([]);
+    setBoardingModality('door_to_door');
+    setDropoffLocation('');
     setBookingError(null);
   };
 
   const closeTripModal = () => {
     setSelectedTripId(null);
     setBookingStep('details');
+    setSelectedSeats([]);
+    setBoardingModality('door_to_door');
+    setDropoffLocation('');
     setBookingError(null);
   };
 
   const handleGoToConfirmStep = (e: React.FormEvent) => {
     e.preventDefault();
     setBookingError(null);
+    if (selectedPublicTrip && isScheduledTripReservationsClosed(selectedPublicTrip, Date.now())) {
+      setBookingError(
+        'As reservas desta viagem foram encerradas automaticamente no horário de partida.'
+      );
+      setBookingStep('details');
+      return;
+    }
+    if (selectedSeats.length === 0) {
+      setBookingError('Escolha ao menos 1 assento disponível no mapa do veículo.');
+      setBookingStep('details');
+      return;
+    }
     if (pickupAddress.trim().length < 5) {
       setBookingError(
-        'Informe seu endereço completo de embarque (rua, número e bairro) para o motorista.'
+        'Informe seu endereço completo ou ponto de embarque (mínimo 5 caracteres) para o motorista.'
       );
       return;
     }
@@ -290,9 +383,21 @@ export function PassengerScheduledView({
 
   const handleFinalizeBooking = async () => {
     if (!selectedTripId || bookingBusy) return;
+    if (selectedSeats.length === 0) {
+      setBookingError('Selecione ao menos 1 assento livre no mapa antes de confirmar.');
+      setBookingStep('details');
+      return;
+    }
     const rawTrip = tripById.get(selectedTripId);
     if (!rawTrip) {
       setBookingError('Esta viagem não está mais disponível.');
+      return;
+    }
+    if (isScheduledTripReservationsClosed(rawTrip, Date.now())) {
+      setBookingError(
+        'As reservas desta viagem foram encerradas automaticamente no horário de partida.'
+      );
+      setBookingStep('details');
       return;
     }
     setBookingError(null);
@@ -304,16 +409,25 @@ export function PassengerScheduledView({
         pickupReference: pickupReference.trim() || undefined,
         pickupNotes: pickupNotes.trim() || undefined,
         passengerPhone: bookingPhone.trim() || undefined,
+        boardingModality,
+        dropoffLocation: dropoffLocation.trim() || undefined,
+        seatNumbers: [...selectedSeats].sort((a, b) => a - b),
       });
       setPickupAddress('');
       setPickupReference('');
       setPickupNotes('');
+      setDropoffLocation('');
+      setSelectedSeats([]);
       closeTripModal();
       setSubTab('bookings');
       setSelectedBookingId(res.bookingId);
       setBookingSuccessBanner(
-        `Vaga reservada para ${rawTrip.originCity} → ${rawTrip.destinationCity}. Use o chat privado se precisar combinar detalhes com o motorista.`
+        `Reserva confirmada para ${rawTrip.originCity} → ${rawTrip.destinationCity}. Sua passagem digital foi gerada!`
       );
+      if (res.tickets && res.tickets.length > 0) {
+        setTicketModalTickets(res.tickets);
+        setTicketModalInitialId(res.tickets[0].id);
+      }
     } catch (err) {
       const msg = formatScheduledActionErrorBR(err, 'reserve');
       console.error('[PassengerScheduledView] reserve failed:', { tripId: rawTrip.id, message: msg, err });
@@ -529,6 +643,16 @@ export function PassengerScheduledView({
             </div>
           </section>
 
+          {/* Mandatory Reservation Cutoff Notice */}
+          <div
+            role="note"
+            data-testid="passenger-sch-cutoff-notice"
+            className="p-3.5 sm:p-4 rounded-2xl bg-amber-500/12 border border-amber-500/35 text-xs sm:text-sm text-amber-900 dark:text-amber-200 flex items-start gap-2.5"
+          >
+            <Clock className="w-4 h-4 text-amber-600 dark:text-amber-300 shrink-0 mt-0.5" />
+            <p className="font-semibold leading-relaxed">{MANDATORY_BOOKING_CUTOFF_NOTICE}</p>
+          </div>
+
           {/* Public Available Trips List (Zero Other-Passenger PII) */}
           {publicTrips.length === 0 ? (
             <section className="pm-card border rounded-2xl p-8 text-center space-y-2">
@@ -547,6 +671,8 @@ export function PassengerScheduledView({
                   (b) => b.tripId === trip.id && b.status === 'confirmed'
                 );
                 const driverAvatar = sanitizeSafeImageUrl(trip.driverPhotoURL);
+                const badge = getScheduledTripDisplayBadge(trip, nowMs);
+                const dayLabel = getScheduledTripRelativeDayLabel(trip.departureDate, nowMs);
                 return (
                   <article
                     key={trip.id}
@@ -558,9 +684,20 @@ export function PassengerScheduledView({
                       <div className="flex items-start justify-between gap-3">
                         <div className="min-w-0">
                           <div className="flex flex-wrap items-center gap-1.5 text-xs pm-text-muted">
-                            <span className="font-semibold text-emerald-600 dark:text-emerald-400">
-                              {SCHEDULED_TRIP_STATUS_LABELS[trip.status]}
+                            <span
+                              className={`px-2 py-0.5 rounded-md font-bold text-[11px] ${
+                                badge.isReservationsClosed
+                                  ? 'bg-red-500/15 text-red-600 dark:text-red-300'
+                                  : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                              }`}
+                            >
+                              {badge.primaryLabel}
                             </span>
+                            {(dayLabel === 'HOJE' || dayLabel === 'AMANHÃ') && (
+                              <span className="px-2 py-0.5 rounded-md bg-[#2563EB]/15 text-[#2563EB] dark:text-blue-300 font-bold text-[11px]">
+                                {dayLabel}
+                              </span>
+                            )}
                             <span aria-hidden="true">·</span>
                             <span className="tabular-nums">
                               {formatScheduledDateBR(trip.departureDate)} às {trip.departureTime}
@@ -585,8 +722,11 @@ export function PassengerScheduledView({
                         <p className="flex items-center gap-1.5 font-semibold">
                           <Users className="w-3.5 h-3.5 text-[#2563EB] shrink-0" />
                           <span className="tabular-nums">
-                            {trip.availableSeats} de {trip.totalSeats}{' '}
-                            {trip.availableSeats === 1 ? 'vaga disponível' : 'vagas disponíveis'}
+                            {trip.availableSeats}{' '}
+                            {trip.availableSeats === 1
+                              ? 'vaga disponível'
+                              : 'vagas disponíveis'}{' '}
+                            para reserva (capacidade {trip.totalSeats})
                           </span>
                         </p>
                         <p className="flex items-start gap-1.5 pm-text-muted">
@@ -620,15 +760,15 @@ export function PassengerScheduledView({
                                 </span>
                               )}
                             </p>
-                            {trip.vehicleInfo && (
-                              <p className="pm-text-muted truncate flex items-center gap-1">
-                                <Car className="w-3 h-3 shrink-0" />
-                                <span>
-                                  {trip.vehicleInfo.brand} {trip.vehicleInfo.model} ·{' '}
-                                  {trip.vehicleInfo.color} · {trip.vehicleInfo.plate}
-                                </span>
-                              </p>
-                            )}
+                            <p className="pm-text-muted truncate flex items-center gap-1">
+                              <Car className="w-3 h-3 shrink-0" />
+                              <span>
+                                {VEHICLE_CATEGORY_LABELS[trip.vehicleType]}
+                                {trip.vehicleInfo
+                                  ? ` · ${trip.vehicleInfo.brand} ${trip.vehicleInfo.model} · ${trip.vehicleInfo.color} · ${trip.vehicleInfo.plate}`
+                                  : ''}
+                              </span>
+                            </p>
                           </div>
                         </div>
                       </div>
@@ -676,7 +816,8 @@ export function PassengerScheduledView({
             <div className="space-y-3">
               {myBookings.map((booking) => {
                 const trip = tripById.get(booking.tripId) || null;
-                const tripStatus = trip ? resolveEffectiveScheduledTripStatus(trip) : null;
+                const tripStatus = trip ? resolveEffectiveScheduledTripStatus(trip, nowMs) : null;
+                const tripBadge = trip ? getScheduledTripDisplayBadge(trip, nowMs) : null;
                 const chat =
                   chats.find(
                     (c) =>
@@ -684,7 +825,16 @@ export function PassengerScheduledView({
                       (c.tripId === booking.tripId && c.passengerId === user.uid)
                   ) || null;
                 const unreadForMe = chat?.unreadByPassenger || 0;
-                const cancelCheck = canPassengerCancelBooking(booking, trip, user.uid);
+                const cancelCheck = canPassengerCancelBooking(booking, trip, user.uid, nowMs);
+                const bookingTickets = tickets
+                  .filter((t) => t.bookingId === booking.id && t.passengerId === user.uid)
+                  .sort((a, b) => a.seatNumber - b.seatNumber);
+                const seatNumbers =
+                  booking.seatNumbers && booking.seatNumbers.length > 0
+                    ? booking.seatNumbers
+                    : bookingTickets.map((t) => t.seatNumber);
+                const seatQty = Math.max(1, seatNumbers.length || booking.seatsReserved || 1);
+                const totalValue = booking.totalPrice ?? booking.pricePerSeat * seatQty;
 
                 return (
                   <article
@@ -708,11 +858,14 @@ export function PassengerScheduledView({
                           >
                             Reserva {SCHEDULED_BOOKING_STATUS_LABELS[booking.status]}
                           </span>
-                          {tripStatus && (
+                          {tripStatus && tripBadge && (
                             <>
                               <span aria-hidden="true" className="pm-text-muted">·</span>
                               <span className="pm-text-muted">
-                                Viagem: {SCHEDULED_TRIP_STATUS_LABELS[tripStatus]}
+                                Viagem: {tripBadge.primaryLabel}
+                                {tripBadge.primaryLabel === 'EM ANDAMENTO'
+                                  ? ' (Reservas encerradas)'
+                                  : ` (${SCHEDULED_TRIP_STATUS_LABELS[tripStatus]})`}
                               </span>
                             </>
                           )}
@@ -731,9 +884,14 @@ export function PassengerScheduledView({
 
                       <div className="text-right shrink-0">
                         <p className="font-mono text-base font-bold tabular-nums">
-                          {formatBRL(booking.pricePerSeat)}
+                          {formatBRL(totalValue)}
                         </p>
-                        <p className="text-[11px] pm-text-muted">1 vaga reservada</p>
+                        <p className="text-[11px] pm-text-muted tabular-nums">
+                          {seatQty} {seatQty === 1 ? 'vaga reservada' : 'vagas reservadas'}
+                          {seatNumbers.length > 0
+                            ? ` · Assento${seatNumbers.length > 1 ? 's' : ''} ${seatNumbers.join(', ')}`
+                            : ''}
+                        </p>
                       </div>
                     </div>
 
@@ -742,7 +900,17 @@ export function PassengerScheduledView({
                         <p className="font-semibold text-[var(--pm-text)]">
                           Seu embarque informado
                         </p>
+                        {booking.boardingModality && (
+                          <p className="text-[#2563EB] dark:text-blue-400 font-semibold">
+                            {BOARDING_MODALITY_LABELS[booking.boardingModality]}
+                          </p>
+                        )}
                         <p>{booking.pickupAddress}</p>
+                        {booking.dropoffLocation && (
+                          <p className="pm-text-muted">
+                            Desembarque: <strong className="text-[var(--pm-text)]">{booking.dropoffLocation}</strong>
+                          </p>
+                        )}
                         {booking.pickupReference && (
                           <p className="pm-text-muted">Ref.: {booking.pickupReference}</p>
                         )}
@@ -766,6 +934,122 @@ export function PassengerScheduledView({
                         </p>
                       </div>
                     </div>
+
+                    {/* Digital Tickets Summary & Export Controls */}
+                    {bookingTickets.length > 0 && (
+                      <div
+                        data-testid={`booking-tickets-panel-${booking.id}`}
+                        className="p-3.5 rounded-xl bg-[#EFF6FF] dark:bg-[#0F1E3A] border border-[#BFDBFE] dark:border-blue-500/30 space-y-3 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-bold text-[#1D4ED8] dark:text-blue-300 flex items-center gap-1.5">
+                            <QrCode className="w-4 h-4 shrink-0" />
+                            <span>
+                              {bookingTickets.length === 1
+                                ? 'Passagem Digital Emitida'
+                                : `${bookingTickets.length} Passagens Digitais Emitidas`}
+                            </span>
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap gap-2">
+                          {bookingTickets.map((tk) => (
+                            <button
+                              key={tk.id}
+                              type="button"
+                              onClick={() => {
+                                setTicketModalTickets(bookingTickets);
+                                setTicketModalInitialId(tk.id);
+                              }}
+                              className="px-3 py-2 rounded-xl bg-white dark:bg-[#0B1426] border border-[#BFDBFE] dark:border-blue-500/30 text-left hover:border-[#2563EB] transition-colors"
+                            >
+                              <p className="font-mono font-bold text-[11px] text-[#1D4ED8] dark:text-blue-300">
+                                Assento {String(tk.seatNumber).padStart(2, '0')} · {tk.ticketNumber}
+                              </p>
+                              <p className="text-[11px] pm-text-muted">
+                                {TICKET_STATUS_LABELS[tk.status] || tk.status}
+                              </p>
+                            </button>
+                          ))}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            data-testid={`booking-view-ticket-btn-${booking.id}`}
+                            onClick={() => {
+                              setTicketModalTickets(bookingTickets);
+                              setTicketModalInitialId(bookingTickets[0].id);
+                            }}
+                            className="min-h-[40px] px-3.5 rounded-xl bg-[#2563EB] text-white text-xs font-bold hover:bg-[#1D4ED8] inline-flex items-center gap-1.5 whitespace-nowrap"
+                          >
+                            <Ticket className="w-3.5 h-3.5" />
+                            <span>VISUALIZAR PASSAGEM</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={ticketExportBusyId === booking.id}
+                            data-testid={`booking-pdf-btn-${booking.id}`}
+                            onClick={async () => {
+                              setTicketExportBusyId(booking.id);
+                              try {
+                                await downloadDigitalTicketsPdf(bookingTickets);
+                                setBookingSuccessBanner(
+                                  `PDF com ${bookingTickets.length} passagem(ns) baixado com sucesso.`
+                                );
+                              } finally {
+                                setTicketExportBusyId(null);
+                              }
+                            }}
+                            className="min-h-[40px] px-3 rounded-xl bg-white dark:bg-[#0B1426] border border-[var(--pm-border)] text-xs font-semibold hover:opacity-90 disabled:opacity-60 inline-flex items-center gap-1.5 whitespace-nowrap"
+                          >
+                            <FileText className="w-3.5 h-3.5 text-[#2563EB]" />
+                            <span>BAIXAR PDF</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={ticketExportBusyId === booking.id}
+                            data-testid={`booking-png-btn-${booking.id}`}
+                            onClick={async () => {
+                              setTicketExportBusyId(booking.id);
+                              try {
+                                await downloadDigitalTicketPng(bookingTickets[0]);
+                                setBookingSuccessBanner(
+                                  `Imagem PNG da passagem ${bookingTickets[0].ticketNumber} salva!`
+                                );
+                              } finally {
+                                setTicketExportBusyId(null);
+                              }
+                            }}
+                            className="min-h-[40px] px-3 rounded-xl bg-white dark:bg-[#0B1426] border border-[var(--pm-border)] text-xs font-semibold hover:opacity-90 disabled:opacity-60 inline-flex items-center gap-1.5 whitespace-nowrap"
+                          >
+                            <ImageDown className="w-3.5 h-3.5 text-[#2563EB]" />
+                            <span>SALVAR IMAGEM</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={ticketExportBusyId === booking.id}
+                            data-testid={`booking-share-btn-${booking.id}`}
+                            onClick={async () => {
+                              setTicketExportBusyId(booking.id);
+                              try {
+                                const res = await shareDigitalTicket(bookingTickets[0]);
+                                setBookingSuccessBanner(res.message);
+                              } finally {
+                                setTicketExportBusyId(null);
+                              }
+                            }}
+                            className="min-h-[40px] px-3 rounded-xl bg-white dark:bg-[#0B1426] border border-[var(--pm-border)] text-xs font-semibold hover:opacity-90 disabled:opacity-60 inline-flex items-center gap-1.5 whitespace-nowrap"
+                          >
+                            <Share2 className="w-3.5 h-3.5 text-emerald-500" />
+                            <span>COMPARTILHAR PASSAGEM</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     {booking.cancelReason && booking.status === 'cancelled' && (
                       <p className="text-xs text-red-600 dark:text-red-400">
@@ -881,7 +1165,11 @@ export function PassengerScheduledView({
                     <p className="font-semibold flex items-center gap-1.5">
                       <Users className="w-4 h-4 text-[#2563EB]" />
                       <span className="tabular-nums">
-                        {selectedPublicTrip.availableSeats} de {selectedPublicTrip.totalSeats} vagas livres
+                        {selectedPublicTrip.availableSeats}{' '}
+                        {selectedPublicTrip.availableSeats === 1
+                          ? 'vaga disponível'
+                          : 'vagas disponíveis'}{' '}
+                        para reserva (capacidade {selectedPublicTrip.totalSeats})
                       </span>
                     </p>
                     <p className="pm-text-muted flex items-start gap-1.5">
@@ -890,6 +1178,10 @@ export function PassengerScheduledView({
                     </p>
                     <p className="pm-text-muted">
                       Motorista: <strong className="text-[var(--pm-text)]">{selectedPublicTrip.driverName}</strong>
+                      {' · '}
+                      <strong className="text-[var(--pm-text)]">
+                        {VEHICLE_CATEGORY_LABELS[selectedPublicTrip.vehicleType]}
+                      </strong>
                       {selectedPublicTrip.vehicleInfo
                         ? ` · ${selectedPublicTrip.vehicleInfo.brand} ${selectedPublicTrip.vehicleInfo.model} (${selectedPublicTrip.vehicleInfo.color} · ${selectedPublicTrip.vehicleInfo.plate})`
                         : ''}
@@ -905,6 +1197,88 @@ export function PassengerScheduledView({
                       </p>
                     )}
                   </div>
+
+                  {/* Cutoff Warning / Closed Notice inside Trip Details */}
+                  {selectedTripReservationsClosed && !existingBookingForSelectedTrip ? (
+                    <div
+                      role="alert"
+                      data-testid="passenger-sch-reservations-closed-banner"
+                      className="p-3.5 rounded-xl bg-red-500/12 border border-red-500/35 text-xs text-red-700 dark:text-red-300 flex items-start gap-2.5"
+                    >
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <div>
+                        <p className="font-bold uppercase tracking-wide">RESERVAS ENCERRADAS</p>
+                        <p className="mt-0.5">
+                          O horário programado de partida foi atingido. Não é possível realizar novas reservas para esta viagem.
+                        </p>
+                      </div>
+                    </div>
+                  ) : !existingBookingForSelectedTrip ? (
+                    <div
+                      role="note"
+                      data-testid="passenger-sch-modal-cutoff-notice"
+                      className="p-3 rounded-xl bg-amber-500/12 border border-amber-500/30 text-[11px] sm:text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2"
+                    >
+                      <Clock className="w-4 h-4 text-amber-600 dark:text-amber-300 shrink-0 mt-0.5" />
+                      <span className="font-medium leading-relaxed">{MANDATORY_BOOKING_CUTOFF_NOTICE}</span>
+                    </div>
+                  ) : null}
+
+                  {/* Interactive Blueprint Seat Map for Multi-Seat Selection */}
+                  {!existingBookingForSelectedTrip &&
+                    selectedPublicTrip.driverId !== user.uid && (() => {
+                      const seatStatuses = resolveTripSeatStatuses(selectedPublicTrip);
+                      const totalPrice = selectedSeats.length * selectedPublicTrip.pricePerSeat;
+                      return (
+                        <div className="space-y-3">
+                          <VehicleSeatMap
+                            mode="passenger"
+                            vehicleType={selectedPublicTrip.vehicleType}
+                            totalSeats={selectedPublicTrip.totalSeats}
+                            seatStatuses={seatStatuses}
+                            selectedSeats={selectedSeats}
+                            disabled={selectedTripReservationsClosed}
+                            onToggleSeat={(seatNum) => {
+                              if (isScheduledTripReservationsClosed(selectedPublicTrip, Date.now())) {
+                                setBookingError(
+                                  'As reservas desta viagem foram encerradas automaticamente no horário de partida.'
+                                );
+                                return;
+                              }
+                              setBookingError(null);
+                              setSelectedSeats((prev) =>
+                                toggleSelectedSeat(
+                                  prev,
+                                  seatNum,
+                                  seatStatuses,
+                                  selectedPublicTrip.totalSeats
+                                )
+                              );
+                            }}
+                          />
+
+                          <div
+                            data-testid="passenger-sch-seat-selection-summary"
+                            className="p-3.5 rounded-xl pm-subcard border flex flex-wrap items-center justify-between gap-2 text-xs"
+                          >
+                            <div>
+                              <p className="pm-text-muted">Assentos selecionados</p>
+                              <p className="font-mono font-bold text-sm text-[var(--pm-text)] mt-0.5 tabular-nums">
+                                {selectedSeats.length > 0
+                                  ? selectedSeats.map((s) => `#${s}`).join(', ')
+                                  : 'Nenhum assento selecionado'}
+                              </p>
+                            </div>
+                            <div className="text-right">
+                              <p className="pm-text-muted">Total estimado</p>
+                              <p className="font-mono font-bold text-base text-[#2563EB] dark:text-blue-400 tabular-nums mt-0.5">
+                                {formatBRL(totalPrice)}
+                              </p>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })()}
 
                   <div className="p-3 rounded-xl bg-blue-500/10 border border-blue-500/20 text-[11px] pm-text-muted flex items-start gap-2">
                     <ShieldCheck className="w-4 h-4 text-[#2563EB] shrink-0 mt-0.5" />
@@ -929,24 +1303,65 @@ export function PassengerScheduledView({
                     <p className="text-xs text-amber-600 dark:text-amber-300 text-center py-2">
                       Você é o motorista responsável por esta viagem e não pode reservar vaga como passageiro.
                     </p>
-                  ) : (
+                  ) : selectedTripReservationsClosed ? (
                     <button
                       type="button"
+                      disabled
                       data-testid="passenger-sch-start-reserve-btn"
-                      onClick={() => {
-                        setBookingError(null);
-                        setBookingStep('form');
-                      }}
-                      className="w-full min-h-[48px] rounded-xl bg-[#2563EB] text-white text-sm font-bold hover:bg-[#1D4ED8] transition-colors"
+                      className="w-full min-h-[48px] rounded-xl bg-slate-600 text-white text-sm font-bold opacity-60 cursor-not-allowed"
                     >
-                      RESERVAR VAGA
+                      RESERVAS ENCERRADAS
                     </button>
+                  ) : (
+                    <div className="space-y-1.5">
+                      <button
+                        type="button"
+                        disabled={selectedSeats.length === 0 || selectedTripReservationsClosed}
+                        data-testid="passenger-sch-start-reserve-btn"
+                        onClick={() => {
+                          if (isScheduledTripReservationsClosed(selectedPublicTrip, Date.now())) {
+                            setBookingError(
+                              'As reservas desta viagem foram encerradas automaticamente no horário de partida.'
+                            );
+                            return;
+                          }
+                          if (selectedSeats.length === 0) {
+                            setBookingError('Selecione ao menos 1 assento verde no mapa acima.');
+                            return;
+                          }
+                          setBookingError(null);
+                          setBookingStep('form');
+                        }}
+                        className="w-full min-h-[48px] rounded-xl bg-[#2563EB] text-white text-sm font-bold hover:bg-[#1D4ED8] disabled:opacity-50 transition-colors"
+                      >
+                        {selectedSeats.length > 0
+                          ? `RESERVAR ${selectedSeats.length} ${selectedSeats.length === 1 ? 'ASSENTO' : 'ASSENTOS'} (${formatBRL(selectedSeats.length * selectedPublicTrip.pricePerSeat)})`
+                          : 'RESERVAR VAGA'}
+                      </button>
+                      {selectedSeats.length === 0 && (
+                        <p className="text-[11px] text-center pm-text-muted">
+                          Escolha ao menos 1 assento verde no mapa acima para continuar.
+                        </p>
+                      )}
+                    </div>
                   )}
                 </>
               )}
 
               {bookingStep === 'form' && (
                 <form onSubmit={handleGoToConfirmStep} className="space-y-3.5">
+                  <div className="p-3 rounded-xl bg-[#EFF6FF] dark:bg-[#0F1E3A] border border-[#BFDBFE] dark:border-blue-500/30 flex items-center justify-between gap-2 text-xs">
+                    <span>
+                      Assentos:{' '}
+                      <strong className="font-mono">
+                        {selectedSeats.map((s) => `#${s}`).join(', ')}
+                      </strong>
+                    </span>
+                    <strong className="font-mono text-[#1D4ED8] dark:text-blue-300 tabular-nums">
+                      {formatBRL(selectedSeats.length * selectedPublicTrip.pricePerSeat)}
+                    </strong>
+                  </div>
+
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label className="block text-xs font-semibold pm-text-muted mb-1">
@@ -977,13 +1392,71 @@ export function PassengerScheduledView({
                     </div>
                   </div>
 
+                  <div className="space-y-2">
+                    <span className="block text-xs font-semibold pm-text-muted">
+                      Modalidade de embarque *
+                    </span>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <label
+                        data-testid="passenger-sch-modality-door"
+                        className={`p-3 rounded-xl border text-xs cursor-pointer flex items-start gap-2 transition-colors ${
+                          boardingModality === 'door_to_door'
+                            ? 'border-[#2563EB] bg-[#2563EB]/10 font-semibold'
+                            : 'pm-subcard'
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name="sch-boarding-modality"
+                          checked={boardingModality === 'door_to_door'}
+                          onChange={() => setBoardingModality('door_to_door')}
+                          className="mt-0.5"
+                        />
+                        <span>Busca no endereço (porta a porta)</span>
+                      </label>
+
+                      <label
+                        data-testid="passenger-sch-modality-meeting"
+                        className={`p-3 rounded-xl border text-xs cursor-pointer flex items-start gap-2 transition-colors ${
+                          boardingModality === 'meeting_point'
+                            ? 'border-[#2563EB] bg-[#2563EB]/10 font-semibold'
+                            : 'pm-subcard'
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name="sch-boarding-modality"
+                          checked={boardingModality === 'meeting_point'}
+                          onChange={() => setBoardingModality('meeting_point')}
+                          className="mt-0.5"
+                        />
+                        <span>Ponto de embarque combinado</span>
+                      </label>
+                    </div>
+                  </div>
+
                   <div>
-                    <label
-                      htmlFor="sch-pickup-address"
-                      className="block text-xs font-semibold pm-text-muted mb-1"
-                    >
-                      Endereço completo de embarque *
-                    </label>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label
+                        htmlFor="sch-pickup-address"
+                        className="block text-xs font-semibold pm-text-muted"
+                      >
+                        {boardingModality === 'meeting_point'
+                          ? 'Ponto ou endereço de embarque *'
+                          : 'Endereço completo de embarque *'}
+                      </label>
+                      {boardingModality === 'meeting_point' && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPickupAddress(selectedPublicTrip.departureLocation)
+                          }
+                          className="text-[11px] font-semibold text-[#2563EB] hover:underline"
+                        >
+                          Usar ponto da viagem
+                        </button>
+                      )}
+                    </div>
                     <input
                       id="sch-pickup-address"
                       data-testid="passenger-sch-pickup-input"
@@ -992,7 +1465,30 @@ export function PassengerScheduledView({
                       maxLength={240}
                       value={pickupAddress}
                       onChange={(e) => setPickupAddress(e.target.value)}
-                      placeholder="Ex: Rua Principal, nº 142, Centro - Pirapemas"
+                      placeholder={
+                        boardingModality === 'meeting_point'
+                          ? `Ex: ${selectedPublicTrip.departureLocation}`
+                          : 'Ex: Rua Principal, nº 142, Centro - Pirapemas'
+                      }
+                      className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="sch-dropoff-location"
+                      className="block text-xs font-semibold pm-text-muted mb-1"
+                    >
+                      Local de desembarque (opcional)
+                    </label>
+                    <input
+                      id="sch-dropoff-location"
+                      data-testid="passenger-sch-dropoff-input"
+                      type="text"
+                      maxLength={200}
+                      value={dropoffLocation}
+                      onChange={(e) => setDropoffLocation(e.target.value)}
+                      placeholder={`Ex: Terminal / Centro de ${selectedPublicTrip.destinationCity}`}
                       className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm"
                     />
                   </div>
@@ -1073,14 +1569,30 @@ export function PassengerScheduledView({
                       </strong>
                     </p>
                     <p>
-                      <span className="pm-text-muted">Valor da passagem:</span>{' '}
-                      <strong className="font-mono tabular-nums">
-                        {formatBRL(selectedPublicTrip.pricePerSeat)}
+                      <span className="pm-text-muted">Assento(s) selecionado(s):</span>{' '}
+                      <strong className="font-mono text-[#2563EB] dark:text-blue-400">
+                        {selectedSeats.map((s) => `#${s}`).join(', ')} ({selectedSeats.length}{' '}
+                        {selectedSeats.length === 1 ? 'lugar' : 'lugares'})
                       </strong>
                     </p>
                     <p>
-                      <span className="pm-text-muted">Seu endereço de embarque:</span>{' '}
+                      <span className="pm-text-muted">Valor total:</span>{' '}
+                      <strong className="font-mono tabular-nums">
+                        {formatBRL(selectedPublicTrip.pricePerSeat)} × {selectedSeats.length} ={' '}
+                        {formatBRL(selectedSeats.length * selectedPublicTrip.pricePerSeat)}
+                      </strong>
+                    </p>
+                    <p>
+                      <span className="pm-text-muted">Modalidade:</span>{' '}
+                      <strong>{BOARDING_MODALITY_LABELS[boardingModality]}</strong>
+                    </p>
+                    <p>
+                      <span className="pm-text-muted">Local de embarque:</span>{' '}
                       <strong>{pickupAddress.trim()}</strong>
+                    </p>
+                    <p>
+                      <span className="pm-text-muted">Local de desembarque:</span>{' '}
+                      <strong>{dropoffLocation.trim() || selectedPublicTrip.destinationCity}</strong>
                     </p>
                     {pickupReference.trim() && (
                       <p>
@@ -1094,6 +1606,11 @@ export function PassengerScheduledView({
                     )}
                   </div>
 
+                  <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-800 dark:text-amber-200 flex items-start gap-2">
+                    <Clock className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>{MANDATORY_BOOKING_CUTOFF_NOTICE}</span>
+                  </div>
+
                   <div className="grid grid-cols-2 gap-3">
                     <button
                       type="button"
@@ -1105,12 +1622,16 @@ export function PassengerScheduledView({
                     </button>
                     <button
                       type="button"
-                      disabled={bookingBusy}
+                      disabled={bookingBusy || selectedTripReservationsClosed}
                       data-testid="passenger-sch-confirm-booking-btn"
                       onClick={handleFinalizeBooking}
                       className="min-h-[44px] rounded-xl bg-emerald-600 text-white text-sm font-bold hover:bg-emerald-700 disabled:opacity-60"
                     >
-                      {bookingBusy ? 'Confirmando...' : 'CONFIRMAR RESERVA'}
+                      {selectedTripReservationsClosed
+                        ? 'Reservas encerradas'
+                        : bookingBusy
+                          ? 'Confirmando...'
+                          : 'CONFIRMAR RESERVA'}
                     </button>
                   </div>
                 </div>
@@ -1200,6 +1721,18 @@ export function PassengerScheduledView({
           onSendMessage={onSendChatMessage}
           onMarkRead={onMarkChatRead}
           onClose={() => setActiveChatId(null)}
+        />
+      )}
+
+      {/* MODAL: PASSAGEM DIGITAL AUTOMÁTICA */}
+      {ticketModalTickets && ticketModalTickets.length > 0 && (
+        <DigitalTicketModal
+          tickets={ticketModalTickets}
+          initialTicketId={ticketModalInitialId}
+          onClose={() => {
+            setTicketModalTickets(null);
+            setTicketModalInitialId(null);
+          }}
         />
       )}
     </div>

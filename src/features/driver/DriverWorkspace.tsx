@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Bell,
   Bike,
+  Bus,
   CalendarClock,
   Car,
   CheckCheck,
@@ -66,6 +67,8 @@ import type {
   ScheduledTripBooking,
   ScheduledTripChat,
   ScheduledTripMessage,
+  ScheduledTripTicket,
+  SeatStatus,
   TariffSettings,
   UserProfile,
   UserRatingSummary,
@@ -268,9 +271,11 @@ interface DriverWorkspaceProps {
   }) => Promise<void>;
   scheduledTrips?: ScheduledTrip[];
   scheduledBookings?: ScheduledTripBooking[];
+  scheduledTickets?: ScheduledTripTicket[];
   scheduledChats?: ScheduledTripChat[];
   scheduledMessages?: ScheduledTripMessage[];
   onCreateScheduledTrip?: (params: {
+    vehicleType: 'car' | 'van';
     originCity: string;
     destinationCity: string;
     departureDate: string;
@@ -278,6 +283,8 @@ interface DriverWorkspaceProps {
     departureLocation: string;
     pricePerSeat: number;
     totalSeats: number;
+    blockedSeatNumbers?: number[];
+    seatStatuses?: Record<string, SeatStatus>;
     description?: string;
     additionalInfo?: string;
   }) => Promise<ScheduledTrip>;
@@ -296,6 +303,18 @@ interface DriverWorkspaceProps {
   onStartScheduledTrip?: (trip: ScheduledTrip) => Promise<void>;
   onCompleteScheduledTrip?: (trip: ScheduledTrip) => Promise<void>;
   onCancelScheduledTrip?: (trip: ScheduledTrip, reason: string) => Promise<void>;
+  onValidateScheduledTicket?: (params: {
+    trip: ScheduledTrip;
+    ticketId: string;
+  }) => Promise<{ ticket: ScheduledTripTicket; trip: ScheduledTrip }>;
+  onToggleScheduledSeatBlock?: (params: {
+    trip: ScheduledTrip;
+    seatNumber: number;
+  }) => Promise<{
+    trip: ScheduledTrip;
+    seatNumber: number;
+    nextStatus: 'available' | 'blocked';
+  }>;
   onSendScheduledChatMessage?: (chat: ScheduledTripChat, text: string) => Promise<void>;
   onMarkScheduledChatRead?: (chatId: string) => Promise<void>;
   onScheduledChatTargetChange?: (chatId: string | null) => void;
@@ -353,6 +372,7 @@ export function DriverWorkspace({
   onReportCommissionPayment,
   scheduledTrips = [],
   scheduledBookings = [],
+  scheduledTickets = [],
   scheduledChats = [],
   scheduledMessages = [],
   onCreateScheduledTrip,
@@ -360,6 +380,8 @@ export function DriverWorkspace({
   onStartScheduledTrip,
   onCompleteScheduledTrip,
   onCancelScheduledTrip,
+  onValidateScheduledTicket,
+  onToggleScheduledSeatBlock,
   onSendScheduledChatMessage,
   onMarkScheduledChatRead,
   onScheduledChatTargetChange,
@@ -421,12 +443,13 @@ export function DriverWorkspace({
     };
   }, [driver.online, activeRide?.id]);
 
-  // Separate registered vehicles cleanly into Car & Moto
+  // Separate registered vehicles cleanly into Car, Moto and Van
   const {
     activeType: driverVehicleType,
     activeVehicle,
     car: carVehicle,
     moto: motoVehicle,
+    van: vanVehicle,
   } = useMemo(() => getActiveDriverVehicle(vehicles, driver), [vehicles, driver]);
 
   // Continuous incoming ride alert sound state
@@ -462,13 +485,16 @@ export function DriverWorkspace({
   const [reportRide, setReportRide] = useState<Ride | null>(null);
   const [reportFeedback, setReportFeedback] = useState<string | null>(null);
 
-  // Independent Car and Moto forms so data never collides or overwrites
+  // Independent Car, Moto and Van forms so data never collides or overwrites
   const [carDraft, setCarDraft] = useState<VehicleDraft>(() => toDraft(carVehicle));
   const [motoDraft, setMotoDraft] = useState<VehicleDraft>(() => toDraft(motoVehicle));
+  const [vanDraft, setVanDraft] = useState<VehicleDraft>(() => toDraft(vanVehicle));
   const [savingCar, setSavingCar] = useState(false);
   const [savingMoto, setSavingMoto] = useState(false);
+  const [savingVan, setSavingVan] = useState(false);
   const [carFeedback, setCarFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [motoFeedback, setMotoFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [vanFeedback, setVanFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Profile & Pix form
   const [editName, setEditName] = useState(user.name);
@@ -528,6 +554,17 @@ export function DriverWorkspace({
     motoVehicle?.color,
     motoVehicle?.plate,
     motoVehicle?.year,
+  ]);
+
+  useEffect(() => {
+    setVanDraft(toDraft(vanVehicle));
+  }, [
+    vanVehicle?.id,
+    vanVehicle?.brand,
+    vanVehicle?.model,
+    vanVehicle?.color,
+    vanVehicle?.plate,
+    vanVehicle?.year,
   ]);
 
   useEffect(() => {
@@ -1059,7 +1096,7 @@ export function DriverWorkspace({
     });
   }, [activeRide, geo.source, isOnline, boardingClockMs]);
 
-  const handleModeSwitch = async (targetType: VehicleCategory) => {
+  const handleModeSwitch = async (targetType: 'car' | 'moto') => {
     setActionMsg(null);
     if (targetType === driverVehicleType && isVehicleComplete(activeVehicle)) {
       return;
@@ -1068,6 +1105,7 @@ export function DriverWorkspace({
       targetType,
       carVehicle,
       motoVehicle,
+      vanVehicle,
       hasActiveRide: Boolean(activeRide),
     });
     if (!check.allowed) {
@@ -1325,7 +1363,7 @@ export function DriverWorkspace({
             label: `Ganhos e Histórico (${driverRides.length})`,
             icon: DollarSign,
           },
-          { id: 'vehicle' as const, label: 'Veículos (Carro e Moto)', icon: Car },
+          { id: 'vehicle' as const, label: 'Veículos', icon: Car },
           {
             id: 'notifications' as const,
             label: 'Notificações',
@@ -1380,6 +1418,7 @@ export function DriverWorkspace({
           activeVehicle={activeVehicle}
           trips={scheduledTrips}
           bookings={scheduledBookings}
+          tickets={scheduledTickets}
           chats={scheduledChats}
           messages={scheduledMessages}
           onCreateTrip={
@@ -1410,6 +1449,18 @@ export function DriverWorkspace({
             onCancelScheduledTrip ||
             (async () => {
               throw new Error('Cancelamento de viagem indisponível no momento.');
+            })
+          }
+          onValidateTicket={
+            onValidateScheduledTicket ||
+            (async () => {
+              throw new Error('Validação de passagem indisponível no momento.');
+            })
+          }
+          onToggleSeatBlock={
+            onToggleScheduledSeatBlock ||
+            (async () => {
+              throw new Error('Gerenciamento de assentos indisponível no momento.');
             })
           }
           onSendChatMessage={
@@ -1624,7 +1675,7 @@ export function DriverWorkspace({
                     </span>
                   )}
                 </div>
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <button
                     type="button"
                     data-testid="switch-work-car"
@@ -2168,7 +2219,7 @@ export function DriverWorkspace({
         </div>
       )}
 
-      {/* TAB: INDEPENDENT VEHICLES (CAR & MOTO) */}
+      {/* TAB: INDEPENDENT VEHICLES (CAR, VAN & MOTO) */}
       {tab === 'vehicle' && (
         <div className="space-y-6">
           <section className="pm-card border rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -2177,12 +2228,13 @@ export function DriverWorkspace({
                 Veículos cadastrados de forma independente
               </h2>
               <p className="text-xs pm-text-muted mt-0.5">
-                Cadastre Carro e Moto separadamente sem sobrescrever um ao outro. Alterne com um toque qual modalidade deseja atender agora.
+                Cadastre Carro e Moto para corridas comuns e Van (exclusiva para Viagens Agendadas de até 15 passageiros) separadamente.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
+                data-testid="vehicle-tab-switch-car"
                 disabled={switchingVehicle || Boolean(activeRide)}
                 onClick={() => handleModeSwitch('car')}
                 className={`min-h-[42px] px-4 rounded-xl border text-xs font-bold flex items-center gap-2 disabled:opacity-55 ${
@@ -2196,6 +2248,7 @@ export function DriverWorkspace({
               </button>
               <button
                 type="button"
+                data-testid="vehicle-tab-switch-moto"
                 disabled={switchingVehicle || Boolean(activeRide)}
                 onClick={() => handleModeSwitch('moto')}
                 className={`min-h-[42px] px-4 rounded-xl border text-xs font-bold flex items-center gap-2 disabled:opacity-55 ${
@@ -2219,7 +2272,7 @@ export function DriverWorkspace({
             </div>
           )}
 
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
             {/* Independent Car Card */}
             <form
               data-testid="driver-car-vehicle-form"
@@ -2467,6 +2520,135 @@ export function DriverWorkspace({
                 {savingMoto ? 'Salvando moto...' : 'Salvar cadastro da moto'}
               </button>
             </form>
+
+            {/* Independent Van Card */}
+            <form
+              data-testid="driver-van-vehicle-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleSaveCategoryVehicle('van', vanDraft, setSavingVan, setVanFeedback);
+              }}
+              className="pm-card border rounded-2xl p-5 sm:p-6 space-y-4"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-10 h-10 rounded-xl bg-emerald-500/15 text-emerald-500 flex items-center justify-center">
+                    <Bus className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="font-display text-base font-bold">Cadastro de Van</h3>
+                    <p className="text-xs pm-text-muted">Exclusiva para Viagens Agendadas (até 15 passageiros)</p>
+                  </div>
+                </div>
+                <span className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-[#2563EB]/12 text-[#2563EB] dark:text-blue-300">
+                  Exclusiva p/ Agendadas
+                </span>
+              </div>
+
+              {vanFeedback && (
+                <p
+                  data-testid="driver-van-feedback"
+                  className={`text-xs rounded-xl p-3 border flex items-center gap-2 ${
+                    vanFeedback.ok
+                      ? 'text-emerald-700 dark:text-emerald-300 bg-emerald-500/10 border-emerald-500/30'
+                      : 'text-red-600 dark:text-red-300 bg-red-500/10 border-red-500/30'
+                  }`}
+                >
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  {vanFeedback.text}
+                </p>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label htmlFor="van-brand" className="block text-xs font-semibold pm-text-muted mb-1">
+                    Marca da van
+                  </label>
+                  <input
+                    id="van-brand"
+                    data-testid="van-brand-input"
+                    type="text"
+                    required
+                    value={vanDraft.brand}
+                    onChange={(e) => setVanDraft((p) => ({ ...p, brand: e.target.value }))}
+                    placeholder="Ex: Renault"
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="van-model" className="block text-xs font-semibold pm-text-muted mb-1">
+                    Modelo da van
+                  </label>
+                  <input
+                    id="van-model"
+                    data-testid="van-model-input"
+                    type="text"
+                    required
+                    value={vanDraft.model}
+                    onChange={(e) => setVanDraft((p) => ({ ...p, model: e.target.value }))}
+                    placeholder="Ex: Master Executiva"
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="van-color" className="block text-xs font-semibold pm-text-muted mb-1">
+                    Cor
+                  </label>
+                  <input
+                    id="van-color"
+                    data-testid="van-color-input"
+                    type="text"
+                    required
+                    value={vanDraft.color}
+                    onChange={(e) => setVanDraft((p) => ({ ...p, color: e.target.value }))}
+                    placeholder="Ex: Prata"
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="van-plate" className="block text-xs font-semibold pm-text-muted mb-1">
+                    Placa
+                  </label>
+                  <input
+                    id="van-plate"
+                    data-testid="van-plate-input"
+                    type="text"
+                    required
+                    value={vanDraft.plate}
+                    onChange={(e) =>
+                      setVanDraft((p) => ({ ...p, plate: normalizePlate(e.target.value) }))
+                    }
+                    placeholder="PVN4E15"
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm font-mono uppercase"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="van-year" className="block text-xs font-semibold pm-text-muted mb-1">
+                    Ano
+                  </label>
+                  <input
+                    id="van-year"
+                    data-testid="van-year-input"
+                    type="number"
+                    required
+                    min={1995}
+                    max={2030}
+                    value={vanDraft.year}
+                    onChange={(e) => setVanDraft((p) => ({ ...p, year: e.target.value }))}
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border pm-input text-sm font-mono"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={savingVan}
+                data-testid="save-van-btn"
+                className="w-full min-h-[46px] rounded-xl bg-[#2563EB] text-white text-sm font-semibold hover:bg-[#1D4ED8] disabled:opacity-60 transition-colors"
+              >
+                {savingVan ? 'Salvando van...' : 'Salvar cadastro da van'}
+              </button>
+            </form>
           </div>
 
           <p className="text-xs pm-text-muted pm-subcard border rounded-2xl p-4 leading-relaxed">
@@ -2673,12 +2855,12 @@ export function DriverWorkspace({
               <div>
                 <h2 className="font-display text-sm font-bold flex items-center gap-2">
                   <Car className="w-4 h-4 text-[#2563EB] dark:text-blue-400" />
-                  <span>Veículos cadastrados (Carro e Moto)</span>
+                  <span>Veículos cadastrados (Carro, Van e Moto)</span>
                 </h2>
                 <p className="text-xs pm-text-muted mt-0.5">
                   {activeVehicle
                     ? `${VEHICLE_CATEGORY_LABELS[activeVehicle.vehicleType || 'car']} ativo: ${activeVehicle.brand} ${activeVehicle.model} · ${activeVehicle.plate}`
-                    : 'Cadastre ou atualize os dados do seu carro e da sua moto.'}
+                    : 'Cadastre ou atualize os dados do seu carro, van ou moto.'}
                 </p>
               </div>
               <button
@@ -2687,7 +2869,7 @@ export function DriverWorkspace({
                 onClick={() => setTab('vehicle')}
                 className="min-h-[40px] px-4 rounded-xl bg-[#2563EB] text-white text-xs font-bold hover:bg-[#1D4ED8] active:scale-[0.98] transition-all whitespace-nowrap shrink-0"
               >
-                Gerenciar Carro e Moto
+                Gerenciar Veículos
               </button>
             </section>
 

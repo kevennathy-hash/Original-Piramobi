@@ -10,3 +10,6 @@ run_worker_first = ["/api/*"]
 
 [vars]
 ONESIGNAL_APP_ID = "7297a4aa-e120-4cf3-8a74-3c77376d80b2"
+
+[triggers]
+crons = ["* * * * *"]

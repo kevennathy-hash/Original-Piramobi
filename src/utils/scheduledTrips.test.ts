@@ -1,22 +1,30 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  canDriverFinalizeScheduledTrip,
   canPassengerCancelBooking,
   computeTripExpirationHistoryMs,
   computeTripStateAfterSeatDelta,
   countDriverActiveScheduledTrips,
+  createEmptyScheduledTripFormValues,
   createScheduledDiagnosticError,
+  DRIVER_COMPLETE_TRIP_CONFIRM_TEXT,
   extractFirebaseErrorCode,
   filterPublicScheduledTrips,
   filterVisibleBookingsForDriver,
   filterVisibleBookingsForPassenger,
+  formatFortalezaDateTimeBR,
   formatScheduledActionErrorBR,
   getScheduledBookingId,
   getScheduledChatId,
+  getScheduledTripDisplayBadge,
+  groupDriverScheduledTripsIntoSections,
   isScheduledChatOpenForSending,
   isScheduledDiagnosticError,
   isScheduledTripEligibleFor24hDeletion,
   isScheduledTripHistoryStaleRepairNeeded,
+  isScheduledTripReservationsClosed,
+  MANDATORY_BOOKING_CUTOFF_NOTICE,
   MAX_DRIVER_ACTIVE_SCHEDULED_TRIPS,
   parseDepartureDateTimeMs,
   partitionScheduledDataFor24hCleanup,
@@ -24,6 +32,8 @@ import {
   resolveScheduledTripCleanupAtMs,
   SCHEDULED_HISTORY_RETENTION_MS,
   ScheduledDiagnosticError,
+  sortScheduledTripsChronologically,
+  toLocalDateInputValue,
   validateBookingEligibility,
   validateScheduledTripInput,
 } from './scheduledTrips';
@@ -35,12 +45,12 @@ import type {
 } from '../types';
 
 function makeLocalDateAndTime(offsetMs: number): { date: string; time: string; ts: number } {
-  const d = new Date(offsetMs);
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  const hours = String(d.getHours()).padStart(2, '0');
-  const mins = String(d.getMinutes()).padStart(2, '0');
+  const shifted = new Date(offsetMs - 3 * 60 * 60 * 1000);
+  const year = shifted.getUTCFullYear();
+  const month = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(shifted.getUTCDate()).padStart(2, '0');
+  const hours = String(shifted.getUTCHours()).padStart(2, '0');
+  const mins = String(shifted.getUTCMinutes()).padStart(2, '0');
   const ts = parseDepartureDateTimeMs(`${year}-${month}-${day}`, `${hours}:${mins}`)!;
   return { date: `${year}-${month}-${day}`, time: `${hours}:${mins}`, ts };
 }
@@ -117,7 +127,7 @@ describe('Scheduled Trips Pure Business Logic', () => {
       makeTrip({ id: 'sch_c', status: 'full', availableSeats: 0 }),
       makeTrip({ id: 'sch_d', status: 'completed' }), // terminal, shouldn't count
       makeTrip({ id: 'sch_e', status: 'cancelled' }), // terminal, shouldn't count
-      makeTrip({ id: 'sch_f', status: 'available', departureTimestamp: past.ts }), // auto-expired, shouldn't count
+      makeTrip({ id: 'sch_f', status: 'expired', departureTimestamp: past.ts }), // legacy expired terminal, shouldn't count
     ];
 
     assert.equal(countDriverActiveScheduledTrips(existingTrips, 'driver_1', now), 3);
@@ -417,14 +427,24 @@ describe('Scheduled Trips Pure Business Logic', () => {
     assert.equal(resolveEffectiveScheduledTripStatus(recentExpiredTrip, now), 'expired');
     assert.equal(isScheduledTripEligibleFor24hDeletion(recentExpiredTrip, [], now), false);
 
-    // 3) Trip expired >= 24h ago (departed 25h ago) -> MUST be deleted with children
+    // 3) Legacy expired trip >= 24h ago (departed 25h ago) -> MUST be deleted with children
     const oldExpiredTrip = makeTrip({
       id: 'sch_exp_old',
-      status: 'available', // even if status stayed available on server, departure+24h passed
+      status: 'expired',
       departureTimestamp: now - 25 * 3_600_000,
     });
     assert.equal(resolveEffectiveScheduledTripStatus(oldExpiredTrip, now), 'expired');
     assert.equal(isScheduledTripEligibleFor24hDeletion(oldExpiredTrip, [], now), true);
+
+    // 3b) Unfinalized trip whose departure was 25h ago -> automatically becomes 'in_progress'
+    //     and MUST NEVER be deleted or auto-completed until driver/admin manually finalizes!
+    const overdueActiveTrip = makeTrip({
+      id: 'sch_overdue_active',
+      status: 'available',
+      departureTimestamp: now - 25 * 3_600_000,
+    });
+    assert.equal(resolveEffectiveScheduledTripStatus(overdueActiveTrip, now), 'in_progress');
+    assert.equal(isScheduledTripEligibleFor24hDeletion(overdueActiveTrip, [], now), false);
 
     // 4) Cancelled trip < 24h ago (cancelled 5h ago) -> NOT deleted
     const recentCancelledTrip = makeTrip({
@@ -466,6 +486,7 @@ describe('Scheduled Trips Pure Business Logic', () => {
       makeBooking({ id: 'bkg_can_recent', tripId: 'sch_can_recent', status: 'cancelled' }),
       makeBooking({ id: 'bkg_dirty', tripId: 'sch_can_dirty', status: 'confirmed' }),
       makeBooking({ id: 'bkg_future', tripId: 'sch_future', status: 'confirmed' }),
+      makeBooking({ id: 'bkg_overdue', tripId: 'sch_overdue_active', status: 'confirmed' }),
     ];
 
     const chats: ScheduledTripChat[] = [
@@ -748,5 +769,367 @@ describe('Scheduled Trips Pure Business Logic', () => {
       ['bkg_sch_dec04_pax_1']
     );
   });
+
+  it('starts all scheduled trip creation form fields completely empty (including vehicleType) and rejects incomplete required fields', () => {
+    const empty = createEmptyScheduledTripFormValues();
+    assert.deepEqual(empty, {
+      vehicleType: '',
+      originCity: '',
+      destinationCity: '',
+      departureDate: '',
+      departureTime: '',
+      totalSeats: '',
+      pricePerSeat: '',
+      departureLocation: '',
+      description: '',
+      additionalInfo: '',
+    });
+
+    const now = Date.now();
+    const emptySubmit = validateScheduledTripInput({
+      driverId: 'driver_1',
+      existingDriverTrips: [],
+      originCity: empty.originCity,
+      destinationCity: empty.destinationCity,
+      departureDate: empty.departureDate,
+      departureTime: empty.departureTime,
+      totalSeats: NaN,
+      pricePerSeat: NaN,
+      departureLocation: empty.departureLocation,
+      nowMs: now,
+    });
+    assert.equal(emptySubmit.valid, false);
+
+    // Missing each individual required field must also fail validation
+    const future = makeLocalDateAndTime(now + 24 * 60 * 60 * 1000);
+    const missingVehicle = validateScheduledTripInput({
+      driverId: 'driver_1',
+      existingDriverTrips: [],
+      originCity: 'Pirapemas - MA',
+      destinationCity: 'São Luís - MA',
+      departureDate: future.date,
+      departureTime: future.time,
+      totalSeats: 4,
+      pricePerSeat: 80,
+      departureLocation: 'Praça da Matriz',
+      vehicleType: '',
+      requireVehicleSelection: true,
+      nowMs: now,
+    });
+    assert.equal(missingVehicle.valid, false);
+    assert.match(missingVehicle.error || '', /tipo de veículo/i);
+
+    const zeroAvailable = validateScheduledTripInput({
+      driverId: 'driver_1',
+      existingDriverTrips: [],
+      originCity: 'Pirapemas - MA',
+      destinationCity: 'São Luís - MA',
+      departureDate: future.date,
+      departureTime: future.time,
+      totalSeats: 4,
+      availableSeats: 0,
+      pricePerSeat: 80,
+      departureLocation: 'Praça da Matriz',
+      vehicleType: 'car',
+      requireVehicleSelection: true,
+      nowMs: now,
+    });
+    assert.equal(zeroAvailable.valid, false);
+
+    const missingDest = validateScheduledTripInput({
+      driverId: 'driver_1',
+      existingDriverTrips: [],
+      originCity: 'Pirapemas - MA',
+      destinationCity: '',
+      departureDate: future.date,
+      departureTime: future.time,
+      totalSeats: 4,
+      pricePerSeat: 80,
+      departureLocation: 'Praça da Matriz',
+      nowMs: now,
+    });
+    assert.equal(missingDest.valid, false);
+
+    const missingDate = validateScheduledTripInput({
+      driverId: 'driver_1',
+      existingDriverTrips: [],
+      originCity: 'Pirapemas - MA',
+      destinationCity: 'São Luís - MA',
+      departureDate: '',
+      departureTime: future.time,
+      totalSeats: 4,
+      pricePerSeat: 80,
+      departureLocation: 'Praça da Matriz',
+      nowMs: now,
+    });
+    assert.equal(missingDate.valid, false);
+
+    const missingTime = validateScheduledTripInput({
+      driverId: 'driver_1',
+      existingDriverTrips: [],
+      originCity: 'Pirapemas - MA',
+      destinationCity: 'São Luís - MA',
+      departureDate: future.date,
+      departureTime: '',
+      totalSeats: 4,
+      pricePerSeat: 80,
+      departureLocation: 'Praça da Matriz',
+      nowMs: now,
+    });
+    assert.equal(missingTime.valid, false);
+
+    const missingSeats = validateScheduledTripInput({
+      driverId: 'driver_1',
+      existingDriverTrips: [],
+      originCity: 'Pirapemas - MA',
+      destinationCity: 'São Luís - MA',
+      departureDate: future.date,
+      departureTime: future.time,
+      totalSeats: NaN,
+      pricePerSeat: 80,
+      departureLocation: 'Praça da Matriz',
+      nowMs: now,
+    });
+    assert.equal(missingSeats.valid, false);
+
+    const missingPrice = validateScheduledTripInput({
+      driverId: 'driver_1',
+      existingDriverTrips: [],
+      originCity: 'Pirapemas - MA',
+      destinationCity: 'São Luís - MA',
+      departureDate: future.date,
+      departureTime: future.time,
+      totalSeats: 4,
+      pricePerSeat: NaN,
+      departureLocation: 'Praça da Matriz',
+      nowMs: now,
+    });
+    assert.equal(missingPrice.valid, false);
+
+    const missingLocation = validateScheduledTripInput({
+      driverId: 'driver_1',
+      existingDriverTrips: [],
+      originCity: 'Pirapemas - MA',
+      destinationCity: 'São Luís - MA',
+      departureDate: future.date,
+      departureTime: future.time,
+      totalSeats: 4,
+      pricePerSeat: 80,
+      departureLocation: '',
+      nowMs: now,
+    });
+    assert.equal(missingLocation.valid, false);
+  });
+
+  it('derives available vs partially_reserved status accurately when driver blocks seats without passenger bookings', () => {
+    const now = Date.now();
+    const vanStatuses = {
+      '1': 'blocked' as const,
+      '2': 'blocked' as const,
+      '3': 'available' as const,
+      '4': 'available' as const,
+      '5': 'blocked' as const,
+      '6': 'available' as const,
+      '7': 'available' as const,
+      '8': 'available' as const,
+      '9': 'available' as const,
+      '10': 'available' as const,
+      '11': 'available' as const,
+      '12': 'blocked' as const,
+      '13': 'available' as const,
+      '14': 'available' as const,
+      '15': 'blocked' as const,
+    };
+
+    const tripWithBlocksOnly = makeTrip({
+      vehicleType: 'van',
+      totalSeats: 15,
+      availableSeats: 10,
+      seatStatuses: vanStatuses,
+      status: 'available',
+    });
+
+    // No passenger bookings yet -> status stays 'available', NOT 'partially_reserved'
+    assert.equal(resolveEffectiveScheduledTripStatus(tripWithBlocksOnly, now), 'available');
+
+    // Passenger books 2 seats -> seatStatuses gains reserved -> becomes 'partially_reserved'
+    const afterBookStatuses = { ...vanStatuses, '3': 'reserved' as const, '4': 'reserved' as const };
+    const afterBook = computeTripStateAfterSeatDelta(
+      { ...tripWithBlocksOnly, seatStatuses: afterBookStatuses },
+      -2,
+      afterBookStatuses
+    );
+    assert.deepEqual(afterBook, {
+      valid: true,
+      nextAvailableSeats: 8,
+      nextStatus: 'partially_reserved',
+    });
+
+    // Passenger cancels those 2 seats -> returns to 10 availableSeats and 'available' (with 5 still blocked!)
+    const afterCancel = computeTripStateAfterSeatDelta(
+      { totalSeats: 15, availableSeats: 8, seatStatuses: afterBookStatuses },
+      2,
+      vanStatuses
+    );
+    assert.deepEqual(afterCancel, {
+      valid: true,
+      nextAvailableSeats: 10,
+      nextStatus: 'available',
+    });
+  });
+
+  it('enforces exact America/Fortaleza (UTC-3) departure cut-off at 07:59:59 vs 08:00:00 and preserves completed/cancelled immutability', () => {
+    const depTs = parseDepartureDateTimeMs('2026-12-10', '08:00')!;
+    // 08:00 Fortaleza == 11:00 UTC
+    assert.equal(depTs, Date.UTC(2026, 11, 10, 11, 0, 0, 0));
+
+    const oneSecondBefore = Date.UTC(2026, 11, 10, 10, 59, 59, 0); // 07:59:59 Fortaleza
+    const exactDeparture = Date.UTC(2026, 11, 10, 11, 0, 0, 0); // 08:00:00 Fortaleza
+
+    const trip = makeTrip({
+      id: 'sch_fortaleza',
+      departureDate: '2026-12-10',
+      departureTime: '08:00',
+      departureTimestamp: depTs,
+      status: 'partially_reserved',
+      availableSeats: 2,
+    });
+
+    assert.equal(toLocalDateInputValue(oneSecondBefore), '2026-12-10');
+    assert.equal(formatFortalezaDateTimeBR(exactDeparture), '10/12/2026 às 08:00');
+
+    // At 07:59:59 -> still PUBLICADA, booking allowed
+    assert.equal(isScheduledTripReservationsClosed(trip, oneSecondBefore), false);
+    assert.equal(resolveEffectiveScheduledTripStatus(trip, oneSecondBefore), 'partially_reserved');
+    assert.equal(
+      validateBookingEligibility({
+        trip,
+        callerUid: 'pax_99',
+        pickupAddress: 'Rua Principal, 50',
+        nowMs: oneSecondBefore,
+      }).allowed,
+      true
+    );
+
+    // At 08:00:00 -> RESERVAS ENCERRADAS + EM ANDAMENTO automatically, booking strictly blocked
+    assert.equal(isScheduledTripReservationsClosed(trip, exactDeparture), true);
+    assert.equal(resolveEffectiveScheduledTripStatus(trip, exactDeparture), 'in_progress');
+    assert.equal(getScheduledTripDisplayBadge(trip, exactDeparture).primaryLabel, 'EM ANDAMENTO');
+    assert.equal(getScheduledTripDisplayBadge(trip, exactDeparture).isReservationsClosed, true);
+    assert.equal(
+      validateBookingEligibility({
+        trip,
+        callerUid: 'pax_99',
+        pickupAddress: 'Rua Principal, 50',
+        nowMs: exactDeparture,
+      }).allowed,
+      false
+    );
+
+    // Terminal states NEVER reactivate back into in_progress
+    assert.equal(
+      resolveEffectiveScheduledTripStatus({ ...trip, status: 'completed' }, exactDeparture + 60_000),
+      'completed'
+    );
+    assert.equal(
+      resolveEffectiveScheduledTripStatus({ ...trip, status: 'cancelled' }, exactDeparture + 60_000),
+      'cancelled'
+    );
+
+    // Mandatory text constants present cleanly
+    assert.match(MANDATORY_BOOKING_CUTOFF_NOTICE, /somente até o horário de partida/);
+    assert.match(DRIVER_COMPLETE_TRIP_CONFIRM_TEXT, /percurso já foi concluído/);
+  });
+
+  it('sorts trips chronologically (closest today first) and groups driver MINHAS VIAGENS into clear sections', () => {
+    // 2026-12-10 09:30 Fortaleza
+    const nowMs = Date.UTC(2026, 11, 10, 12, 30, 0, 0);
+
+    const todayEarlyInProgress = makeTrip({
+      id: 't_in_prog',
+      departureDate: '2026-12-10',
+      departureTime: '08:00',
+      departureTimestamp: parseDepartureDateTimeMs('2026-12-10', '08:00')!,
+      status: 'available', // past departure -> auto in_progress
+    });
+    const todaySoon = makeTrip({
+      id: 't_today_10',
+      departureDate: '2026-12-10',
+      departureTime: '10:00',
+      departureTimestamp: parseDepartureDateTimeMs('2026-12-10', '10:00')!,
+      status: 'available',
+    });
+    const todayLater = makeTrip({
+      id: 't_today_16',
+      departureDate: '2026-12-10',
+      departureTime: '16:00',
+      departureTimestamp: parseDepartureDateTimeMs('2026-12-10', '16:00')!,
+      status: 'partially_reserved',
+    });
+    const tomorrow = makeTrip({
+      id: 't_tomorrow',
+      departureDate: '2026-12-11',
+      departureTime: '07:00',
+      departureTimestamp: parseDepartureDateTimeMs('2026-12-11', '07:00')!,
+      status: 'available',
+    });
+    const futureDay = makeTrip({
+      id: 't_future',
+      departureDate: '2026-12-14',
+      departureTime: '14:00',
+      departureTimestamp: parseDepartureDateTimeMs('2026-12-14', '14:00')!,
+      status: 'available',
+    });
+    const finished = makeTrip({
+      id: 't_done',
+      departureDate: '2026-12-10',
+      departureTime: '06:00',
+      departureTimestamp: parseDepartureDateTimeMs('2026-12-10', '06:00')!,
+      status: 'completed',
+      completedAt: new Date(nowMs - 60_000).toISOString(),
+    });
+    const cancelled = makeTrip({
+      id: 't_cancel',
+      departureDate: '2026-12-11',
+      departureTime: '09:00',
+      departureTimestamp: parseDepartureDateTimeMs('2026-12-11', '09:00')!,
+      status: 'cancelled',
+      cancelledAt: new Date(nowMs - 120_000).toISOString(),
+    });
+
+    const publicSorted = filterPublicScheduledTrips(
+      [futureDay, todayLater, tomorrow, todaySoon, todayEarlyInProgress, finished, cancelled],
+      {},
+      nowMs
+    );
+    assert.deepEqual(
+      publicSorted.map((t) => t.id),
+      ['t_today_10', 't_today_16', 't_tomorrow', 't_future']
+    );
+
+    const sections = groupDriverScheduledTripsIntoSections(
+      [futureDay, cancelled, todayLater, finished, tomorrow, todayEarlyInProgress, todaySoon],
+      nowMs
+    );
+    assert.deepEqual(sections.hoje.map((t) => t.id), ['t_today_10', 't_today_16']);
+    assert.deepEqual(sections.proximas.map((t) => t.id), ['t_tomorrow', 't_future']);
+    assert.deepEqual(sections.emAndamento.map((t) => t.id), ['t_in_prog']);
+    assert.deepEqual(sections.finalizadas.map((t) => t.id), ['t_done']);
+    assert.deepEqual(sections.canceladas.map((t) => t.id), ['t_cancel']);
+
+    // Manual finalization permission checks
+    assert.equal(canDriverFinalizeScheduledTrip(todaySoon, 'driver_1', nowMs), true); // departure day
+    assert.equal(canDriverFinalizeScheduledTrip(todayEarlyInProgress, 'driver_1', nowMs), true); // in_progress
+    assert.equal(canDriverFinalizeScheduledTrip(tomorrow, 'driver_1', nowMs), false); // future day not started
+    assert.equal(canDriverFinalizeScheduledTrip(finished, 'driver_1', nowMs), false); // already completed
+    assert.equal(canDriverFinalizeScheduledTrip(todaySoon, 'other_driver', nowMs), false);
+
+    // Chronological helper directly
+    assert.deepEqual(
+      sortScheduledTripsChronologically([futureDay, todaySoon, tomorrow], nowMs).map((t) => t.id),
+      ['t_today_10', 't_tomorrow', 't_future']
+    );
+  });
 });
+
 
